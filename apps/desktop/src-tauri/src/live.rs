@@ -970,7 +970,11 @@ pub(crate) fn stop(app: &AppHandle) -> CmdResult<StopSummary> {
                 Ok(o.summary())
             }
             Err(e) => {
-                let msg = format!("Stopping failed: {e}. Press Stop again; if the app is closed instead, the recording is recovered at the next start");
+                // The recorder is gone: only the recovery at launch can
+                // finish the meeting from its audio.
+                let msg = format!(
+                    "Stopping failed: {e}. The audio is saved; restart Diarist to finish the meeting."
+                );
                 slot.error = Some(msg.clone());
                 Err(msg)
             }
@@ -1117,7 +1121,7 @@ pub(crate) fn toggle(app: &AppHandle, via: ToggleVia) {
                             message: Some(v.message),
                         },
                         Err(e) => Toggled {
-                            action: ToggleAction::Failed,
+                            action: ToggleAction::StopFailed,
                             via,
                             meeting_id: None,
                             message: Some(e),

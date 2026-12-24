@@ -124,7 +124,10 @@ impl LiveLevels {
 pub enum ToggleAction {
     Started,
     Stopped,
+    /// The recording did not start.
     Failed,
+    /// The recording ended, but its meeting is not finished.
+    StopFailed,
     /// Stop was asked while the window is visible: the UI asks "Stop
     /// recording?" itself.
     ConfirmStop,

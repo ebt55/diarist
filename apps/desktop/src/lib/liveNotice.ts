@@ -7,12 +7,15 @@ import type { DegradedUpdate } from "./generated/DegradedUpdate";
 
 type Degraded = Readonly<Record<string, DegradedUpdate>>;
 
+/** What Dismiss puts away: a channel's note, or every notice about missing text. */
+export type Dismissal = Channel | "all";
+
 export interface LiveNotice {
-  /** A warning's headline. Null: a calm note, which can be dismissed. */
+  /** A warning's headline. Null: a calm note. */
   headline: string | null;
   text: string;
-  /** The channel whose note Dismiss puts away; null on a warning. */
-  dismiss: Channel | null;
+  /** Null: the engine stopped or fell behind, which is never a false alarm. */
+  dismiss: Dismissal | null;
 }
 
 const NAME: Record<Channel, string> = { mic: "Mic", loopback: "System audio", source: "Audio" };
@@ -25,18 +28,27 @@ function noteOf(degraded: Degraded): DegradedUpdate | null {
   return only?.cause === "no_text_alone" && others.length === 0 ? only : null;
 }
 
-/** A note, unless it was dismissed for its channel, or a warning, which nothing dismisses. */
-export function liveNotice(degraded: Degraded, dismissed: readonly Channel[]): LiveNotice | null {
+/** A session that is down or a feed that is behind, on any channel. */
+function engineFault(degraded: Degraded): boolean {
+  return Object.values(degraded).some((d) => d.cause === "down" || d.cause === "behind");
+}
+
+/**
+ * A note or a warning, unless it was dismissed. Music from speakers reaches
+ * the mic too, so missing text on both channels can be as harmless as on one.
+ */
+export function liveNotice(degraded: Degraded, dismissed: readonly Dismissal[], stopping = false): LiveNotice | null {
   const all = Object.values(degraded);
-  if (all.length === 0) return null;
+  const fault = engineFault(degraded);
+  if (all.length === 0 || (dismissed.includes("all") && !fault)) return null;
   const note = noteOf(degraded);
   if (!note) {
     return {
-      headline: "Live text may be incomplete, still recording.",
+      headline: stopping ? "Live text may be incomplete." : "Live text may be incomplete, still recording.",
       text:
         `${all.map((d) => `${NAME[d.channel]}: ${d.reason}`).join(" · ")}. ` +
         "The recording is transcribed again when you stop.",
-      dismiss: null,
+      dismiss: fault ? null : "all",
     };
   }
   const c = note.channel;
@@ -50,10 +62,12 @@ export function liveNotice(degraded: Degraded, dismissed: readonly Channel[]): L
 
 /**
  * The dismissals that hold on after `degraded`. A warning ends those of the
- * channels it names: a session that went down may come back and lose its words,
- * and what is left of a warning must not vanish with it.
+ * notes on the channels it names: a session that went down may come back and
+ * lose its words, and what is left of a warning must not vanish with it. The
+ * dismissal of the warning itself holds until the engine stops or falls behind.
  */
-export function stillDismissed(dismissed: readonly Channel[], degraded: Degraded): Channel[] {
+export function stillDismissed(dismissed: readonly Dismissal[], degraded: Degraded): Dismissal[] {
   const note = noteOf(degraded);
-  return dismissed.filter((c) => !(c in degraded) || note?.channel === c);
+  const fault = engineFault(degraded);
+  return dismissed.filter((d) => (d === "all" ? !fault : !(d in degraded) || note?.channel === d));
 }

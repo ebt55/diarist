@@ -4,7 +4,7 @@ import { describe, expect, test } from "bun:test";
 import type { Channel } from "../src/lib/generated/Channel";
 import type { DegradedCause } from "../src/lib/generated/DegradedCause";
 import type { DegradedUpdate } from "../src/lib/generated/DegradedUpdate";
-import { liveNotice, stillDismissed } from "../src/lib/liveNotice";
+import { liveNotice, stillDismissed, type Dismissal } from "../src/lib/liveNotice";
 
 const REASONS: Record<DegradedCause, string> = {
   down: "live transcription stopped: gone",
@@ -40,19 +40,25 @@ describe("live text notice", () => {
     });
   });
 
-  test("both channels without text warn", () => {
+  test("both channels without text warn, whatever notes were dismissed", () => {
     expect(liveNotice(now({ mic: "no_text", loopback: "no_text" }), ["mic", "loopback"])).toEqual({
       headline: HEADLINE,
       text:
         "Mic: some sound has no live text · System audio: some sound has no live text. " +
         "The recording is transcribed again when you stop.",
-      dismiss: null,
+      dismiss: "all",
     });
+  });
+
+  test("does not say it is still recording while it stops", () => {
+    const both = now({ mic: "no_text", loopback: "no_text" });
+    expect(liveNotice(both, [], true)?.headline).toBe("Live text may be incomplete.");
+    expect(liveNotice(both, [], false)?.headline).toBe(HEADLINE);
   });
 
   test("an engine that stopped or fell behind warns on one channel", () => {
     for (const cause of ["down", "behind"] as const) {
-      const n = liveNotice(now({ mic: cause }), ["mic"]);
+      const n = liveNotice(now({ mic: cause }), ["mic", "all"]);
       expect(n?.headline).toBe(HEADLINE);
       expect(n?.text).toStartWith(`Mic: ${REASONS[cause]}. The recording`);
       expect(n?.dismiss).toBeNull();
@@ -64,14 +70,16 @@ describe("live text notice", () => {
 });
 
 describe("dismissal", () => {
-  /** The notice after each of `steps`, when the mic's note was dismissed before them. */
-  const after = (...steps: Partial<Record<Channel, DegradedCause>>[]) => {
-    let dismissed: Channel[] = ["mic"];
+  type Step = Partial<Record<Channel, DegradedCause>>;
+  /** The notice after each of `steps`, when `what` was dismissed before them. */
+  const dismissing = (what: Dismissal, ...steps: Step[]) => {
+    let dismissed: Dismissal[] = [what];
     return steps.map((s) => {
       dismissed = stillDismissed(dismissed, now(s));
       return liveNotice(now(s), dismissed);
     });
   };
+  const after = (...steps: Step[]) => dismissing("mic", ...steps);
 
   test("holds for its channel when the note comes and goes", () => {
     expect(after({ mic: "no_text_alone" }, {}, { mic: "no_text_alone" })).toEqual([null, null, null]);
@@ -93,5 +101,23 @@ describe("dismissal", () => {
     expect(left?.dismiss).toBe("mic");
     // Also when the other channel's session was down.
     expect(after({ mic: "no_text_alone", loopback: "down" }, { mic: "no_text_alone" })[1]?.dismiss).toBe("mic");
+  });
+
+  const both: Step = { mic: "no_text", loopback: "no_text" };
+
+  test("of the warning holds for all missing text, on both channels or one", () => {
+    const steps: Step[] = [both, { mic: "no_text_alone" }, {}, { loopback: "no_text_alone" }, both];
+    expect(dismissing("all", ...steps)).toEqual([null, null, null, null, null]);
+  });
+
+  test("of the warning ends when the engine stops or falls behind, on either channel", () => {
+    for (const fault of [{ mic: "down" }, { loopback: "behind" }, { mic: "no_text_alone", loopback: "down" }] as Step[]) {
+      const [quiet, shown, up, again] = dismissing("all", both, fault, {}, both);
+      expect(quiet).toBeNull();
+      expect(shown?.headline).toBe(HEADLINE);
+      expect(shown?.dismiss).toBeNull();
+      expect(up).toBeNull();
+      expect(again?.dismiss).toBe("all");
+    }
   });
 });

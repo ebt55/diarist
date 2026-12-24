@@ -190,16 +190,14 @@
     </button>
   </div>
 
-  {#if notice?.headline}
-    <div class="banner warn" role="status">
-      <strong>{notice.headline}</strong>
-      <span>{notice.text}</span>
-    </div>
-  {:else if notice?.dismiss}
-    {@const channel = notice.dismiss}
-    <div class="banner note" role="status">
+  {#if notice}
+    {@const dismiss = notice.dismiss}
+    <div class="banner {notice.headline ? 'warn' : 'note'}" role="status">
+      {#if notice.headline}<strong>{notice.headline}</strong>{/if}
       <span class="note-text">{notice.text}</span>
-      <button type="button" class="link" onclick={() => live.dismissNote(channel)}>Dismiss</button>
+      {#if dismiss}
+        <button type="button" class="link" onclick={() => live.dismissNotice(dismiss)}>Dismiss</button>
+      {/if}
     </div>
   {/if}
   {#if warnings.length > 0}

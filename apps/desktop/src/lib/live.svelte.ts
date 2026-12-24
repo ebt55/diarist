@@ -19,7 +19,7 @@ import type { WarningNote } from "./generated/WarningNote";
 import type { WordsUpdate } from "./generated/WordsUpdate";
 import { ME_COLOR, SPEAKER_PALETTE } from "./generated/palette";
 import { RevisionsSeen } from "./liveLag";
-import { liveNotice, stillDismissed, type LiveNotice } from "./liveNotice";
+import { liveNotice, stillDismissed, type Dismissal, type LiveNotice } from "./liveNotice";
 import { OpenOnce } from "./openOnce";
 import { armedNote, stopDialog, stopPress } from "./stopConfirm";
 import { app, type ConfirmRequest } from "./state.svelte";
@@ -136,8 +136,8 @@ class LiveStore {
   /** The latest endpoint switch after the first open (shown as a chip). */
   deviceNotice = $state.raw<DeviceChange | null>(null);
   degraded = $state.raw<Record<string, DegradedUpdate>>({});
-  /** Channels whose "no live text" note was dismissed (see `stillDismissed`). */
-  noteDismissed = $state.raw<Channel[]>([]);
+  /** What was dismissed of the notices about missing live text (see `stillDismissed`). */
+  noticeDismissed = $state.raw<Dismissal[]>([]);
   warnings = $state.raw<WarningNote[]>([]);
   /** Warnings before this index are dismissed. */
   warningsSeen = $state(0);
@@ -177,7 +177,7 @@ class LiveStore {
 
   /** What to say about missing live text, if anything. */
   get notice(): LiveNotice | null {
-    return liveNotice(this.degraded, this.noteDismissed);
+    return liveNotice(this.degraded, this.noticeDismissed, this.phase === "stopping");
   }
 
   get elapsedMs(): number {
@@ -293,13 +293,14 @@ class LiveStore {
       app.trackPostPass(r.job_id, r.meeting_id, this.title ?? "");
       app.toast("info", r.message);
     } catch (e) {
-      app.error(`Could not stop the recording (${errorText(e)}); press Ctrl+. again. The audio is safe: an interrupted recording is recovered at the next start`);
+      // It says what to do: the recorder is gone, so Stop cannot be tried again.
+      app.error(errorText(e));
     }
   }
 
-  /** Puts the channel's "no live text" note away, until a warning names the channel. */
-  dismissNote(channel: Channel): void {
-    if (!this.noteDismissed.includes(channel)) this.noteDismissed = [...this.noteDismissed, channel];
+  /** Puts a notice about missing live text away, for as long as `stillDismissed` says. */
+  dismissNotice(what: Dismissal): void {
+    if (!this.noticeDismissed.includes(what)) this.noticeDismissed = [...this.noticeDismissed, what];
   }
 
   dismissWarnings(): void {
@@ -324,7 +325,7 @@ class LiveStore {
 
   #setDegraded(degraded: Record<string, DegradedUpdate>): void {
     this.degraded = degraded;
-    this.noteDismissed = stillDismissed(this.noteDismissed, degraded);
+    this.noticeDismissed = stillDismissed(this.noticeDismissed, degraded);
   }
 
   #reset(): void {
@@ -334,7 +335,7 @@ class LiveStore {
     this.devices = {};
     this.deviceNotice = null;
     this.degraded = {};
-    this.noteDismissed = [];
+    this.noticeDismissed = [];
     this.warnings = [];
     this.warningsSeen = 0;
     this.echoOff = false;
@@ -433,6 +434,8 @@ class LiveStore {
       app.toast("info", armedNote(t.via));
     } else if (t.action === "stopped") {
       app.toast("info", t.message ?? "Recording stopped.");
+    } else if (t.action === "stop_failed") {
+      app.error(t.message ?? "Stopping failed.");
     } else {
       app.error(`Recording (${via}) did not start: ${t.message ?? "unknown error"}. The panel or Diagnostics says what to fix`);
       void api
