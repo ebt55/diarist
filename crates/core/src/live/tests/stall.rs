@@ -8,6 +8,8 @@ use crate::audio::feed::Unfinished;
 use crate::audio::stall::tests::replay;
 use crate::audio::stall::{Stall, StallLimits};
 
+mod real_server;
+
 /// Limits for the fake tones (one second on, one off), so a stall shows
 /// within a few seconds. A word may take the 1.1 s from a tone to the word of
 /// its second.
