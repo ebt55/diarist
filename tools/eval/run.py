@@ -10,8 +10,16 @@ Per session: the audio is converted once to 16 kHz mono WAV (.work/wav), then
 `diarist-cli transcribe --rttm` runs into the config's scratch data root
 (.work/data/<config>); the transcript is exported as JSON and RTTM, and the
 standalone diarizer RTTM is copied next to it (.work/runs/<config>/<session>).
-A finished run is cached by (session, config): re-runs only recompute metrics
-unless --force is given.
+
+A finished run is stored per (session, config) with its identity (identity.py:
+the audio, runtime, diarist-cli, model, settings, environment and device it was
+made with), and stays where it is: .work/runs/<config>/<session>/<run>. A plain
+run reuses the stored one whose identity a transcription now would have, and
+otherwise logs the fields that differ and transcribes. It stops before the GPU
+when a field cannot be read, or when all there is to compare is a run from
+before identities. --force always transcribes. --metrics-only never does: it
+rescores whatever is stored, and the report says so. A stored run is never
+reported as a speed measurement.
 
 References: data/eval/refs/<session>/ref.seglst.jsonl (hand-corrected, plus
 optional ref.rttm) takes precedence; otherwise Zoom sessions are converted
@@ -26,6 +34,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -58,6 +67,7 @@ from common import (  # noqa: E402
     write_jsonl,
 )
 import gpu  # noqa: E402
+import identity as I  # noqa: E402
 import metrics as M  # noqa: E402
 import zoom_vtt_to_ref  # noqa: E402
 
@@ -68,12 +78,16 @@ ENGINE_DIR = Path(
     )
 )
 MODELS_DIR = Path(os.environ.get("DIARIST_EVAL_MODELS_DIR", REPO / "models"))
-RUN_SCHEMA = 1
+RUN_SCHEMA = I.RUN_SCHEMA
 GPU_IDLE_MIB = int(os.environ.get("DIARIST_EVAL_GPU_IDLE_MIB", gpu.DEFAULT_IDLE_MIB))
 
 
 def log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
+
+
+def manifest(name: str) -> list[dict]:
+    return json.loads((REPO / "manifests" / f"{name}.json").read_text(encoding="utf-8"))
 
 
 # --------------------------------------------------------------------------
@@ -100,13 +114,17 @@ def probe(path: Path) -> dict:
 
 
 def wav_for(s: Session) -> tuple[Path, float]:
+    if not s.audio.is_file():
+        raise SystemExit(f"[{s.id}] {s.audio} not found (--metrics-only rescores a stored run without the audio)")
     info = probe(s.audio)
     if info["codec"] == "pcm_s16le" and info["rate"] == 16000 and info["channels"] == 1:
         return s.audio, info["duration"]
-    wav = WORK / "wav" / f"{s.id}.wav"
-    if not wav.is_file() or wav.stat().st_mtime < s.audio.stat().st_mtime:
+    # Named after the content it is made from: file times cannot tell that a
+    # session now points at another, older recording.
+    wav = WORK / "wav" / f"{s.id}-{I.file_sha256(s.audio)[:12]}.wav"
+    if not wav.is_file():
         wav.parent.mkdir(parents=True, exist_ok=True)
-        tmp = wav.with_suffix(".tmp.wav")
+        tmp = wav.with_suffix(f".{os.getpid()}.tmp.wav")
         log(f"[{s.id}] ffmpeg -> 16 kHz mono WAV")
         subprocess.run(
             ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(s.audio), "-vn",
@@ -138,8 +156,7 @@ def punctuation_model(cfg: dict) -> str:
     `punctuation_model` key, else the manifest's required punctuation entry."""
     if cfg.get("punctuation_model"):
         return str(cfg["punctuation_model"])
-    manifest = json.loads((REPO / "manifests" / "models.json").read_text(encoding="utf-8"))
-    for m in manifest:
+    for m in manifest("models"):
         if m.get("role") == "punctuation" and m.get("required"):
             return m["name"]
     raise SystemExit("punctuation = true, but manifests/models.json has no required punctuation model")
@@ -172,7 +189,7 @@ def audio_peak_dbfs(cfg: dict) -> float | None:
 
 def prepare_audio(wav: Path, rid: str, cfg: dict) -> tuple[Path, float, dict]:
     """The config's audio_shift_ms / audio_peak_dbfs applied to a 16 kHz mono
-    16-bit WAV, written once to .work/wav/<rid>.<variant>.wav. Returns the
+    16-bit WAV, written once to .work/wav/<rid>-<hash of the samples>.<variant>.wav. Returns the
     WAV to transcribe, its duration and what was done (for run.json); the
     unmodified WAV comes back unchanged when the config asks for neither."""
     import wave
@@ -199,15 +216,16 @@ def prepare_audio(wav: Path, rid: str, cfg: dict) -> tuple[Path, float, dict]:
         x = np.clip(np.round(x.astype(np.float64) * gain), -32768, 32767).astype("<i2")
         info["audio_gain_db"] = round(20 * math.log10(gain), 2)
         tag += f"peak{peak:g}dB"
-    out = WORK / "wav" / f"{rid}.{tag}.wav"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_suffix(".tmp.wav")
-    with wave.open(str(tmp), "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(16000)
-        w.writeframes(x.tobytes())
-    tmp.replace(out)
+    out = WORK / "wav" / f"{rid}-{I.audio_sha256(wav)[:12]}.{tag}.wav"
+    if not out.is_file():
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_suffix(f".{os.getpid()}.tmp.wav")
+        with wave.open(str(tmp), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(x.tobytes())
+        tmp.replace(out)
     info["audio_sha256"] = sha256_file(out)
     return out, len(x) / 16000.0, info
 
@@ -248,8 +266,10 @@ def run_loops(data: Path, meeting_id: int) -> dict | None:
 def prepare_data_root(config: str, cfg: dict) -> Path:
     data = WORK / "data" / config
     data.mkdir(parents=True, exist_ok=True)
-    if not (data / "diarist.db").is_file():
-        cli(data, "models", "scan")
+    # Every time: diarist-cli runs the engine and model files its data root has
+    # stored, and --engine-dir and --models-dir only tell `models scan` where to
+    # look. Without a scan an existing root keeps running the old package.
+    cli(data, "models", "scan")
     cli(data, "models", "select", "asr", cfg["asr"])
     cli(data, "models", "select", "diarizer", cfg["diarizer"])
     if punctuation_of(cfg):
@@ -261,8 +281,13 @@ def prepare_data_root(config: str, cfg: dict) -> Path:
     return data
 
 
-def run_dir(config: str, sid: str) -> Path:
+def session_dir(config: str, sid: str) -> Path:
     return WORK / "runs" / config / sid
+
+
+def run_dir(config: str, sid: str) -> Path:
+    """The folder of the current run of (session, config)."""
+    return I.current(session_dir(config, sid))
 
 
 def session_language(s: Session, cfg: dict) -> str:
@@ -274,41 +299,206 @@ def session_language(s: Session, cfg: dict) -> str:
 def asr_covers(cfg: dict, lang: str) -> bool:
     """False when the config's ASR is an English-only model and the session
     is in another language (manifests/models.json `languages`)."""
-    manifest = json.loads((REPO / "manifests" / "models.json").read_text(encoding="utf-8"))
-    m = next((x for x in manifest if x["name"] == cfg["asr"]), None)
+    m = next((x for x in manifest("models") if x["name"] == cfg["asr"]), None)
     langs = (m or {}).get("languages") or ["multi"]
     return "multi" in langs or lang_base(lang) in {lang_base(x) for x in langs}
 
 
-def cached(config: str, sid: str, cfg: dict, lang: str | None = None) -> dict | None:
-    """The finished run of (session, config), if its settings still match."""
-    d = run_dir(config, sid)
-    try:
-        meta = json.loads((d / "run.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if meta.get("status") != "ok" or meta.get("schema") != RUN_SCHEMA or not (d / "transcript.json").is_file():
-        return None
+# --------------------------------------------------------------------------
+# Stored runs
+
+
+def expected_identity(config: str, cfg: dict, wav: Path, lang: str, *, diarize: bool = True,
+                      diar_pass: bool = True) -> tuple[dict, dict]:
+    """(identity, info) a transcription of `wav` would have now; see
+    identity.py. Runs the package's doctor once per process."""
+    args = list(cfg.get("engine_args") or [])
+    for a in args:  # diarist-cli would go on reporting the package's device
+        if a.split("=", 1)[0] in ("--device", "--backend"):
+            raise SystemExit(f"engine_args cannot set {a}: the device follows the package in DIARIST_EVAL_ENGINE_DIR")
+    if not CLI.is_file():
+        raise SystemExit(f"{CLI} missing: build diarist-cli once and copy it there (README), "
+                         "or rescore stored runs with --metrics-only")
+    runtime, device, unknown, runtime_info = I.runtime_identity(ENGINE_DIR, manifest("engine"))
+    models: dict = {}
+    info: dict = {"runtime": runtime_info, "cli": str(CLI), "wav": str(wav), "models": {}}
+    for role, name in (
+        ("asr", cfg["asr"]),
+        ("diarizer", cfg["diarizer"] if diarize else None),
+        ("punctuation", punctuation_model(cfg) if punctuation_of(cfg) else None),
+    ):
+        models[role] = None
+        if name is not None:
+            models[role], why, info["models"][role] = I.model_identity(role, name, MODELS_DIR, manifest("models"))
+            unknown |= why
+    return {
+        "version": I.VERSION,
+        "audio": {"sha256": I.audio_sha256(wav), "shift_ms": audio_shift_ms(cfg), "peak_dbfs": audio_peak_dbfs(cfg)},
+        "runtime": runtime,
+        "device": device,
+        "cli": {"sha256": I.file_sha256(CLI)},
+        "models": models,
+        "settings": {
+            "language": lang,
+            "engine_args": [I.with_content(a) for a in args],
+            "punctuation": punctuation_of(cfg),
+            "collapse_loops": collapse_loops_of(cfg),
+            "diarize": diarize,
+            "diar_pass": diarize and diar_pass,
+        },
+        "data_root": I.data_root_state(WORK / "data" / config),
+        "environment": I.environment(),
+        "unknown": unknown,
+    }, info
+
+
+def settings_differences(meta: dict, cfg: dict, lang: str | None) -> list[tuple[str, object, object]]:
+    """The settings of a stored run that are not the config's now, as (field,
+    stored, now). All that can be told of a run without an identity."""
     # A run made before the loop collapse existed has no `collapse_loops`:
     # its words were not collapsed.
-    want = {"asr": cfg.get("asr"), "diarizer": cfg.get("diarizer"), "language": lang or cfg.get("language")}
-    if (
-        any(meta.get(k) != v for k, v in want.items())
-        or list(meta.get("engine_args") or []) != list(cfg.get("engine_args") or [])
-        or bool(meta.get("punctuation", False)) != punctuation_of(cfg)
-        or bool(meta.get("collapse_loops", False)) != collapse_loops_of(cfg)
+    pairs = {
+        "asr": (meta.get("asr"), cfg.get("asr")),
+        "diarizer": (meta.get("diarizer"), cfg.get("diarizer")),
+        "language": (meta.get("language"), lang or cfg.get("language")),
+        "engine_args": (list(meta.get("engine_args") or []), list(cfg.get("engine_args") or [])),
+        "punctuation": (bool(meta.get("punctuation", False)), punctuation_of(cfg)),
+        "collapse_loops": (bool(meta.get("collapse_loops", False)), collapse_loops_of(cfg)),
         # Replayed configs (gapfill.py, docs/plans/18 section 3.3): the source
         # model of the words and the fill, as in configs.toml.
-        or (meta.get("replay") or None) != (cfg.get("replay") or None)
-        or (meta.get("gap_fill") or None) != (cfg.get("gap_fill") or None)
-        or int(meta.get("audio_shift_ms") or 0) != audio_shift_ms(cfg)
-        or meta.get("audio_peak_dbfs") != audio_peak_dbfs(cfg)
-    ):
-        log(f"[{sid}] cached run used different settings; transcribing again")
+        "replay": (meta.get("replay") or None, cfg.get("replay") or None),
+        "gap_fill": (meta.get("gap_fill") or None, cfg.get("gap_fill") or None),
+        "audio_shift_ms": (int(meta.get("audio_shift_ms") or 0), audio_shift_ms(cfg)),
+        "audio_peak_dbfs": (meta.get("audio_peak_dbfs"), audio_peak_dbfs(cfg)),
+    }
+    return [(k, a, b) for k, (a, b) in pairs.items() if a != b]
+
+
+def reuse_diff(stored: dict, want: dict) -> list[tuple[str, object, object]]:
+    """identity.diff(), one way about the standalone diarize pass: it runs
+    after the transcript is built and never feeds it, so a run that has it also
+    serves a request without it, but not the other way round."""
+    return [d for d in I.diff(stored, want) if d != ("settings.diar_pass", True, False)]
+
+
+def cached(config: str, sid: str, cfg: dict, lang: str | None = None, want: dict | None = None) -> dict | None:
+    """The stored run of (session, config) that a transcription now would only
+    repeat: one whose identity is `want` (expected_identity). None, with the
+    reason logged, when there is none. Stops when `want` has an unknown field,
+    since nothing can be compared then. A replayed config (gapfill.py) is never
+    transcribed, so its settings alone decide on its current run; its own
+    identity check is gapfill.py's."""
+    runs = I.stored_runs(session_dir(config, sid))
+    if cfg.get("replay"):
+        differs = settings_differences(runs[0], cfg, lang) if runs else []
+        if differs:
+            log(f"[{sid}] stored replay not used, run gapfill.py again: {I.explain(differs)}")
+        return {**runs[0], "inference": {"fresh": False, "checked": False, "differs": []}} if runs and not differs else None
+    if want["unknown"]:
+        raise SystemExit(
+            f"[{sid}] cannot tell whether a stored run may be used again: "
+            + "; ".join(f"{k} is unknown ({why})" for k, why in want["unknown"].items())
+            + ". Nothing was transcribed. Try again if that was a passing failure; --force transcribes without knowing "
+            "it, --metrics-only scores what is stored"
+        )
+    differs = [(m, reuse_diff(m["identity"], want)) for m in runs if m.get("identity")]
+    for m, why in differs:
+        if not why:
+            I.note_newer(m, runs)
+            return {**m, "inference": {"fresh": False, "checked": True, "differs": []}}
+    if differs:
+        m, why = differs[0]
+        log(f"[{sid}] stored run of {I.made_on(m)} not used: {I.explain(why)}")
+    return None
+
+
+def rescored(config: str, sid: str, cfg: dict, lang: str | None, before: str | None = None) -> dict | None:
+    """--metrics-only: the current stored run, or the newest finished before
+    `before`, whatever it was made with, marked with the settings that are not
+    the config's any more. The runtime, models and audio are not looked at, so
+    this works without them (WSL). A replayed config with other settings is
+    refused: replaying it needs no GPU."""
+    if cfg.get("replay"):
+        return cached(config, sid, cfg, lang)
+    runs = I.stored_runs(session_dir(config, sid))
+    meta = max((m for m in runs if I.finished(m) < before), key=I.finished, default=None) if before else next(iter(runs), None)
+    if meta is None:
         return None
-    if CLI.is_file() and meta.get("cli_sha256") != sha256_file(CLI):
-        log(f"[{sid}] note: cached run was made by a different diarist-cli build (use --force to redo)")
-    return meta
+    I.note_newer(meta, runs)
+    differs = settings_differences(meta, cfg, lang)
+    if differs:
+        log(f"[{sid}] rescoring a run made with other settings: {I.explain(differs)}")
+    return {**meta, "inference": {"fresh": False, "checked": False, "differs": differs}}
+
+
+def runs_for(
+    jobs: list[tuple[Session, str]], config: str, cfg: dict, *, force: bool, metrics_only: bool, command,
+    before: str | None = None, diarize: bool = True, diar_pass: bool = True,
+) -> tuple[dict[str, dict], list[Session]]:
+    """({session id: its run}, [sessions whose transcription failed]) for
+    (session, language) jobs. Every stored run is looked at before the first
+    transcription, so that a plain run stops, or says how much it is about to
+    do and why, before the GPU works. command(sessions) is the command line
+    that transcribes just those, whatever is stored."""
+    metas: dict[str, dict | None] = {}
+    todo, left = [], []
+    for s, lang in jobs:
+        if not asr_covers(cfg, s.language or lang):
+            log(f"[{s.id}] skipped: {cfg['asr']} does not cover language {s.language or lang}")
+            continue
+        if metrics_only:
+            metas[s.id] = rescored(config, s.id, cfg, lang, before)
+            if metas[s.id] is None:
+                log(f"[{s.id}] no stored run for {config}{f' from before {before}' if before else ''}; skipped")
+            continue
+        audio = prepare_audio(wav_for(s)[0], s.id, cfg)
+        want, info = expected_identity(config, cfg, audio[0], lang, diarize=diarize, diar_pass=diar_pass)
+        metas[s.id] = None if force else cached(config, s.id, cfg, lang, want)
+        if metas[s.id] is None:
+            todo.append((s, lang, audio, want, info))
+        else:
+            I.select(metas[s.id]["dir"])
+    minutes = sum(audio[1] for _, _, audio, *_ in todo) / 60
+    if todo and not force:
+        stored = {s.id: I.stored_runs(session_dir(config, s.id)) for s, *_ in todo}
+        old = {sid: runs[0] for sid, runs in stored.items() if runs and not any(m.get("identity") for m in runs)}
+        if old:
+            wall, length = (sum(m.get(k) or 0 for m in old.values()) for k in ("wall_s", "audio_s"))
+            took = f", about {minutes * wall / length:.0f} min of GPU time at the speed of those runs" if wall and length else ""
+            raise SystemExit(
+                f"{len(old)} of the {len(todo)} sessions to transcribe have only a run from before run.json recorded what it "
+                f"was made with ({', '.join(old)}), so nothing shows whether it still holds. Nothing was transcribed. "
+                f"--metrics-only scores the stored runs as they are. To transcribe all {len(todo)}, {minutes:.0f} min of "
+                f"audio{took}: {command([s for s, *_ in todo])}\nThe stored runs stay: --metrics-only --before <date> scores "
+                "them again"
+            )
+    if todo:
+        log(f"{len(todo)} of {len(metas)} sessions to transcribe, {minutes:.0f} min of audio "
+            f"({len(metas) - len(todo)} stored runs reused)")
+        for field, why in {k: why for *_, want, _ in todo for k, why in want["unknown"].items()}.items():
+            log(f"these runs will not be reused later: {field} is unknown ({why})")
+        data = prepare_data_root(config, cfg)
+        left = [s for s, *_ in todo]
+        try:
+            for s, lang, audio, want, info in todo:
+                try:
+                    metas[s.id] = transcribe(s, config, cfg, data, lang, audio, want, info, diarize=diarize, diar_pass=diar_pass)
+                    left.remove(s)
+                except Exception as e:  # one session's trouble
+                    log(f"[{s.id}] FAILED, not stored: {type(e).__name__}: {e}")
+        except BaseException:
+            # Ctrl-C, a GPU that stays busy, or a run that was not what was
+            # asked for: the next ones would be wrong too.
+            log(still_to_do(left, force, command))
+            raise
+    return {sid: m for sid, m in metas.items() if m is not None}, left
+
+
+def still_to_do(left: list[Session], force: bool, command) -> str:
+    """A plain run would find the older runs of a forced one's missing sessions."""
+    return f"not transcribed: {', '.join(s.id for s in left)}. " + (
+        f"To do only those: {command(left)}\nThen the first command without --force reports on all of them"
+        if force else "The same command again does only those")
 
 
 def engine_arg_flags(cfg: dict) -> list[str]:
@@ -341,25 +531,21 @@ def phase_times(audio_dir: Path) -> dict:
 
 
 def transcribe(
-    s: Session, config: str, cfg: dict, data: Path, *, language: str | None = None, run_id: str | None = None,
-    diarize: bool = True, wav: Path | None = None, duration: float | None = None, diar_pass: bool = True,
+    s: Session, config: str, cfg: dict, data: Path, lang: str, audio: tuple[Path, float, dict], identity: dict, info: dict,
+    *, diarize: bool = True, diar_pass: bool = True,
 ) -> dict:
-    """One diarist-cli transcribe of session s (or of `wav`, for FLEURS) into
-    runs/<config>/<run_id or session id>, with wall time per engine step and
-    peak VRAM (nvidia-smi delta) per step. diar_pass=False leaves out the
+    """One diarist-cli transcribe of `audio` (prepare_audio) into a new folder
+    of runs/<config>/<session id>, with wall time per engine step and
+    peak VRAM (nvidia-smi delta) per step. It is stored only when it ran with
+    `identity` (expected_identity). diar_pass=False leaves out the
     standalone diarize pass of `--rttm`: it runs after the transcript is built
     and never feeds it (crates/core/src/pipeline/import.rs step 3), so words,
     tags and the transcribe step are the same."""
-    rid = run_id or s.id
-    d = run_dir(config, rid)
-    d.mkdir(parents=True, exist_ok=True)
-    if wav is None:
-        wav, duration = wav_for(s)
-    prep: dict = {}
-    if audio_shift_ms(cfg) or audio_peak_dbfs(cfg) is not None:
-        wav, duration, prep = prepare_audio(wav, rid, cfg)
-    lang = language or cfg["language"]
-    log(f"[{rid}] diarist-cli transcribe ({duration / 60:.1f} min, config {config}, language {lang})")
+    rid = s.id
+    d = I.new_run(session_dir(config, rid))
+    wav, duration, prep = audio
+    log(f"[{rid}] diarist-cli transcribe ({duration / 60:.1f} min, config {config}, language {lang}, "
+        f"{ENGINE_DIR.name}, {identity['device']['device']})")
     gpu.wait_idle(GPU_IDLE_MIB)
     args = ["transcribe", str(wav), "--language", lang, "--title", rid]
     args += (["--rttm"] if diar_pass else []) if diarize else ["--no-diarize"]
@@ -394,6 +580,13 @@ def transcribe(
         p.stderr,
         re.M,
     )
+    reported = eng["device"].removesuffix(" (--device)") if eng and eng["device"] else None
+    now, _ = expected_identity(config, cfg, wav, lang, diarize=diarize, diar_pass=diar_pass)
+    problems = check_run(d, identity, now, reported)
+    if problems:
+        raise SystemExit(f"[{rid}] this was not the run that was asked for, so it is not stored (its files are in {d}): "
+                         + "; ".join(problems))
+    novram = I.vram_note(identity["device"], identity["runtime"]["backend"])
     ph = phase_times(audio_dir)
     t_asr0, t_asr1, t_dia1 = ph["engine_start"] or t_start, ph["transcribe_end"], ph["diarize_end"]
     loops = run_loops(data, int(mid))
@@ -412,10 +605,11 @@ def transcribe(
         # audio decode, the standalone diarize pass and the database import.
         "asr_wall_s": round(t_asr1 - t_asr0, 1) if t_asr1 else None,
         "diarize_wall_s": round(t_dia1 - t_asr1, 1) if (t_dia1 and t_asr1) else None,
-        "vram_base_mib": mon.base,
-        "vram_peak_delta_mib": mon.peak_delta(),
-        "vram_asr_peak_delta_mib": mon.peak_delta(t_asr0, t_asr1) if t_asr1 else None,
-        "vram_diarize_peak_delta_mib": mon.peak_delta(t_asr1, t_dia1) if (t_asr1 and t_dia1) else None,
+        "vram_base_mib": None if novram else mon.base,
+        "vram_peak_delta_mib": None if novram else mon.peak_delta(),
+        "vram_asr_peak_delta_mib": mon.peak_delta(t_asr0, t_asr1) if t_asr1 and not novram else None,
+        "vram_diarize_peak_delta_mib": mon.peak_delta(t_asr1, t_dia1) if (t_asr1 and t_dia1 and not novram) else None,
+        "vram_not_measured": novram,
         "audio_s": round(duration, 3),
         "language": lang,
         "asr": cfg["asr"],
@@ -436,20 +630,44 @@ def transcribe(
         "asr_file": eng["asr"] if eng else None,
         "diarizer_file": eng["diar"] if eng else None,
         # What the CLI says it passed (its run's EngineInfo); None from older builds.
-        "device": eng["device"].removesuffix(" (--device)") if eng and eng["device"] else None,
+        "device": reported,
         "right_context": eng["lookahead"] if eng else None,
         "diar_preset": eng["preset"] if eng else None,
-        "cli_sha256": sha256_file(CLI),
+        "cli_sha256": identity["cli"]["sha256"],
+        "identity": identity,
+        "identity_info": info,
         "finished": dt.datetime.now().isoformat(timespec="seconds"),
         "cli_stdout": [ln for ln in p.stdout.splitlines() if not ln.strip().startswith("title")],
     }
-    (d / "run.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    I.finish_run(d, meta)
     asr_rt = f", transcribe step {meta['asr_wall_s']} s" if meta["asr_wall_s"] else ""
     log(
         f"[{rid}] done in {wall:.0f} s ({duration / max(wall, 1e-9):.1f}x real time{asr_rt}; "
         f"peak VRAM delta {meta['vram_peak_delta_mib']} MiB)"
     )
-    return meta
+    # `inference` is in memory only: the next invocation reads this run.json as a stored run.
+    return {**meta, "dir": d, "inference": {"fresh": True, "checked": True, "differs": []}}
+
+
+def check_run(d: Path, identity: dict, now: dict, reported: str | None) -> list[str]:
+    """What shows that the run in folder d was not made with `identity`: the
+    command lines in its engine.log, the device diarist-cli reported, and what
+    is different `now`. Without a logged command line nothing proves the
+    run, and it is marked so that it is never reused."""
+    try:
+        commands = I.logged_commands((d / "engine.log").read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        commands = []
+    problems = I.ran_otherwise(commands, identity)
+    if not any("transcribe" in c[1:2] for c in commands):
+        identity["unknown"]["run.commands"] = "engine.log has no transcribe command line"
+    wanted = identity["device"]["device"]
+    if reported and reported != wanted:
+        problems.append(f"device: diarist-cli reports {reported}, {ENGINE_DIR.name} implies {wanted}")
+    changed = I.diff({**identity, "unknown": {}}, {**now, "unknown": {}})
+    if changed:
+        problems.append(f"changed since the stored runs were looked at: {I.explain(changed)}")
+    return problems
 
 
 # --------------------------------------------------------------------------
@@ -494,8 +712,8 @@ def scored_region(s: Session, ref_segs: list[dict], duration: float | None) -> t
     return None
 
 
-def score(s: Session, config: str, meta: dict) -> dict:
-    d = run_dir(config, s.id)
+def score(s: Session, meta: dict) -> dict:
+    d = meta["dir"]
     ref_segs, ref_rttm, ref_src = load_reference(s)
     doc = json.loads((d / "transcript.json").read_text(encoding="utf-8"))
     hyp_segs, hyp_words = M.hyp_from_export(doc, s.id)
@@ -515,7 +733,9 @@ def score(s: Session, config: str, meta: dict) -> dict:
     lang = meta.get("language") or s.language
     t0 = time.perf_counter()
     res = M.meeting_metrics(ref_segs, ref_rttm, hyp_segs, hyp_words, hyp_rttm, duration, s.id, region, lang)
-    if (d / "diarizer.rttm").is_file():
+    # `diar_pass` false: a diarizer.rttm in the folder is an older run's (runs
+    # used to be overwritten file by file).
+    if (d / "diarizer.rttm").is_file() and meta.get("diar_pass") is not False:
         diar = [RttmRow(r.rec, r.start - shift_s, r.dur, r.speaker) for r in read_rttm(d / "diarizer.rttm")]
         raw = M.diarization_metrics(ref_rttm, diar, duration, region)
         res.update({f"diar_{k}": v for k, v in raw.items()})
@@ -532,6 +752,8 @@ def score(s: Session, config: str, meta: dict) -> dict:
         asr_wall_s=meta.get("asr_wall_s"),
         vram_peak_delta_mib=meta.get("vram_peak_delta_mib"),
         vram_asr_peak_delta_mib=meta.get("vram_asr_peak_delta_mib"),
+        # When the words and the times above were made.
+        inference_finished=meta.get("finished"),
         score_s=round(time.perf_counter() - t0, 1),
     )
     (d / "metrics.json").write_text(json.dumps(res, indent=2, default=str) + "\n", encoding="utf-8")
@@ -550,39 +772,34 @@ def signed(x) -> str:
     return "–" if x is None else f"{x:+d}"
 
 
-def model_info(name: str) -> dict:
-    manifest = json.loads((REPO / "manifests" / "models.json").read_text(encoding="utf-8"))
-    m = next((x for x in manifest if x["name"] == name), None)
-    if not m:
-        return {"name": name}
-    info = {"name": name, "repo": m["repo"], "revision": m["revision"], "file": m["file"], "sha256": m["sha256"]}
-    ver = MODELS_DIR / Path(*m["repo"].split("/")) / m["revision"] / (m["file"] + ".verified")
-    try:
-        kv = dict(ln.split("=", 1) for ln in ver.read_text().splitlines() if "=" in ln)
-        info["verified"] = kv.get("sha256") == m["sha256"]
-    except OSError:
-        info["verified"] = None
-    return info
+def model_line(meta: dict, role: str) -> str:
+    """A model as the run had it: its manifest entry and the SHA-256 of the
+    file, or that nobody hashed it."""
+    name = meta.get(role)
+    m = next((x for x in manifest("models") if x["name"] == name), None)
+    where = f" `{m['repo']}` rev `{m['revision'][:12]}`" if m else " (not in manifests/models.json)"
+    sha = (((meta.get("identity") or {}).get("models") or {}).get(role) or {}).get("sha256")
+    if not sha:
+        return f"{name}{where}, file not hashed when it ran"
+    pin = "" if not m else ", the manifest's file" if sha == m["sha256"] else f", NOT the manifest's `{m['sha256'][:16]}`"
+    return f"{name}{where} sha256 `{sha[:16]}`{pin}"
 
 
 def engine_commands(config: str, metas: dict[str, dict]) -> list[str]:
-    """The nemo-speech command lines diarist-core ran, from a run's engine.log,
-    with paths reduced to placeholders."""
-    for sid, meta in metas.items():
-        log_path = run_dir(config, sid) / "engine.log"
+    """The nemo-speech command lines diarist-core ran, from the runs'
+    engine.log files, with paths reduced to placeholders."""
+    cmds: list[str] = []
+    for meta in metas.values():
+        log_path = meta["dir"] / "engine.log"
         if not log_path.is_file():
             src = WORK / "data" / config / "audio" / str(meta.get("meeting_uid")) / "engine.log"
             if src.is_file():
                 shutil.copyfile(src, log_path)
         if not log_path.is_file():
             continue
-        cmds = []
-        for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            if not ln.startswith("$ "):
-                continue
-            args = [a.replace("\\\\", "\\") for a in re.findall(r'"((?:[^"\\]|\\.)*)"', ln)]
+        for _, *args in I.logged_commands(log_path.read_text(encoding="utf-8", errors="replace")):
             out = []
-            for a in args[1:]:
+            for a in args:
                 low = a.lower()
                 if low.endswith(".wav"):
                     a = "<wav>"
@@ -594,9 +811,55 @@ def engine_commands(config: str, metas: dict[str, dict]) -> list[str]:
             cmd = "nemo-speech " + " ".join(out)
             if cmd not in cmds:
                 cmds.append(cmd)
-        if cmds:
-            return cmds
-    return []
+    return cmds
+
+
+def per_run(metas: dict[str, dict], names: dict[str, str], fn) -> str:
+    """fn(meta) of the runs behind a report: one value when they agree, else
+    each value with its sessions. (A value one run did not record is listed
+    apart; it need not be another one.)"""
+    groups: dict[str, list[str]] = {}
+    for sid, m in metas.items():
+        groups.setdefault(fn(m), []).append(names.get(sid, sid))
+    if len(groups) == 1:
+        return next(iter(groups))
+    return "by run: " + "; ".join(f"{v} ({', '.join(who)})" for v, who in groups.items())
+
+
+def inference_lines(metas: dict[str, dict], names: dict[str, str], failed: list[str]) -> list[str]:
+    """Where a report's words come from: how many sessions were transcribed for
+    it, the dates of the others, how far those were checked, and every runtime
+    and device involved."""
+    stored = {sid: m for sid, m in metas.items() if not m["inference"]["fresh"]}
+    out = [f"- Inference: {len(metas) - len(stored)} of {len(metas)} sessions transcribed for this report"]
+    if failed:
+        out.append(f"- NOT in this report, their transcription failed: {', '.join(failed)}")
+    if stored:
+        dates = sorted({I.made_day(m) or "an unrecorded date" for m in stored.values()})
+        checked = all(m["inference"]["checked"] for m in stored.values())
+        out[0] += (
+            f"; {len(stored)} from stored runs of {', '.join(dates)}, "
+            + ("reused because audio, runtime, diarist-cli, models, settings, environment and device are the same now"
+               if checked else
+               "rescored as they are (`--metrics-only`): not compared with the runtime, models or audio of today")
+        )
+        differs: dict[str, list[str]] = {}
+        for sid, m in stored.items():
+            for d in m["inference"]["differs"]:
+                differs.setdefault(I.explain([d]), []).append(names.get(sid, sid))
+        out += [f"- NOT this config as it stands now (stored -> now): {what} ({', '.join(who)})" for what, who in differs.items()]
+    groups = I.by_runtime(metas)
+    how = I.mix(list(metas.values()))
+    if how:
+        out.append(f"- Engine: runtimes or devices {how}. The report's means and maxima may describe none of them alone:")
+        out += [f"  - {label}: {', '.join(names.get(x, x) for x in sids)}" for label, sids in groups.items()]
+    else:
+        out.append(f"- Engine: {next(iter(groups))}")
+    env = sorted({k for m in metas.values() for k in (m.get("identity") or {}).get("environment") or {}})
+    if env:
+        # Names only: a value can be a path of this PC.
+        out.append(f"- Environment variables that reached the runtime: {', '.join(env)} (values in run.json)")
+    return out
 
 
 def mean_max(rows: list[dict], key: str) -> tuple[float | None, float | None]:
@@ -740,18 +1003,40 @@ def lookahead_of(cfg: dict, meta: dict) -> str:
     return "not recorded (a diarist-cli build from before 0.1.0-beta.2 passes the runtime default, 1)"
 
 
-def write_report(config: str, cfg: dict, results: list[dict], metas: dict[str, dict], path: Path) -> None:
+def punctuation_line(meta: dict) -> str:
+    if not meta.get("punctuation"):
+        return "off (`transcript.punctuation = off` in the data root)"
+    model = (((meta.get("identity") or {}).get("models") or {}).get("punctuation") or {}).get("name")
+    return (
+        f"on (`transcript.punctuation = auto`, model {model or 'not recorded'}); words, times and speakers are "
+        "unchanged by construction, so cpWER, tcpWER and WDER equal the unpunctuated run's, while segments end at "
+        "sentence ends, which moves DER, JER and ORC-WER"
+    )
+
+
+def loops_line(meta: dict) -> str:
+    if not meta.get("collapse_loops"):
+        return "not collapsed"
+    if meta.get("loops") is None:
+        return "collapse asked for, but the diarist-cli build has none"
+    return "collapsed (`transcript.collapse_loops = on`, the app's default)"
+
+
+def write_report(config: str, cfg: dict, results: list[dict], metas: dict[str, dict], path: Path,
+                 failed: list[str] = ()) -> None:
+    """The report of `results`. Its setup section describes the runs (`metas`,
+    their run.json), never the folders the harness is pointed at now."""
     today = dt.date.today().isoformat()
-    any_meta = next(iter(metas.values()), {})
-    asr, diar = model_info(cfg["asr"]), model_info(cfg["diarizer"])
+    names = {r["session"]: r["label"] for r in results}
     order = {g: i for i, g in enumerate(GROUP_ORDER)}
     results = sorted(results, key=lambda r: (order.get(r["group"], 99), r["label"]))
     attr = [r for r in results if r["group"] in ("tuning", "heldout")]
     gate = [r for r in results if r["group"] not in PUBLIC_GROUPS]
     langs = sorted({r.get("language") or cfg["language"] for r in results})
     other_langs = [x for x in langs if lang_base(x) != "en"]
-    total_wall = sum(m.get("wall_s") or 0 for m in metas.values())
-    total_audio = sum(m.get("audio_s") or 0 for m in metas.values())
+    fresh = {sid: m for sid, m in metas.items() if m["inference"]["fresh"]}
+    total_wall = sum(m.get("wall_s") or 0 for m in fresh.values())
+    total_audio = sum(m.get("audio_s") or 0 for m in fresh.values())
     lines = [
         f"# Eval: {config} ({today})",
         "",
@@ -759,42 +1044,31 @@ def write_report(config: str, cfg: dict, results: list[dict], metas: dict[str, d
         "",
         "## Setup",
         "",
-        f"- Date: {today}",
-        f"- diarist-cli: `{CLI.name}` sha256 `{(any_meta.get('cli_sha256') or sha256_file(CLI))[:16]}` (built from this repo; see tools/eval/.bin)",
-        f"- Engine: nemo-speech {any_meta.get('engine_version') or '?'} (`{ENGINE_DIR.name}`)",
-        f"- ASR: {asr.get('name')} `{asr.get('repo')}` rev `{asr.get('revision', '')[:12]}` sha256 `{asr.get('sha256', '')[:16]}`"
-        f" (local .verified matches: {asr.get('verified')})",
-        f"- Diarizer: {diar.get('name')} `{diar.get('repo')}` rev `{diar.get('revision', '')[:12]}` sha256 `{diar.get('sha256', '')[:16]}`"
-        f" (local .verified matches: {diar.get('verified')}); preset {diar_preset_of(cfg, any_meta)}",
-        f"- Decoder lookahead (`rnnt_right_context`): {lookahead_of(cfg, any_meta)}",
-        "- Punctuation: "
-        + (
-            f"on (`transcript.punctuation = auto`, model {punctuation_model(cfg)}); words, times and speakers are "
-            "unchanged by construction, so cpWER, tcpWER and WDER equal the unpunctuated run's, while segments end at "
-            "sentence ends, which moves DER, JER and ORC-WER"
-            if punctuation_of(cfg)
-            else "off (`transcript.punctuation = off` in the data root)"
-        ),
-        "- Repeated-token loops: "
-        + (
-            "collapsed (`transcript.collapse_loops = on`, the app's default; "
-            f"{sum((m.get('loops') or {}).get('words_removed') or 0 for m in metas.values())} words removed over these runs"
-            + ("; some runs come from a diarist-cli build without the collapse" if any(m.get("loops") is None for m in metas.values()) else "")
-            + ")"
-            if collapse_loops_of(cfg)
-            else "not collapsed (`transcript.collapse_loops = off` in the data root)"
-        ),
-        f"- diarist-cli flags: `transcribe <16 kHz wav> --language {cfg['language']} --rttm --format json --out ..."
-        + "".join(f" {a}" for a in engine_arg_flags(cfg))
-        + "`, then `export --format rttm`"
-        + (f" (sessions with their own language pass it instead: {', '.join(other_langs)})" if other_langs else ""),
+        f"- Scored: {today}",
+        *inference_lines(metas, names, failed),
+        "- diarist-cli: " + per_run(metas, names, lambda m: f"sha256 `{str(m.get('cli_sha256') or 'not recorded')[:16]}`")
+        + " (built from this repo; see tools/eval/.bin)",
+        f"- ASR: {per_run(metas, names, lambda m: model_line(m, 'asr'))}",
+        f"- Diarizer: {per_run(metas, names, lambda m: model_line(m, 'diarizer'))}; "
+        f"preset {per_run(metas, names, lambda m: diar_preset_of(m, m))}",
+        f"- Decoder lookahead (`rnnt_right_context`): {per_run(metas, names, lambda m: lookahead_of(m, m))}",
+        f"- Punctuation: {per_run(metas, names, lambda m: punctuation_line(m))}",
+        f"- Repeated-token loops: {per_run(metas, names, loops_line)}; "
+        f"{sum((m.get('loops') or {}).get('words_removed') or 0 for m in metas.values())} words removed over these runs",
+        "- diarist-cli flags: "
+        + per_run(metas, names, lambda m: "`transcribe <16 kHz wav> --language <language> --rttm --format json --out ..."
+                  + "".join(f" {a}" for a in engine_arg_flags(m)) + "`")
+        + f", then `export --format rttm`; language {', '.join(langs)}",
         "- Engine command lines (from diarist-core's engine.log): "
         + "; ".join(f"`{c}`" for c in engine_commands(config, metas)),
         "- Word-to-speaker fusion: the runtime's own tags (start-anchored argmax); no app-side smoothing yet",
         f"- Text normaliser: {NORMALIZER_NAME}"
         + "".join(f"; {x}: {normalizer_name(x)}" for x in other_langs),
-        f"- GPU wall time for these runs: {total_wall / 60:.1f} min for {total_audio / 60:.0f} min of audio"
-        f" ({total_audio / max(total_wall, 1e-9):.1f}x real time; includes the standalone diarize pass)",
+        f"- Speed, measured for this report on {len(fresh)} of {len(metas)} sessions: {total_wall / 60:.1f} min of GPU wall "
+        f"time for {total_audio / 60:.0f} min of audio ({total_audio / max(total_wall, 1e-9):.1f}x real time; includes the "
+        "standalone diarize pass where it ran)"
+        if fresh else "- Speed: not measured, nothing was transcribed for this report",
+        *(f"- VRAM not measured: {n}" for n in sorted({m.get("vram_not_measured") for m in fresh.values()} - {None})),
         "",
         "## Quality bar (docs/00)",
         "",
@@ -856,17 +1130,19 @@ def write_report(config: str, cfg: dict, results: list[dict], metas: dict[str, d
         "",
         "Wall s covers the whole diarist-cli run (audio decode, transcribe, the standalone diarize pass of `--rttm`, import). "
         "Transcribe s is the `nemo-speech transcribe` step alone (engine.log creation to its words JSON). "
-        "VRAM is the peak nvidia-smi delta during the transcribe step over the reading before the run (research/08 pitfall 10); – when not sampled.",
+        "VRAM is the peak nvidia-smi delta during the transcribe step over the reading before the run (research/08 pitfall 10); – when not sampled. "
+        "The speed columns are for sessions transcribed for this report only: a stored run has –, its times are in its run.json.",
         "",
         "| Session | Ref source | Ref words | Hyp words | Aligned | Near-change words | Ref changes | ORC-WER | Wall s | × real time | Transcribe s | VRAM Δ MiB |",
         "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for r in results:
-        rt = r["audio_s"] / r["wall_s"] if r.get("wall_s") else None
+        timed = r if r["session"] in fresh else {}
+        rt = r["audio_s"] / timed["wall_s"] if timed.get("wall_s") else None
         lines.append(
             f"| {r['label']} | {r['ref_source']} | {r['ref_words']} | {r['hyp_words']} | {r['wder_pairs']} | "
-            f"{r['wder_near_pairs']} | {r['ref_changes']} | {pct(r.get('orcwer'))} | {r.get('wall_s') or '–'} | "
-            f"{f'{rt:.1f}' if rt else '–'} | {r.get('asr_wall_s') or '–'} | {r.get('vram_asr_peak_delta_mib') or '–'} |"
+            f"{r['wder_near_pairs']} | {r['ref_changes']} | {pct(r.get('orcwer'))} | {timed.get('wall_s') or '–'} | "
+            f"{f'{rt:.1f}' if rt else '–'} | {timed.get('asr_wall_s') or '–'} | {timed.get('vram_asr_peak_delta_mib') or '–'} |"
         )
     lines += [
         "",
@@ -909,7 +1185,7 @@ def print_summary(results: list[dict]) -> None:
 def export_for_correction(s: Session, config: str) -> None:
     d = run_dir(config, s.id)
     if not (d / "transcript.json").is_file():
-        raise SystemExit(f"no cached run for {s.id} under config {config}; run it first")
+        raise SystemExit(f"no stored run for {s.id} under config {config}; run it first")
     doc = json.loads((d / "transcript.json").read_text(encoding="utf-8"))
     segs, _ = M.hyp_from_export(doc, s.id)
     out = REFS_OVERRIDE / s.id / "draft.seglst.jsonl"
@@ -988,41 +1264,23 @@ def fleurs_language(lang: str, mode: str) -> str:
     return {"given": FLEURS_TAGS[lang], "short": lang, "auto": "auto"}[mode]
 
 
-def run_fleurs(config: str, cfg: dict, langs: list[str], mode: str, force: bool, metrics_only: bool) -> list[dict]:
-    data = None
-    out = []
+def run_fleurs(config: str, cfg: dict, langs: list[str], mode: str, **how) -> tuple[list[dict], list[Session]]:
+    """(rows, those whose transcription failed); `how` goes to runs_for."""
+    jobs = []
     for lang in langs:
-        root = FLEURS / lang
+        root, rid = FLEURS / lang, f"fleurs-{lang}-{mode}"
         if not (root / "meta.json").is_file():
             raise SystemExit(f"{root} missing: run `uv run python -I fleurs_fetch.py --langs {lang}`")
-        fmeta = json.loads((root / "meta.json").read_text(encoding="utf-8"))
-        tag = fleurs_language(lang, mode)
-        rid = f"fleurs-{lang}-{mode}"
-        d = run_dir(config, rid)
-        meta = None
-        try:
-            meta = json.loads((d / "run.json").read_text(encoding="utf-8"))
-            if (
-                meta.get("status") != "ok" or meta.get("language") != tag or meta.get("asr") != cfg["asr"]
-                or list(meta.get("engine_args") or []) != list(cfg.get("engine_args") or [])
-                or bool(meta.get("punctuation", False)) != punctuation_of(cfg)
-                or bool(meta.get("collapse_loops", False)) != collapse_loops_of(cfg)
-                or int(meta.get("audio_shift_ms") or 0) != audio_shift_ms(cfg)
-                or meta.get("audio_peak_dbfs") != audio_peak_dbfs(cfg)
-            ):
-                meta = None
-        except (OSError, ValueError):
-            meta = None
-        if (meta is None or force) and not metrics_only:
-            data = data or prepare_data_root(config, cfg)
-            s = Session(id=rid, label=rid, kind="fleurs", group="fleurs", audio=root / "audio.wav")
-            meta = transcribe(
-                s, config, cfg, data, language=tag, run_id=rid, diarize=False,
-                wav=root / "audio.wav", duration=fmeta["duration_s"],
-            )
+        s = Session(id=rid, label=rid, kind="fleurs", group="fleurs", audio=root / "audio.wav", language=lang)
+        jobs.append((s, fleurs_language(lang, mode)))
+    metas, failed = runs_for(jobs, config, cfg, diarize=False, **how)
+    out = []
+    for s, tag in jobs:
+        rid, lang, meta = s.id, s.language, metas.get(s.id)
         if meta is None:
-            log(f"[{rid}] no cached run for {config}; skipped")
             continue
+        d, root = meta["dir"], FLEURS / lang
+        fmeta = json.loads((root / "meta.json").read_text(encoding="utf-8"))
         refs = [json.loads(ln) for ln in (root / "refs.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
         doc = json.loads((d / "transcript.json").read_text(encoding="utf-8"))
         hyp_text = " ".join(s["text"] for s in sorted(doc.get("segments", []), key=lambda s: s["start_ms"]))
@@ -1033,27 +1291,36 @@ def run_fleurs(config: str, cfg: dict, langs: list[str], mode: str, force: bool,
             detected = json.loads((d / "engine.words.json").read_text(encoding="utf-8")).get("languages")
         except (OSError, ValueError):
             pass
-        ms = lookahead_ms(cfg)
+        ms = lookahead_ms(meta)
         card = CARD.get(lang)
         res.update(
             config=config, lang=lang, mode=mode, tag=tag, metric="CER" if lang in CER_LANGS else "WER",
             utterances=len(refs), audio_s=fmeta["duration_s"], wall_s=meta.get("wall_s"),
             asr_wall_s=meta.get("asr_wall_s"), detected=detected, lookahead_ms=ms,
-            card=(card[1 if mode == "auto" else 0].get(ms) if card and cfg["asr"] == "nemotron-3.5" else None),
+            card=(card[1 if mode == "auto" else 0].get(ms) if card and meta["asr"] == "nemotron-3.5" else None),
+            asr=meta["asr"], inference_finished=meta.get("finished"),
         )
         (d / "metrics.json").write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if not meta["inference"]["fresh"]:
+            log(f"[{rid}] scored from the stored run of {I.made_on(meta)}")
         log(f"[{rid}] {res['metric']} {100 * res['er']:.1f} % ({res['ref_units']} ref units), detected {detected}")
         out.append(res)
-    return out
+    return out, failed
 
 
 def fleurs_report(path: Path, configs: dict) -> None:
-    """One table over every cached FLEURS run (all configs and modes)."""
-    rows = []
-    for mj in sorted((WORK / "runs").glob("*/fleurs-*/metrics.json")):
+    """One table over the current FLEURS runs (all configs and modes)."""
+    rows, metas = [], {}
+    for folder in sorted((WORK / "runs").glob("*/fleurs-*")):
+        mj = I.current(folder) / "metrics.json"
+        if not mj.is_file():
+            continue
         r = json.loads(mj.read_text(encoding="utf-8"))
         if r.get("config") in configs:
             rows.append(r)
+            meta = I.read_run(mj.parent) or {}
+            r["made"] = I.made_on(meta)
+            metas[f"{r['config']} {r['lang']} {r['mode']}"] = meta
     order = list(FLEURS_TAGS)
     rows.sort(key=lambda r: (order.index(r["lang"]) if r["lang"] in order else 99, r["config"], r["mode"]))
     today = dt.date.today().isoformat()
@@ -1067,15 +1334,17 @@ def fleurs_report(path: Path, configs: dict) -> None:
         "punctuation and symbols removed (combining marks kept). Card = the model card's FLEURS number at the same "
         "lookahead and mode (full test split, NVIDIA's normaliser), for Nemotron 3.5 only.",
         "",
-        "| Lang | Config | ASR | Lookahead | Mode | Tag passed | Detected | Utt | Ref units | WER/CER | Sub | Del | Ins | Card | Transcribe s |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        *I.stored_runs_note(metas),
+        "",
+        "| Lang | Config | ASR | Lookahead | Mode | Tag passed | Detected | Utt | Ref units | WER/CER | Sub | Del | Ins | Card | Run made | Transcribe s then |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for r in rows:
         cfg = configs.get(r["config"], {})
         lines.append(
-            f"| {r['lang']} | {r['config']} | {cfg.get('asr', '?')} | {r['lookahead_ms']} ms | {r['mode']} | `{r['tag']}` | "
+            f"| {r['lang']} | {r['config']} | {r.get('asr') or cfg.get('asr', '?')} | {r['lookahead_ms']} ms | {r['mode']} | `{r['tag']}` | "
             f"{', '.join(r.get('detected') or []) or '–'} | {r['utterances']} | {r['ref_units']} | {pct(r['er'])} ({r['metric']}) | "
-            f"{r['sub']} | {r['del']} | {r['ins']} | {r['card'] if r.get('card') is not None else '–'} | {r.get('asr_wall_s') or '–'} |"
+            f"{r['sub']} | {r['del']} | {r['ins']} | {r['card'] if r.get('card') is not None else '–'} | {r['made']} | {r.get('asr_wall_s') or '–'} |"
         )
     lines += [
         "",
@@ -1087,6 +1356,18 @@ def fleurs_report(path: Path, configs: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines), encoding="utf-8", newline="\n")
     log(f"wrote {path}")
+
+
+def command_line(ap: argparse.ArgumentParser, a: argparse.Namespace, **change) -> str:
+    """This command with some arguments changed, quoted for bash and PowerShell,
+    and under it the DIARIST_EVAL_* variables it needs: they choose the engine."""
+    out = ["uv", "run", "python", "-I", "run.py"]
+    for x in ap._actions:
+        v = {**vars(a), **change}.get(x.dest)
+        if v is not None and v != x.default:
+            out += x.option_strings[:1] if v is True else [x.option_strings[0], str(v)]
+    env = [f"{k}={v}" for k, v in sorted(os.environ.items()) if k.startswith("DIARIST_EVAL_")]
+    return shlex.join(out) + (f"\n  with these variables set, as now: {'; '.join(env)}" if env else "")
 
 
 def main() -> None:
@@ -1102,14 +1383,17 @@ def main() -> None:
         help="sessions.toml (private, default) or sessions.public.toml (the public sets, docs/05 Extend)",
     )
     ap.add_argument("--configs-file", type=Path, default=EVAL_DIR / "configs.toml")
-    ap.add_argument("--force", action="store_true", help="re-transcribe even when cached")
+    ap.add_argument("--force", action="store_true", help="transcribe again whatever is stored (the stored runs are kept)")
     ap.add_argument("--transcribe-only", action="store_true")
     ap.add_argument(
         "--no-diar-pass", action="store_true",
         help="leave out the standalone diarize pass of --rttm (about half the GPU time; the transcript, its tags "
         "and the transcribe step are unchanged; the report then has no standalone-diarizer rows)",
     )
-    ap.add_argument("--metrics-only", action="store_true", help="never run the GPU; skip sessions without a cached run")
+    ap.add_argument("--metrics-only", action="store_true",
+                    help="never run the GPU: rescore the stored runs whatever they were made with, and say so in the report")
+    ap.add_argument("--before", metavar="DATE", type=lambda x: dt.datetime.fromisoformat(x).isoformat(),
+                    help="with --metrics-only: score the newest runs finished before this date (2026-12-24 or 2026-12-24T15:00)")
     ap.add_argument("--export-for-correction", metavar="SESSION")
     ap.add_argument("--out", type=Path, help="report path (default docs/eval/<date>-<config>.md)")
     ap.add_argument("--no-report", action="store_true")
@@ -1122,7 +1406,7 @@ def main() -> None:
         help="given: the tag the runtime honours (ja-JP, es-US, pt-BR, bare de fr it hi en); "
         "short: the app's bare code; auto: detection",
     )
-    ap.add_argument("--fleurs-report", action="store_true", help="write docs/eval/<date>-fleurs.md from cached FLEURS runs")
+    ap.add_argument("--fleurs-report", action="store_true", help="write docs/eval/<date>-fleurs.md from stored FLEURS runs")
     a = ap.parse_args()
 
     configs = tomllib.loads(a.configs_file.read_text(encoding="utf-8"))
@@ -1142,14 +1426,22 @@ def main() -> None:
         raise SystemExit(
             f"config {a.config} is scored from replayed cached words (gapfill.py run); use --metrics-only"
         )
+    if a.before and (cfg.get("replay") or not a.metrics_only):
+        raise SystemExit("--before goes with --metrics-only, on a config that is transcribed")
     if a.fleurs:
         langs = list(FLEURS_TAGS) if a.fleurs == "all" else [x.strip() for x in a.fleurs.split(",") if x.strip()]
         for lang in langs:
             if lang not in FLEURS_TAGS:
                 raise SystemExit(f"unknown language {lang!r}; known: {', '.join(FLEURS_TAGS)}")
-        res = run_fleurs(a.config, cfg, langs, a.fleurs_language, a.force, a.metrics_only)
+        def command(left):
+            return command_line(ap, a, force=True, fleurs=",".join(s.language for s in left))
+
+        res, failed = run_fleurs(a.config, cfg, langs, a.fleurs_language, force=a.force, metrics_only=a.metrics_only,
+                                 command=command, before=a.before)
         for r in res:
             print(f"{r['lang']:<4}{r['mode']:<7}{r['tag']:<8}{r['metric']} {100 * r['er']:5.1f}  card {r['card']}")
+        if failed:
+            raise SystemExit(still_to_do(failed, a.force, command))
         return
     sessions = load_sessions(a.sessions_file)
     if a.export_for_correction:
@@ -1165,40 +1457,38 @@ def main() -> None:
         if not ids:
             raise SystemExit(f"no session in groups {', '.join(sorted(groups))}")
 
-    data = None
-    metas: dict[str, dict] = {}
-    for sid in ids:
-        s = sessions[sid]
-        lang = session_language(s, cfg)
-        if not asr_covers(cfg, lang):
-            log(f"[{sid}] skipped: {cfg['asr']} does not cover language {lang}")
-            continue
-        meta = None if a.force else cached(a.config, sid, cfg, lang)
-        if meta is None and not a.metrics_only:
-            if not CLI.is_file():
-                raise SystemExit(f"{CLI} missing: build diarist-cli once and copy it there (README)")
-            data = data or prepare_data_root(a.config, cfg)
-            meta = transcribe(s, a.config, cfg, data, language=lang, diar_pass=not a.no_diar_pass)
-        if meta is None:
-            log(f"[{sid}] no cached run for {a.config}; skipped")
-            continue
-        metas[sid] = meta
+    def command(left):
+        # --transcribe-only: a report on the rest would replace the whole one.
+        return command_line(ap, a, force=True, transcribe_only=True, sessions=",".join(s.id for s in left), groups=None)
+
+    metas, failed = runs_for(
+        [(sessions[sid], session_language(sessions[sid], cfg)) for sid in ids], a.config, cfg, force=a.force,
+        metrics_only=a.metrics_only, command=command, before=a.before, diar_pass=not a.no_diar_pass,
+    )
+    trouble = still_to_do(failed, a.force, command) if failed else None
     if a.transcribe_only:
+        if trouble:
+            raise SystemExit(trouble)
         return
     results = []
     for sid, meta in metas.items():
         log(f"[{sid}] scoring")
-        results.append(score(sessions[sid], a.config, meta))
+        results.append(score(sessions[sid], meta))
     if not results:
-        raise SystemExit("nothing to score")
+        raise SystemExit(trouble or "nothing to score")
     print_summary(results)
+    stored = sum(not m["inference"]["fresh"] for m in metas.values())
+    if stored:
+        log(f"{stored} of {len(results)} results score stored runs, not inference made now")
     if not a.no_report:
         # sessions.public.toml -> <date>-<config>-public.md, so a run of the
         # public sets never overwrites the gate report of the same day.
         stem = a.sessions_file.stem.removeprefix("sessions").lstrip(".")
         suffix = f"-{stem}" if stem else ""
         out = a.out or DOCS_EVAL / f"{dt.date.today().isoformat()}-{a.config}{suffix}.md"
-        write_report(a.config, cfg, results, metas, out)
+        write_report(a.config, cfg, results, metas, out, [s.label for s in failed])
+    if trouble:
+        raise SystemExit(trouble)
 
 
 if __name__ == "__main__":

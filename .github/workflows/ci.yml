@@ -112,3 +112,4 @@ jobs:
         run: |
           uv run --locked python -I test_metrics.py
           uv run --locked python -I test_gapfill.py
+          uv run --locked python -I test_identity.py
