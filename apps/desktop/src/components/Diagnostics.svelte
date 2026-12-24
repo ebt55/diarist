@@ -304,7 +304,7 @@
           <dt>Issues</dt>
           <dd class="mono small">
             degraded {rec.issues.degraded} · engine down {rec.issues.engine_down} · restarts {rec.issues.restarts} ·
-            sound without text {rec.issues.stalled} · gaps {rec.issues.gaps} ({rec.issues.gap_ms} ms) · device changes
+            sound without text {rec.issues.stalled} · text not saved {rec.issues.unsaved} · gaps {rec.issues.gaps} ({rec.issues.gap_ms} ms) · device changes
             {rec.issues.device_changes}
           </dd>
         {/if}

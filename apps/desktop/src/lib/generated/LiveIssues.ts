@@ -33,7 +33,11 @@ device_changes: number,
  */
 stalled: number, 
 /**
- * Sessions that did not end cleanly at Stop: an error, no confirmed end,
- * or last words that were never final.
+ * Channels whose session did not end cleanly at Stop: an error, no
+ * confirmed end, last words that were never final, or no open session.
  */
-unfinished: number, };
+unfinished: number, 
+/**
+ * Times the store began to refuse a channel's live words.
+ */
+unsaved: number, };

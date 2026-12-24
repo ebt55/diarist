@@ -365,7 +365,9 @@ pub fn record(ctx: &Ctx, args: RecordArgs) -> CliResult {
     );
     eprintln!(
         "post-pass {} (job {})",
-        if out.post_pass.transcribe && out.issues.stalled + out.issues.unfinished > 0 {
+        if out.post_pass.transcribe
+            && out.issues.stalled + out.issues.unfinished + out.issues.unsaved > 0
+        {
             "running; the live text may be incomplete, so both channels are transcribed again"
         } else if out.post_pass.transcribe {
             "running"

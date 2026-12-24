@@ -18,13 +18,16 @@
 //! to a working one could take that one down too; the recording goes on and is
 //! transcribed again after Stop.
 //!
-//! At the end the worker closes the session and says how that went
-//! ([`FeedReport::unfinished`]). It waits [`CLOSE_TIMEOUT`] at most, also for a
-//! `close` that never returns.
+//! The feed ends when the pipeline drops its [`FeedTx`]. The worker sees that at
+//! once, not only when the queue is empty, and opens no session from then on.
+//! It hands over what is queued, closes the session and says how that went
+//! ([`FeedReport::unfinished`]). All of it together has [`CLOSE_TIMEOUT`],
+//! whatever `open`, `push` or `close` do: [`FeedWorker::join`] leaves a worker
+//! that takes longer behind.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -48,10 +51,19 @@ pub enum FeedTransition {
     Recovered,
 }
 
+/// The pipeline dropped its [`FeedTx`].
+#[derive(Debug, Clone, Copy)]
+struct End {
+    at: Instant,
+    /// It never dropped a frame.
+    whole: bool,
+}
+
 /// The pipeline's end of the feed.
 pub struct FeedTx {
     tx: SyncSender<Frame>,
     queued: Arc<AtomicUsize>,
+    end: Arc<OnceLock<End>>,
     capacity: usize,
     recover_below: usize,
     degraded: bool,
@@ -64,6 +76,7 @@ pub struct FeedTx {
 pub struct FeedRx {
     rx: Receiver<Frame>,
     queued: Arc<AtomicUsize>,
+    end: Arc<OnceLock<End>>,
 }
 
 /// A feed holding at most `capacity` frames that recovers below `recover_below`.
@@ -71,17 +84,19 @@ pub fn feed(capacity: usize, recover_below: usize) -> (FeedTx, FeedRx) {
     let capacity = capacity.max(1);
     let (tx, rx) = mpsc::sync_channel(capacity);
     let queued = Arc::new(AtomicUsize::new(0));
+    let end = Arc::new(OnceLock::new());
     (
         FeedTx {
             tx,
             queued: Arc::clone(&queued),
+            end: Arc::clone(&end),
             capacity,
             recover_below: recover_below.min(capacity - 1),
             degraded: false,
             closed: false,
             dropped: 0,
         },
-        FeedRx { rx, queued },
+        FeedRx { rx, queued, end },
     )
 }
 
@@ -146,6 +161,17 @@ impl FeedTx {
     }
 }
 
+impl Drop for FeedTx {
+    /// Ends the feed. The channel itself only closes for the worker once the
+    /// queue is empty.
+    fn drop(&mut self) {
+        let _ = self.end.set(End {
+            at: Instant::now(),
+            whole: self.dropped == 0,
+        });
+    }
+}
+
 impl FeedRx {
     pub fn recv_timeout(&self, d: Duration) -> std::result::Result<Frame, RecvTimeoutError> {
         let f = self.rx.recv_timeout(d)?;
@@ -197,6 +223,8 @@ pub enum Unfinished {
     Hung,
     /// `Done` came while the last words were not marked final.
     OpenUtterance,
+    /// No session was open at the end.
+    NotOpen,
     /// The feed worker panicked.
     Panicked,
 }
@@ -209,6 +237,7 @@ impl std::fmt::Display for Unfinished {
             Self::NoDone => f.write_str("the session did not confirm its end"),
             Self::Hung => f.write_str("the session did not close in time"),
             Self::OpenUtterance => f.write_str("the last words were never final"),
+            Self::NotOpen => f.write_str("no session was open at the end"),
             Self::Panicked => f.write_str("the feed worker panicked"),
         }
     }
@@ -219,11 +248,10 @@ impl std::fmt::Display for Unfinished {
 pub struct FeedReport {
     pub frames_pushed: u64,
     pub frames_dithered: u64,
-    /// Frames received while no session was open.
+    /// Frames no session took.
     pub frames_lost: u64,
     pub restarts: u32,
-    /// Why the last session did not end cleanly. `None` also when no session
-    /// was open at the end: [`FeedNotice::Down`] reported that.
+    /// Why the feed did not end with a cleanly closed session.
     pub unfinished: Option<Unfinished>,
 }
 
@@ -232,23 +260,72 @@ pub type SessionOpener = Box<dyn FnMut() -> Result<Box<dyn LiveSession>> + Send>
 /// Receives the worker's notices.
 pub type FeedNotify = Arc<dyn Fn(Channel, FeedNotice) + Send + Sync>;
 
+/// What [`FeedWorker::join`] sees of a worker that may not come back.
+#[derive(Default)]
+struct Progress {
+    report: FeedReport,
+    /// An `open` is running.
+    opening: bool,
+}
+
+fn lock(p: &Mutex<Progress>) -> MutexGuard<'_, Progress> {
+    p.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// A running feed worker.
 pub struct FeedWorker {
     stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<FeedReport>>,
+    handle: Option<JoinHandle<()>>,
+    progress: Arc<Mutex<Progress>>,
+    queued: Arc<AtomicUsize>,
+    end: Arc<OnceLock<End>>,
+    close: Duration,
 }
+
+/// What [`FeedWorker::join`] waits beyond [`FeedLimits::close`], so that the
+/// worker's own account of a close that took too long gets through.
+const JOIN_SLACK: Duration = Duration::from_millis(500);
 
 impl FeedWorker {
     /// Waits for the worker to drain the queue (the pipeline dropped its
-    /// [`FeedTx`]), close the session and forward its last events.
+    /// [`FeedTx`]), close the session and forward its last events: for
+    /// [`FeedLimits::close`] from the end of the feed (and half a second),
+    /// whatever the session does. An `open` still running then is waited for
+    /// as long, but only while it could give the channel all its words: once
+    /// a frame was lost, the recording is transcribed again anyway. A worker
+    /// that is not waited for any longer closes its session, also one that
+    /// opens later, and ends on its own.
     pub fn join(mut self) -> FeedReport {
-        match self.handle.take().map(JoinHandle::join) {
-            Some(Ok(report)) => report,
-            _ => FeedReport {
-                unfinished: Some(Unfinished::Panicked),
-                ..FeedReport::default()
-            },
+        let Some(handle) = self.handle.take() else {
+            return FeedReport::default();
+        };
+        let end = self.end.get().copied().unwrap_or(End {
+            at: Instant::now(),
+            whole: true,
+        });
+        while !handle.is_finished() {
+            let p = lock(&self.progress);
+            let in_vain = p.opening && (!end.whole || p.report.frames_lost > 0);
+            if in_vain || end.at.elapsed() >= self.close + JOIN_SLACK {
+                self.abort();
+                let mut report = p.report.clone();
+                report.frames_lost += self.queued.load(Ordering::SeqCst) as u64;
+                report.unfinished = Some(if p.opening {
+                    Unfinished::NotOpen
+                } else {
+                    Unfinished::NoDone
+                });
+                return report;
+            }
+            drop(p);
+            std::thread::sleep(Duration::from_millis(5));
         }
+        let panicked = handle.join().is_err();
+        let mut report = lock(&self.progress).report.clone();
+        if panicked {
+            report.unfinished = Some(Unfinished::Panicked);
+        }
+        report
     }
 
     /// Asks the worker to stop without waiting for the queue to drain.
@@ -257,7 +334,8 @@ impl FeedWorker {
     }
 }
 
-/// How long `close` may take to deliver the last events.
+/// How long the end of a feed may take: an `open` that is still running, the
+/// queued frames and the session's `close` with its last events.
 pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// What a worker tolerates of its session.
@@ -337,8 +415,9 @@ fn close_session(
 }
 
 /// Starts the worker: frames from `rx` go to the session `open` returns;
-/// a failed session is reopened every `retry_every`; `limits` say when one is
-/// reported that does not fail but does not work either.
+/// a session that failed or did not open is opened again `retry_every` after
+/// that, until the feed ends; `limits` say when one is reported that does not
+/// fail but does not work either.
 pub fn spawn_feed_worker(
     channel: Channel,
     rx: FeedRx,
@@ -348,94 +427,91 @@ pub fn spawn_feed_worker(
     limits: FeedLimits,
 ) -> FeedWorker {
     let stop = Arc::new(AtomicBool::new(false));
-    let stop_w = Arc::clone(&stop);
+    let progress = Arc::new(Mutex::new(Progress::default()));
+    let mut worker = FeedWorker {
+        stop: Arc::clone(&stop),
+        handle: None,
+        progress: Arc::clone(&progress),
+        queued: Arc::clone(&rx.queued),
+        end: Arc::clone(&rx.end),
+        close: limits.close,
+    };
     let handle = std::thread::Builder::new()
         .name(format!("feed-{channel}"))
         .spawn(move || {
-            let mut report = FeedReport::default();
             let mut session: Option<Box<dyn LiveSession>> = None;
-            let mut down_since: Option<Instant> = None;
+            // `Down` was reported and no `Up` since.
+            let mut down = false;
             let mut ever_up = false;
             let mut dither = 0x9E37_79B9u32 ^ (channel as u32).wrapping_mul(0x85EB_CA6B);
-            let try_open = |open: &mut SessionOpener,
-                            session: &mut Option<Box<dyn LiveSession>>,
-                            report: &mut FeedReport,
-                            ever_up: &mut bool,
-                            down_since: &mut Option<Instant>| {
-                match open() {
+            let mut try_open = |session: &mut Option<Box<dyn LiveSession>>, down: &mut bool| {
+                if rx.end.get().is_some() {
+                    return;
+                }
+                lock(&progress).opening = true;
+                let opened = open();
+                lock(&progress).opening = false;
+                // Nobody waits any more: a session goes to its `close` below.
+                let late = stop.load(Ordering::SeqCst);
+                match opened {
                     Ok(s) => {
                         *session = Some(s);
-                        if *ever_up {
-                            report.restarts += 1;
-                            notify(
-                                channel,
-                                FeedNotice::Up {
-                                    restarts: report.restarts,
-                                },
-                            );
-                        } else if down_since.is_some() {
+                        if late {
+                            return;
+                        }
+                        if ever_up {
+                            let restarts = {
+                                let r = &mut lock(&progress).report;
+                                r.restarts += 1;
+                                r.restarts
+                            };
+                            notify(channel, FeedNotice::Up { restarts });
+                        } else if *down {
                             notify(channel, FeedNotice::Up { restarts: 0 });
                         }
-                        *ever_up = true;
-                        *down_since = None;
+                        ever_up = true;
+                        *down = false;
                     }
                     Err(e) => {
-                        if down_since.is_none() {
-                            *down_since = Some(Instant::now());
-                            notify(
-                                channel,
-                                FeedNotice::Down {
-                                    reason: e.to_string(),
-                                },
-                            );
+                        if !*down && !late {
+                            *down = true;
+                            let reason = e.to_string();
+                            notify(channel, FeedNotice::Down { reason });
                         }
                     }
                 }
             };
-            try_open(
-                &mut open,
-                &mut session,
-                &mut report,
-                &mut ever_up,
-                &mut down_since,
-            );
+            try_open(&mut session, &mut down);
             let mut last_try = Instant::now();
             let mut watch = StallMonitor::new(limits.stall);
             loop {
-                if stop_w.load(Ordering::SeqCst) {
+                if stop.load(Ordering::SeqCst) {
                     break;
                 }
+                let mut failed = None;
                 match rx.recv_timeout(Duration::from_millis(50)) {
-                    Ok(mut frame) => match session.as_mut() {
-                        Some(s) => {
+                    Ok(mut frame) => {
+                        // Until a session has taken it.
+                        lock(&progress).report.frames_lost += 1;
+                        if let Some(s) = session.as_mut() {
                             if dither_silence(&mut frame.pcm, &mut dither) {
-                                report.frames_dithered += 1;
+                                lock(&progress).report.frames_dithered += 1;
                             }
                             match s.push(&frame.pcm, frame.pts_us) {
                                 Ok(()) => {
-                                    report.frames_pushed += 1;
+                                    let r = &mut lock(&progress).report;
+                                    r.frames_lost -= 1;
+                                    r.frames_pushed += 1;
                                     watch.frame(Instant::now(), &frame);
                                 }
-                                Err(e) => {
-                                    session = None;
-                                    down_since = Some(Instant::now());
-                                    last_try = Instant::now();
-                                    notify(
-                                        channel,
-                                        FeedNotice::Down {
-                                            reason: e.to_string(),
-                                        },
-                                    );
-                                }
+                                Err(e) => failed = Some(e.to_string()),
                             }
                         }
-                        None => report.frames_lost += 1,
-                    },
+                    }
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
-                if let Some(s) = session.as_mut() {
-                    let mut failed = None;
+                if let Some(s) = session.as_mut().filter(|_| failed.is_none()) {
                     loop {
                         match s.events().try_recv() {
                             Ok(ev) => {
@@ -463,45 +539,45 @@ pub fn spawn_feed_worker(
                             notify(channel, FeedNotice::Stall(change));
                         }
                     }
-                    if let Some(reason) = failed {
-                        session = None;
-                        down_since = Some(Instant::now());
-                        last_try = Instant::now();
-                        notify(channel, FeedNotice::Down { reason });
-                    }
+                }
+                if let Some(reason) = failed {
+                    session = None;
+                    down = true;
+                    last_try = Instant::now();
+                    notify(channel, FeedNotice::Down { reason });
                 }
                 if session.is_none() && last_try.elapsed() >= retry_every {
-                    last_try = Instant::now();
                     watch = StallMonitor::new(limits.stall);
-                    try_open(
-                        &mut open,
-                        &mut session,
-                        &mut report,
-                        &mut ever_up,
-                        &mut down_since,
-                    );
+                    try_open(&mut session, &mut down);
+                    last_try = Instant::now();
                 }
             }
-            if let Some(s) = session.take() {
-                report.unfinished = close_session(s, limits.close, |ev| {
-                    watch.event(&ev);
-                    notify(channel, FeedNotice::Engine(ev));
-                });
-                let end = watch.finish();
-                if end.missing {
-                    notify(channel, FeedNotice::Stall(StallChange::Missing));
-                }
-                if end.open && report.unfinished.is_none() {
-                    report.unfinished = Some(Unfinished::OpenUtterance);
-                }
+            let Some(s) = session.take() else {
+                lock(&progress).report.unfinished = Some(Unfinished::NotOpen);
+                return;
+            };
+            // What is left of the time the end has; a worker nobody waits for
+            // still closes its session properly.
+            let spent = match rx.end.get() {
+                Some(end) if !stop.load(Ordering::SeqCst) => end.at.elapsed(),
+                _ => Duration::ZERO,
+            };
+            let mut unfinished = close_session(s, limits.close.saturating_sub(spent), |ev| {
+                watch.event(&ev);
+                notify(channel, FeedNotice::Engine(ev));
+            });
+            let end = watch.finish();
+            if end.missing {
+                notify(channel, FeedNotice::Stall(StallChange::Missing));
             }
-            report
+            if end.open && unfinished.is_none() {
+                unfinished = Some(Unfinished::OpenUtterance);
+            }
+            lock(&progress).report.unfinished = unfinished;
         })
         .expect("spawn feed worker");
-    FeedWorker {
-        stop,
-        handle: Some(handle),
-    }
+    worker.handle = Some(handle);
+    worker
 }
 
 #[cfg(test)]
@@ -649,15 +725,216 @@ mod tests {
     #[test]
     fn a_worker_that_panicked_is_not_a_clean_end() {
         let (tx, rx) = feed(5, 2);
-        let worker = spawn_feed_worker(
+        let (open, began) = begins(|| panic!("fake open"));
+        let w = worker(rx, open, FeedLimits::default());
+        began.recv().unwrap();
+        assert_eq!(end(tx, w).0.unfinished, Some(Unfinished::Panicked));
+    }
+
+    /// Takes frames (or, with `stuck`, fails or hangs on them) and counts.
+    #[derive(Clone, Default)]
+    struct Counts {
+        pushed: Arc<AtomicUsize>,
+        closed: Arc<AtomicBool>,
+    }
+    struct Counting {
+        counts: Counts,
+        push: fn() -> Result<()>,
+        tx: mpsc::Sender<EngineEvent>,
+        rx: Receiver<EngineEvent>,
+    }
+    impl LiveSession for Counting {
+        fn push(&mut self, _: &[i16], _: u64) -> Result<()> {
+            (self.push)()?;
+            self.counts.pushed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn events(&mut self) -> &mut Receiver<EngineEvent> {
+            &mut self.rx
+        }
+        fn close(self: Box<Self>) -> Result<()> {
+            self.counts.closed.store(true, Ordering::SeqCst);
+            let _ = self.tx.send(EngineEvent::Done {
+                job_id: JobId("j".into()),
+                stats: Default::default(),
+            });
+            Ok(())
+        }
+    }
+    impl Counts {
+        fn session(&self, push: fn() -> Result<()>) -> Result<Box<dyn LiveSession>> {
+            let (tx, rx) = mpsc::channel();
+            let counts = self.clone();
+            Ok(Box::new(Counting {
+                counts,
+                push,
+                tx,
+                rx,
+            }))
+        }
+    }
+    fn down<T>() -> Result<T> {
+        Err(crate::error::CoreError::Engine("down".into()))
+    }
+    /// Far longer than an end may take.
+    const FOR_EVER: Duration = Duration::from_secs(6);
+    fn close_in(ms: u64) -> FeedLimits {
+        FeedLimits {
+            close: Duration::from_millis(ms),
+            ..FeedLimits::default()
+        }
+    }
+    fn worker(rx: FeedRx, open: SessionOpener, limits: FeedLimits) -> FeedWorker {
+        let quiet = Arc::new(|_, _| {});
+        spawn_feed_worker(
             Channel::Mic,
             rx,
-            Box::new(|| panic!("fake open")),
-            Arc::new(|_, _| {}),
-            Duration::from_secs(5),
-            FeedLimits::default(),
-        );
+            open,
+            quiet,
+            Duration::from_millis(50),
+            limits,
+        )
+    }
+    /// `open`, and a message each time it begins: a feed that ends before
+    /// that is never opened at all.
+    fn begins(
+        mut open: impl FnMut() -> Result<Box<dyn LiveSession>> + Send + 'static,
+    ) -> (SessionOpener, Receiver<()>) {
+        let (tx, began) = mpsc::channel();
+        let open = Box::new(move || {
+            let _ = tx.send(());
+            open()
+        });
+        (open, began)
+    }
+    /// Ends the feed; what the worker reports and how long that took.
+    fn end(tx: FeedTx, worker: FeedWorker) -> (FeedReport, Duration) {
         drop(tx);
-        assert_eq!(worker.join().unfinished, Some(Unfinished::Panicked));
+        let t = Instant::now();
+        let report = worker.join();
+        (report, t.elapsed())
+    }
+
+    #[test]
+    fn a_failed_open_is_retried_after_a_pause_and_never_after_the_end() {
+        let (mut tx, rx) = feed(FEED_CAPACITY, FEED_RECOVER_BELOW);
+        let opens = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let o = Arc::clone(&opens);
+        let open: SessionOpener = Box::new(move || {
+            let from = Instant::now();
+            std::thread::sleep(Duration::from_millis(60));
+            o.lock().unwrap().push((from, Instant::now()));
+            down()
+        });
+        let w = worker(rx, open, FeedLimits::default());
+        std::thread::sleep(Duration::from_millis(400));
+        for i in 0..FEED_CAPACITY as u64 {
+            tx.offer(frame(i));
+        }
+        let before = opens.lock().unwrap().len();
+        let (report, took) = end(tx, w);
+        assert!(took < Duration::from_millis(500), "{took:?}");
+        let opens = opens.lock().unwrap();
+        // The one that was running may still end.
+        assert!(opens.len() <= before + 1, "{before} then {}", opens.len());
+        for w in opens.windows(2) {
+            let pause = w[1].0 - w[0].1;
+            assert!(pause >= Duration::from_millis(50), "{pause:?}");
+        }
+        assert_eq!(report.frames_lost, FEED_CAPACITY as u64);
+        assert_eq!(report.unfinished, Some(Unfinished::NotOpen));
+    }
+
+    #[test]
+    fn an_open_that_does_not_return_does_not_hold_the_end() {
+        let (mut tx, rx) = feed(FEED_CAPACITY, FEED_RECOVER_BELOW);
+        let (go, gate) = mpsc::channel::<()>();
+        let counts = Counts::default();
+        let c = counts.clone();
+        let (open, began) = begins(move || {
+            let _ = gate.recv_timeout(FOR_EVER);
+            c.session(|| Ok(()))
+        });
+        let w = worker(rx, open, close_in(300));
+        for i in 0..10 {
+            tx.offer(frame(i));
+        }
+        began.recv().unwrap();
+        let (report, took) = end(tx, w);
+        assert!(took < Duration::from_millis(1_500), "{took:?}");
+        assert_eq!((report.frames_pushed, report.frames_lost), (0, 10));
+        assert_eq!(report.unfinished, Some(Unfinished::NotOpen));
+        // The session that opens after all is closed and gets nothing.
+        go.send(()).unwrap();
+        let t = Instant::now();
+        while !counts.closed.load(Ordering::SeqCst) {
+            assert!(t.elapsed() < Duration::from_secs(2), "never closed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(counts.pushed.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_first_open_that_ends_in_time_still_gets_every_frame() {
+        let (mut tx, rx) = feed(FEED_CAPACITY, FEED_RECOVER_BELOW);
+        let counts = Counts::default();
+        let c = counts.clone();
+        let (open, began) = begins(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            c.session(|| Ok(()))
+        });
+        let w = worker(rx, open, FeedLimits::default());
+        for i in 0..10 {
+            tx.offer(frame(i));
+        }
+        began.recv().unwrap();
+        let (report, _) = end(tx, w);
+        assert_eq!((report.frames_pushed, report.frames_lost), (10, 0));
+        assert_eq!(report.unfinished, None);
+        assert!(counts.closed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_end_does_not_wait_for_a_reopen() {
+        let (mut tx, rx) = feed(FEED_CAPACITY, FEED_RECOVER_BELOW);
+        let mut first = true;
+        let open: SessionOpener = Box::new(move || {
+            if std::mem::take(&mut first) {
+                return Counts::default().session(down);
+            }
+            std::thread::sleep(FOR_EVER);
+            down()
+        });
+        // Within the limit for an end, but the words of the time without a
+        // session are gone whatever this open does.
+        let w = worker(rx, open, FeedLimits::default());
+        for i in 0..4 {
+            tx.offer(frame(i));
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        let (report, took) = end(tx, w);
+        assert!(took < Duration::from_millis(500), "{took:?}");
+        assert_eq!((report.frames_pushed, report.frames_lost), (0, 4));
+        assert_eq!(report.unfinished, Some(Unfinished::NotOpen));
+    }
+
+    #[test]
+    fn a_push_that_does_not_return_does_not_hold_the_end() {
+        let (mut tx, rx) = feed(FEED_CAPACITY, FEED_RECOVER_BELOW);
+        let open: SessionOpener = Box::new(|| {
+            Counts::default().session(|| {
+                std::thread::sleep(FOR_EVER);
+                Ok(())
+            })
+        });
+        let w = worker(rx, open, close_in(300));
+        for i in 0..4 {
+            tx.offer(frame(i));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let (report, took) = end(tx, w);
+        assert!(took < Duration::from_millis(1_500), "{took:?}");
+        assert_eq!((report.frames_pushed, report.frames_lost), (0, 4));
+        assert_eq!(report.unfinished, Some(Unfinished::NoDone));
     }
 }

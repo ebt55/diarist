@@ -463,3 +463,82 @@ fn a_commit_the_server_never_confirms_is_not_a_clean_end() {
     let got: Vec<EngineEvent> = rx.try_iter().collect();
     assert!(matches!(&got[..], [EngineEvent::Error { .. }]), "{got:?}");
 }
+
+/// How a session ends against a server that takes everything and never
+/// answers a close frame.
+enum Goodbye {
+    /// Closed; the server confirms the commit.
+    Confirmed,
+    /// Closed; it does not.
+    Unconfirmed,
+    /// Dropped, not closed.
+    Dropped,
+}
+
+/// The session's last events, how long its close took and whether its socket
+/// was gone soon after.
+fn mute_goodbye(how: Goodbye) -> (Vec<EngineEvent>, Duration, bool) {
+    use tokio::io::AsyncReadExt;
+    let rt = runtime();
+    let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let confirms = matches!(how, Goodbye::Confirmed);
+    let server = rt.spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        if confirms {
+            while let Some(Ok(m)) = ws.next().await {
+                if matches!(&m, Message::Text(t) if t.as_str().contains("audio_buffer.commit")) {
+                    let ok = json!({"type": "input_audio_buffer.committed"}).to_string();
+                    ws.send(Message::Text(ok.into())).await.unwrap();
+                    break;
+                }
+            }
+        }
+        // Reads on without the protocol, which would answer.
+        let mut buf = [0u8; 65_536];
+        while matches!(ws.get_mut().read(&mut buf).await, Ok(n) if n > 0) {}
+    });
+    let engine = NemoWsLiveEngine::with_endpoint(format!("ws://127.0.0.1:{port}/x"), "k");
+    let mut s = engine
+        .open(
+            JobId("j".into()),
+            Channel::Mic,
+            LiveOpts {
+                diarize: false,
+                language: "en".into(),
+            },
+        )
+        .unwrap();
+    s.push(&[0i16; 1_600], 0).unwrap();
+    let (_keep, dummy) = std::sync::mpsc::channel();
+    let rx = std::mem::replace(s.events(), dummy);
+    let t = std::time::Instant::now();
+    if matches!(how, Goodbye::Dropped) {
+        drop(s);
+    } else {
+        s.close().unwrap();
+    }
+    let took = t.elapsed();
+    let gone = rt.block_on(async { tokio::time::timeout(Duration::from_secs(4), server).await });
+    (rx.try_iter().collect(), took, gone.is_ok())
+}
+
+#[test]
+fn a_close_the_server_does_not_answer_is_still_a_clean_end() {
+    let (got, took, gone) = mute_goodbye(Goodbye::Confirmed);
+    assert!(matches!(&got[..], [EngineEvent::Done { .. }]), "{got:?}");
+    assert!(took < Duration::from_secs(4), "{took:?}");
+    assert!(gone, "the socket outlived its session");
+}
+
+#[test]
+fn no_socket_outlives_a_session_the_server_ignores() {
+    // Well under the feed's CLOSE_TIMEOUT, so the reason gets through.
+    let (got, took, gone) = mute_goodbye(Goodbye::Unconfirmed);
+    assert!(matches!(&got[..], [EngineEvent::Error { .. }]), "{got:?}");
+    assert!(took < Duration::from_secs(14), "{took:?}");
+    assert!(gone, "the socket outlived its session");
+    let (_, _, gone) = mute_goodbye(Goodbye::Dropped);
+    assert!(gone, "the socket outlived its dropped session");
+}

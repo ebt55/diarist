@@ -536,3 +536,88 @@ fn a_stall_and_a_stopped_engine_do_not_hide_each_other() {
     f.down = None;
     assert!(f.reason().is_some_and(|r| r.ends_with("since 1:02")));
 }
+
+#[test]
+fn stop_does_not_wait_for_an_engine_that_does_not_answer() {
+    /// The server accepts and says nothing.
+    struct Mute;
+    impl LiveEngine for Mute {
+        fn open(
+            &self,
+            _: JobId,
+            _: Channel,
+            _: LiveOpts,
+        ) -> crate::error::Result<Box<dyn LiveSession>> {
+            std::thread::sleep(Duration::from_secs(8));
+            Err(CoreError::Engine("fake timeout".into()))
+        }
+    }
+    let r = start_with(HEALTHY, HEALTHY, "on_issues", short(), |ctx| {
+        ctx.live_engine = Arc::new(Mute);
+    });
+    let m = r.rec.meeting_id();
+    std::thread::sleep(Duration::from_millis(2_300));
+    let t = Instant::now();
+    let out = r.rec.stop().unwrap();
+    let took = t.elapsed();
+    assert!(took < Duration::from_secs(3), "stop took {took:?}");
+    // No session ever said it was down, and there are no words.
+    assert_eq!((out.issues.engine_down, out.issues.unfinished), (0, 2));
+    assert_transcribed_again(&r.file, &r.store, m, &out);
+    drop(r.ctx);
+}
+
+#[test]
+fn words_the_store_refuses_are_an_issue_told_once_per_outage() {
+    let r = start(HEALTHY, HEALTHY, "on_issues");
+    let m = r.rec.meeting_id();
+    let db = rusqlite::Connection::open(r._dir.path().join("diarist.db")).unwrap();
+    let refuse = || {
+        db.execute_batch(
+            "CREATE TRIGGER t BEFORE INSERT ON live_utterances WHEN NEW.channel = 'loopback'
+             BEGIN SELECT RAISE(ABORT, 'fake disk full'); END;",
+        )
+        .unwrap()
+    };
+    let told = || r.told.warnings.lock().unwrap().clone();
+    refuse();
+    std::thread::sleep(Duration::from_millis(3_300));
+    let first = told();
+    let [LiveWarning::Capture { channel, message }] = &first[..] else {
+        panic!("{first:?}")
+    };
+    assert_eq!(*channel, Channel::Loopback);
+    assert!(message.contains("fake disk full"), "{message}");
+    // Two seconds of words that are stored, then the next outage.
+    db.execute_batch("DROP TRIGGER t").unwrap();
+    std::thread::sleep(Duration::from_millis(2_000));
+    refuse();
+    std::thread::sleep(Duration::from_millis(2_000));
+    assert_eq!(told().len(), 2, "{:?}", told());
+    let out = r.rec.stop().unwrap();
+    let i = &out.issues;
+    assert_eq!((i.stalled, i.unfinished, i.unsaved), (0, 0, 2));
+    // Nothing was wrong with the server.
+    assert!(!i.server_in_doubt());
+    assert_transcribed_again(&r.file, &r.store, m, &out);
+    drop(r.ctx);
+}
+
+#[test]
+fn a_session_that_went_wrong_puts_the_server_in_doubt() {
+    let with = |f: fn(&mut LiveIssues)| {
+        let mut i = LiveIssues::default();
+        f(&mut i);
+        assert_eq!(i.any(), i != LiveIssues::default(), "{i:?}");
+        i.server_in_doubt()
+    };
+    assert!(!with(|_| {}));
+    assert!(with(|i| i.stalled = 1));
+    assert!(with(|i| i.unfinished = 1));
+    assert!(with(|i| i.engine_down = 1));
+    // The machine, the devices, the disk.
+    assert!(!with(|i| i.degraded = 1));
+    assert!(!with(|i| i.gaps = 1));
+    assert!(!with(|i| i.jumps = 1));
+    assert!(!with(|i| i.unsaved = 1));
+}

@@ -253,8 +253,8 @@ impl LiveState {
         }
     }
 
-    /// Stops the live server (before a data-folder move; it starts again
-    /// on the next Record).
+    /// Stops the live server (before a data-folder move, or after a session
+    /// that went wrong; the next Record starts a new one).
     pub(crate) fn stop_server(&self) {
         if let Some(s) = lock(&self.serve).take() {
             s.supervisor.stop();
@@ -902,6 +902,12 @@ pub(crate) fn stop(app: &AppHandle) -> CmdResult<StopSummary> {
     emit_state(app);
     let t = Instant::now();
     let result = rec.stop();
+    // Both sessions are closed. While still `Stopping`: no recording has the
+    // server yet.
+    if result.as_ref().map_or(true, |o| o.issues.server_in_doubt()) {
+        log::info!("live server: stopped after a session that went wrong; the next recording starts a new one");
+        live.stop_server();
+    }
     let out = {
         let mut slot = lock(&live.slot);
         slot.phase = Phase::Idle;

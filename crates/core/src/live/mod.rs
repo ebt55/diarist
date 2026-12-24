@@ -48,9 +48,12 @@
 //! is left alone; the missing words count as an issue
 //! ([`LiveIssues::stalled`]), and when 15 s of sound have none, the sink gets a
 //! [`DegradedUpdate`] until they are back. A session that does not end cleanly
-//! is an issue too ([`LiveIssues::unfinished`]). Any issue makes Stop
-//! transcribe the recorded channels again, whatever `post_pass_mode` says; if
-//! that fails, the WAVs stay for [`rerun_post_pass`].
+//! is an issue too ([`LiveIssues::unfinished`]), and so are words the store
+//! refuses ([`LiveIssues::unsaved`]). Any issue makes Stop transcribe the
+//! recorded channels again, whatever `post_pass_mode` says; if that fails, the
+//! WAVs stay for [`rerun_post_pass`]. After a session that went wrong the
+//! caller starts the next recording on a new server
+//! ([`LiveIssues::server_in_doubt`]).
 //!
 //! [`Recorder::stop`] stops the captures, ends both WAVs at the same length,
 //! closes the sessions (their last finals still land), materialises the live
@@ -347,9 +350,11 @@ pub struct LiveIssues {
     pub device_changes: u32,
     /// Stretches of speech-like sound that got little or no live text.
     pub stalled: u32,
-    /// Sessions that did not end cleanly at Stop: an error, no confirmed end,
-    /// or last words that were never final.
+    /// Channels whose session did not end cleanly at Stop: an error, no
+    /// confirmed end, last words that were never final, or no open session.
     pub unfinished: u32,
+    /// Times the store began to refuse a channel's live words.
+    pub unsaved: u32,
 }
 
 impl LiveIssues {
@@ -363,7 +368,15 @@ impl LiveIssues {
             + self.jumps
             + self.stalled
             + self.unfinished
+            + self.unsaved
             > 0
+    }
+
+    /// A session lost words, failed or did not end cleanly. What went wrong
+    /// can be state of the server its sessions shared, which a new session
+    /// would share too: the next recording needs a new server.
+    pub fn server_in_doubt(&self) -> bool {
+        self.stalled + self.engine_down + self.unfinished > 0
     }
 }
 
@@ -702,6 +715,7 @@ impl Recorder {
             max_utt: HashMap::new(),
             speakers: HashMap::new(),
             feeds: HashMap::new(),
+            refused: HashSet::new(),
             shared: Arc::clone(&shared),
             loopback_active: Instant::now(),
             mic_active: None,
@@ -1053,7 +1067,8 @@ impl Recorder {
         if !tail.is_empty() {
             store.add_clock_anchors(&tail)?;
         }
-        // 4. Sessions close (commit, last finals), then the event thread.
+        // 4. Sessions close (commit, last finals; `CLOSE_TIMEOUT` from the
+        // end of the pipelines at most), then the event thread.
         let mut feed_reports = BTreeMap::new();
         let mut unfinished = 0;
         for rig in &mut self.rigs {
@@ -1297,6 +1312,8 @@ struct EventLoop {
     max_utt: HashMap<Channel, u32>,
     speakers: HashMap<(Channel, String), SpeakerId>,
     feeds: HashMap<Channel, FeedState>,
+    /// Channels whose last words the store refused.
+    refused: HashSet<Channel>,
     shared: Arc<Mutex<Shared>>,
     loopback_active: Instant,
     mic_active: Option<Instant>,
@@ -1505,22 +1522,32 @@ impl EventLoop {
                         ..w
                     })
                     .collect();
-                if let Err(e) = self
+                match self
                     .store
                     .append_live_utterance(self.run, ch, utt, rev, &words)
                 {
-                    self.sink.warning(&LiveWarning::Capture {
-                        channel: ch,
-                        message: format!("live utterance not stored: {e}"),
-                    });
+                    Ok(_) => {
+                        self.refused.remove(&ch);
+                        *self
+                            .shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .revisions
+                            .entry(ch.to_string())
+                            .or_insert(0) += 1;
+                    }
+                    // Told once until words are stored again.
+                    Err(e) if self.refused.insert(ch) => {
+                        self.issues(|i| i.unsaved += 1);
+                        self.sink.warning(&LiveWarning::Capture {
+                            channel: ch,
+                            message: format!(
+                                "live text could not be saved; it is transcribed again when you stop ({e})"
+                            ),
+                        });
+                    }
+                    Err(_) => {}
                 }
-                *self
-                    .shared
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .revisions
-                    .entry(ch.to_string())
-                    .or_insert(0) += 1;
                 let default = if ch == Channel::Mic {
                     ME_LABEL
                 } else {

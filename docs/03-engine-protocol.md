@@ -54,6 +54,7 @@ Rules:
 - `spk` is the adapter-normalized label: `spk_0`.. for diarized channels, `None` when the runtime gave no speaker. The app assigns `me` for an undiarized mic channel.
 - For file jobs, adapters emit one or more `Utterance` events with `rev = 0`, then `TextFinalUntil` and `SpeakersFinalUntil` at the end of the audio, then `Done`.
 - For live jobs, the UI treats everything after `TextFinalUntil` as tentative text and every speaker label as provisional until the post-pass. If a live adapter never sends `TextFinalUntil`, the UI treats utterances older than 10 s as text-final, but words that no `TextFinalUntil` covers when `Done` arrives count as an unfinished session, so Stop transcribes again.
+- A live adapter's `open`, `push` and `close` may block. The app waits 15 s after the recording has ended at most, for all of them together; a session that opens later is closed without having had any audio.
 - Any adapter failure becomes `Error` with the last 2 kB of runtime stderr in `message`. The app never panics on engine output.
 
 ## v1 adapter: `NemoCliEngine`
