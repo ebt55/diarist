@@ -82,7 +82,9 @@ impl LiveSession for ScriptSession {
                 words: vec![EngineWord {
                     t0_us: sec * 1_000_000,
                     t1_us: sec * 1_000_000 + 900_000,
-                    text: format!("w{sec}"),
+                    // As long as a real word: the text must be enough for
+                    // the sound.
+                    text: format!("word{sec}"),
                     conf: None,
                     spk: None,
                 }],

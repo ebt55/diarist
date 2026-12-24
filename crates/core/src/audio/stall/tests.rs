@@ -5,8 +5,11 @@ use super::*;
 use crate::audio::echo::synth::{add_noise, db, talk, Rng};
 use crate::audio::gain::{Agc, AgcConfig};
 use crate::audio::pipeline::Level;
+use crate::engine::live_ws::{Seen, TimeMap, Translator};
 use crate::engine::{EngineWord, JobStats};
 use crate::types::{Channel, JobId};
+
+use serde_json::json;
 
 const SEC: usize = 16_000;
 
@@ -210,6 +213,73 @@ fn a_few_stray_words_do_not_hide_a_stall() {
     p.speech(&x, &stray);
     assert_eq!(p.kinds(), ["missing", "notice"], "{:?}", p.seen);
     assert!(p.seen[1].0 < 60.0, "{:?}", p.seen);
+}
+
+/// The WebSocket adapter spreads a partial's words evenly from the start of
+/// the utterance to now, so a word every 12 s would account for everything.
+#[test]
+fn a_partial_that_grows_by_a_stray_word_does_not_hide_a_stall() {
+    let (x, words) = speech(15, 72.0, &turns(72.0));
+    let delta = |text: &str, at: f64| {
+        json!({"type": "conversation.item.input_audio_transcription.delta",
+               "delta": text, "audio_processed": at})
+    };
+    let mut server = vec![
+        (2.0, delta("Well, it's the", 1.8)),
+        (14.0, delta(" make sure", 13.8)),
+        (27.0, delta(" that", 26.8)),
+        (41.0, delta(" we were", 40.8)),
+        (55.0, delta(" designing", 54.8)),
+    ];
+    let events = |server: &[(f64, serde_json::Value)]| -> Vec<(f64, EngineEvent)> {
+        let mut tr = Translator::new(JobId("j".into()), Channel::Mic, false);
+        let mut map = TimeMap::default();
+        map.record(0, 72 * 16_000);
+        let mut seen = Seen::default();
+        server
+            .iter()
+            .flat_map(|(at, v)| {
+                let evs = tr.on_server_event(v, &map, &mut seen);
+                evs.into_iter().map(|e| (*at, e)).collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let mut p = Play::new();
+    p.run(&x, &[], &events(&server));
+    assert_eq!(p.kinds(), ["missing", "notice"], "{:?}", p.seen);
+    assert!(p.seen[1].0 < 60.0, "{:?}", p.seen);
+    assert!(p.m.finish().open);
+    // With the final and its real word times at the end.
+    server.push((
+        60.0,
+        json!({"type": "conversation.item.input_audio_transcription.completed",
+               "audio_processed": 59.8, "transcript": "Well, it's the make sure",
+               "words": [{"word": "Well,", "start": 1.0, "end": 1.2},
+                         {"word": "it's", "start": 1.3, "end": 1.4},
+                         {"word": "the", "start": 1.5, "end": 1.6},
+                         {"word": "make", "start": 13.1, "end": 13.3},
+                         {"word": "sure", "start": 13.4, "end": 13.6}]}),
+    ));
+    let mut p = Play::new();
+    p.run(&x, &[], &events(&server));
+    assert_eq!(p.kinds(), ["missing", "notice"], "{:?}", p.seen);
+    assert_eq!(p.m.finish(), StallEnd::default());
+    // A partial that grows with the speech is text all along.
+    let mut said = 0;
+    let server: Vec<_> = (0..70)
+        .filter_map(|s| {
+            let at = f64::from(s) + 0.9;
+            let n = words.iter().filter(|w| w.1 <= at - 0.5).count();
+            let new = " word".repeat(n - said);
+            said = n;
+            (!new.is_empty()).then(|| (at, delta(&new, at)))
+        })
+        .collect();
+    let mut p = Play::new();
+    p.run(&x, &[], &events(&server));
+    assert!(p.seen.is_empty(), "{:?}", p.seen);
+    let end = p.m.finish();
+    assert!(!end.missing && end.open, "{end:?}");
 }
 
 #[test]
@@ -419,6 +489,48 @@ fn words_after_the_last_final_mark_are_open() {
     assert!(!open(&[word(0, 0, 1.0), utterance(0, 1, &[]), done]));
 }
 
+/// The engine events of a real session (`nemo-speech serve` 0.2.0 on CUDA, 60 s
+/// of AMI, then a commit), at the times they came.
+fn recorded() -> Vec<(f64, EngineEvent)> {
+    let mut tr = Translator::new(JobId("j".into()), Channel::Loopback, true);
+    let mut map = TimeMap::default();
+    map.record(0, 60 * 16_000);
+    let mut seen = Seen::default();
+    let mut events = Vec::new();
+    let text = include_str!("../../../tests/fixtures/ws_session_events.jsonl");
+    for l in text.lines() {
+        let v: serde_json::Value = serde_json::from_str(l).unwrap();
+        if v["dir"] == "server" {
+            for e in tr.on_server_event(&v["event"], &map, &mut seen) {
+                events.push((v["t"].as_f64().unwrap(), e));
+            }
+        }
+    }
+    // The server confirms the commit, after the final of what was being said.
+    assert!(seen.committed);
+    events
+}
+
+#[test]
+fn a_normal_stop_in_the_middle_of_speech_leaves_nothing_open() {
+    let mut m = StallMonitor::new(StallLimits::default());
+    let events = recorded();
+    let commit = 59.911;
+    events
+        .iter()
+        .filter(|(t, _)| *t < commit)
+        .for_each(|(_, e)| m.event(e));
+    assert!(
+        m.finish().open,
+        "the commit came in the middle of a sentence"
+    );
+    events
+        .iter()
+        .filter(|(t, _)| *t >= commit)
+        .for_each(|(_, e)| m.event(e));
+    assert!(!m.finish().open);
+}
+
 /// The numbers in the module docs: AMI ES2002a (CC BY 4.0) as the mic records
 /// it and through the loopback's automatic gain, with its manual word times
 /// as a healthy engine, thinned as a failing one, and with the 60 s of real
@@ -429,7 +541,6 @@ fn words_after_the_last_final_mark_are_open() {
 #[test]
 #[ignore = "needs DIARIST_AMI_WAV and DIARIST_AMI_REF"]
 fn ami() {
-    use crate::engine::live_ws::{Seen, TimeMap, Translator};
     let path = |k: &str| std::env::var_os(k).unwrap_or_else(|| panic!("{k} is not set"));
     let mut wav = hound::WavReader::open(path("DIARIST_AMI_WAV")).unwrap();
     assert_eq!((wav.spec().sample_rate, wav.spec().channels), (16_000, 1));
@@ -543,20 +654,7 @@ fn ami() {
         show(&format!("{name}, all of it"), x, gain, &words, 0.0, end);
     }
     // The recorded engine events over the same 60 s, at their times.
-    let mut tr = Translator::new(JobId("j".into()), Channel::Loopback, true);
-    let mut map = TimeMap::default();
-    map.record(0, 60 * 16_000);
-    let mut seen = Seen::default();
-    let mut events = Vec::new();
-    let text = include_str!("../../../tests/fixtures/ws_session_events.jsonl");
-    for l in text.lines() {
-        let v: serde_json::Value = serde_json::from_str(l).unwrap();
-        if v["dir"] == "server" {
-            for e in tr.on_server_event(&v["event"], &map, &mut seen) {
-                events.push((v["t"].as_f64().unwrap(), e));
-            }
-        }
-    }
+    let events = recorded();
     for (name, x, gain) in [("mic", &mic, &[][..]), ("loopback", &loopback, &gain[..])] {
         let mut p = Play::new();
         p.run(

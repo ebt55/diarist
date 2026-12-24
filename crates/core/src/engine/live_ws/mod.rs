@@ -568,7 +568,9 @@ async fn reader_task(
             });
         }
         None if !seen.committed => {
-            // The writer ends once `committed` did not come in time.
+            // The writer ends once `committed` did not come in time. A server
+            // that works confirms within a second, also in the middle of
+            // speech (0.14 s in the recorded session; 0.2.0, CUDA and Vulkan).
             let message = if writer.is_finished() {
                 "the server did not confirm the end of the audio"
             } else {
