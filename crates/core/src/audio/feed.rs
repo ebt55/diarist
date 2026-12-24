@@ -32,7 +32,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::audio::pipeline::Frame;
-use crate::audio::stall::{StallChange, StallLimits, StallMonitor};
+use crate::audio::stall::{Stall, StallLimits, StallMonitor};
 use crate::engine::{EngineEvent, LiveSession};
 use crate::error::Result;
 use crate::types::Channel;
@@ -206,8 +206,10 @@ pub enum FeedNotice {
     Down { reason: String },
     /// The session (re)opened after being down.
     Up { restarts: u32 },
-    /// The session's words started or stopped matching the sound it got.
-    Stall(StallChange),
+    /// How the session's words match the sound it got, when that changed.
+    Stall(Stall),
+    /// The session was closed, and words were missing that no `Stall` told.
+    StalledAtEnd,
 }
 
 /// Why a session did not end cleanly.
@@ -535,8 +537,8 @@ pub fn spawn_feed_worker(
                     }
                     // After the events: what is on its way is not missing.
                     if failed.is_none() {
-                        while let Some(change) = watch.check(Instant::now()) {
-                            notify(channel, FeedNotice::Stall(change));
+                        while let Some(stall) = watch.check(Instant::now()) {
+                            notify(channel, FeedNotice::Stall(stall));
                         }
                     }
                 }
@@ -568,7 +570,7 @@ pub fn spawn_feed_worker(
             });
             let end = watch.finish();
             if end.missing {
-                notify(channel, FeedNotice::Stall(StallChange::Missing));
+                notify(channel, FeedNotice::StalledAtEnd);
             }
             if end.open && unfinished.is_none() {
                 unfinished = Some(Unfinished::OpenUtterance);

@@ -14,42 +14,67 @@
 //! - A 100 ms frame is *voiced* when the median of its five 20 ms levels in
 //!   the speech band ([`SpeechBand`]) is at or above [`VOICED_DBFS`] and, with
 //!   the automatic gain taken off, [`VOICED_OVER_FLOOR_DB`] over the channel's
-//!   floor (the 10th percentile of the last 15 s). The median drops clicks and
-//!   typing, the floor drops steady noise and hum. Only runs of
-//!   [`RUN_FRAMES`] voiced frames count, so most knocks and coughs do not.
+//!   floor (the 10th percentile of the last 15 s). The median drops short dry
+//!   clicks, the floor drops steady noise and hum. Only runs of [`RUN_FRAMES`]
+//!   voiced frames count, so most knocks and coughs do not. Typing in a room,
+//!   breathing into the mic, music and ringtones stay voiced: nothing here
+//!   tells them from speech.
 //! - A voiced frame is *without text* when no word of the session's current
 //!   text lies within [`REACH_US`] of it. The newest revision of an utterance
 //!   replaces its earlier ones, so words an engine takes back stop counting.
-//!   The text must also be enough: beyond [`CHAR_US`] per character, voiced
-//!   frames count as without text wherever the words lie, because an adapter
-//!   may spread a partial's few words over all the sound since it began (the
-//!   WebSocket one does). While recording, a frame is judged once the session has had it for
+//!   While recording, a frame is judged once the session has had it for
 //!   [`StallLimits::grace`]. That is wall time: after a slow start the feed
 //!   hands over up to 10 s of audio at once, which no engine answers at once.
 //! - Text is *missing* when at least [`StallLimits::missing`] of voiced
 //!   frames, and a third of them, are without text, over the last
-//!   [`WINDOW_US`] of audio or, at the end, over the whole session. The third
-//!   keeps the words any engine drops from adding up in a dense conversation;
-//!   within the window twice the amount is missing text whatever the share.
-//! - At the end the sound after the last word, within the last [`TAIL_US`], is
-//!   judged on its own ([`StallLimits::tail`]): a lost last phrase is short.
+//!   [`WINDOW_US`] of audio. The third keeps the words any engine drops from
+//!   adding up in a dense conversation; twice the amount is missing text
+//!   whatever the share.
+//! - At the end, with every event seen, three things are judged: that window
+//!   once more, by the same rules; the whole session, by the amount and the
+//!   third alone, unless a stall was reported before; and the sound after the
+//!   last word, within the last [`TAIL_US`], on its own
+//!   ([`StallLimits::tail`]), because a lost last phrase is short.
 //!
-//! Missing text costs the user nothing: Stop transcribes again. Only
-//! [`StallLimits::notice`] of it is shown, with no claim about the cause.
+//! Missing text costs another pass after Stop, which the post-pass mode
+//! "Always" makes anyway, and a new server for the next recording. That one
+//! was ready after 1.0 to 3.2 s in every measured start (RTX 3080, the files in
+//! the disk cache), and the feed holds 10 s. A notice takes
+//! [`StallLimits::notice`] of it on one channel, and makes no claim about the
+//! cause; with one, what is missing on the other channel shows as well
+//! (`live::Feeds`).
 //!
 //! Measured on AMI ES2002a (the `ami` test: four people, 21 min, the mix as a
 //! mic records it and through the loopback's automatic gain; its manual word
 //! times stand in for an engine's). The 18 minutes of meeting report nothing
 //! with every word and with 30 percent of them removed at random, and neither
 //! do the 60 s of it that have real engine events. With three words left every
-//! 15 s text is missing after 26 s at the latest. An engine that loses words
-//! evenly is noticed only when few are left: with 30 percent of them after two
-//! and a half minutes, with half of them not at all. What cannot be told from
-//! speech is other uneven sound: the chairs before the meeting and the papers
-//! after it count as missing text, and the papers, raised by the gain, show a
-//! notice. Steady noise hides a stall by degrees: white noise 11 dB under the
-//! words' median level leaves half of the voiced frames, 6 dB under a fifth,
-//! and at their level nearly none (a model of these rules, not this code).
+//! 15 s text is missing after 26 s at the latest.
+//!
+//! Replays of engine output (24 Dec 2026, a review): about 2 h of distinct
+//! audio, of which FLEURS and a synthesised voice are held out. Of 28 replays
+//! of healthy speech the two Japanese ones raised an issue and none a notice.
+//! All 360 channels that died at a random time raised one: 40 in each of nine
+//! recordings, the median 17 to 36 s after the last word.
+//!
+//! What it cannot do:
+//!
+//! - Tell speech from other uneven sound. Typing with the room's echo, breath
+//!   on the mic, music and ringtones raise an issue, and most of them a notice.
+//! - Show a notice soon when the channel's speaker says little. The sound has
+//!   to add up: of 80 dead channels with a single participant 12 showed none
+//!   within four minutes.
+//! - Hear through steady noise near the voice's level: white noise 11 dB under
+//!   the words' median level leaves half of the voiced frames, 6 dB under a
+//!   fifth, and at their level nearly none (a model of these rules, not this
+//!   code).
+//! - Notice at once an engine that loses words evenly. With 40 percent of the
+//!   words left every replay was found, with half 6 of 10, with 70 percent 2
+//!   of 10.
+//! - See through a partial. The WebSocket adapter spreads its words over all
+//!   the sound since it began, so a stray word every few seconds in one long
+//!   partial hides a stall until the final brings the words' real times. At
+//!   the end it has one, or the session does not end cleanly.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -76,10 +101,6 @@ const FRAME_US: u64 = 100_000;
 /// How far around a word its text accounts for sound. The runtime stamps
 /// words up to 0.7 s late, and a partial's word times are an estimate.
 pub const REACH_US: u64 = 1_000_000;
-/// Voiced sound a character of text can account for. English has about
-/// 0.06 s to a character (AMI); scripts with a character per syllable have the
-/// most, an estimated 0.2 s (not measured).
-pub const CHAR_US: u64 = 300_000;
 /// The stretch of audio judged while recording.
 pub const WINDOW_US: u64 = 60_000_000;
 /// The stretch before the end judged on its own.
@@ -104,13 +125,21 @@ pub struct StallLimits {
 impl Default for StallLimits {
     fn default() -> Self {
         Self {
+            // A sentence. At 6 s the same two of 28 healthy replays are
+            // flagged (less often), a session that keeps 40 percent of its
+            // words is found in 7 of 10 replays instead of all, and a dead one
+            // 4 s later.
             missing: Duration::from_secs(4),
-            // Over the 13.5 s a noise that sets in can count.
+            // A noise that sets in counts for up to 13.5 s before it is the
+            // floor. That covers one onset: noise that comes and goes adds up.
             notice: Duration::from_secs(15),
             // More than a stray phrase accounts for (three words with their
             // reach: about 3 s).
             back: Duration::from_secs(8),
-            tail: Duration::from_secs(1),
+            // At 1 s a chair, a breath or a chime after the last word flagged
+            // 10 of 12 recordings, at 2 s 3; of 214 lost last phrases 1 s finds
+            // 154, 2 s 127.
+            tail: Duration::from_secs(2),
             // The first word takes 0.8 s at most at lookahead 6 on CUDA
             // (docs/eval/2026-10-27-live-lookahead.md).
             grace: Duration::from_secs(5),
@@ -118,22 +147,22 @@ impl Default for StallLimits {
     }
 }
 
-/// What [`StallMonitor::check`] found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StallChange {
+/// How far a session's stall has come.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Stall {
+    /// The sound has its text, or there is none (any more).
+    #[default]
+    Fine,
     /// Text is missing for part of the last minute's sound.
     Missing,
-    /// So much is missing that the user should know; `since_us` is the
-    /// channel time of the first sound without text.
-    Notice { since_us: u64 },
-    /// The text is back (or the sound is gone) after a `Notice`.
-    Back,
+    /// So much is missing that the user should know.
+    Noticed,
 }
 
 /// What [`StallMonitor::finish`] found.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StallEnd {
-    /// Text is missing that no [`StallChange::Missing`] reported.
+    /// Text is missing that no [`Stall::Missing`] reported.
     pub missing: bool,
     /// The session ended with words it never marked final.
     pub open: bool,
@@ -147,22 +176,6 @@ struct Voiced {
     at: Instant,
 }
 
-/// A word: the stretch it accounts for (its time and [`REACH_US`]) and its
-/// letters and digits.
-#[derive(Debug, Clone, Copy)]
-struct Text {
-    from_us: u64,
-    to_us: u64,
-    chars: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
-    Fine,
-    Missing,
-    Noticed,
-}
-
 /// Watches one live session (see the module docs).
 pub struct StallMonitor {
     limits: StallLimits,
@@ -174,17 +187,16 @@ pub struct StallMonitor {
     run: Vec<Voiced>,
     /// The voiced frames of the window, by time.
     voiced: VecDeque<Voiced>,
-    /// The words per utterance, by end, as far as the window needs them.
-    text: BTreeMap<u32, Vec<Text>>,
-    /// The characters per utterance of the session.
-    chars: BTreeMap<u32, u64>,
+    /// The stretches the words of each utterance account for (a word's time
+    /// and [`REACH_US`]), by end, as far as the window needs them.
+    text: BTreeMap<u32, Vec<(u64, u64)>>,
     /// The utterance whose words are not final yet, and their end.
     open: Option<(u32, u64)>,
     last_word_us: u64,
     end_us: u64,
     /// Sound before this is settled (an earlier stall that ended).
     from_us: u64,
-    state: State,
+    state: Stall,
     ever_missing: bool,
     /// Voiced frames that left the window: all, and those without text.
     past: (u64, u64),
@@ -200,12 +212,11 @@ impl StallMonitor {
             run: Vec::new(),
             voiced: VecDeque::new(),
             text: BTreeMap::new(),
-            chars: BTreeMap::new(),
             open: None,
             last_word_us: 0,
             end_us: 0,
             from_us: 0,
-            state: State::Fine,
+            state: Stall::Fine,
             ever_missing: false,
             past: (0, 0),
         }
@@ -268,7 +279,7 @@ impl StallMonitor {
             }
         }
         self.text
-            .retain(|_, words| words.last().is_some_and(|w| w.to_us >= from));
+            .retain(|_, words| words.last().is_some_and(|w| w.1 >= from));
     }
 
     /// An event of the session. Only words are text: an empty final, a final
@@ -277,29 +288,27 @@ impl StallMonitor {
         match ev {
             EngineEvent::Utterance { utt, words, .. } => {
                 let from = self.end_us.saturating_sub(WINDOW_US);
-                let mut text: Vec<Text> = words
+                let mut text: Vec<(u64, u64)> = words
                     .iter()
                     .filter(|w| is_text(&w.text))
-                    .map(|w| Text {
-                        from_us: w.t0_us.saturating_sub(REACH_US),
-                        to_us: w.t1_us.max(w.t0_us) + REACH_US,
-                        chars: w.text.chars().filter(|c| c.is_alphanumeric()).count() as u64,
+                    .map(|w| {
+                        let end = w.t1_us.max(w.t0_us);
+                        (w.t0_us.saturating_sub(REACH_US), end + REACH_US)
                     })
                     .collect();
-                text.sort_unstable_by_key(|w| w.to_us);
+                text.sort_unstable_by_key(|w| w.1);
                 match text.last() {
-                    Some(w) => self.open = Some((*utt, w.to_us - REACH_US)),
+                    Some(w) => self.open = Some((*utt, w.1 - REACH_US)),
                     None => self.open = self.open.filter(|(open, _)| open != utt),
                 }
-                self.chars.insert(*utt, text.iter().map(|w| w.chars).sum());
-                text.retain(|w| w.to_us >= from);
+                text.retain(|w| w.1 >= from);
                 if text.is_empty() {
                     self.text.remove(utt);
                 } else {
                     self.text.insert(*utt, text);
                 }
                 let ends = self.text.values().filter_map(|t| t.last());
-                self.last_word_us = ends.map(|w| w.to_us - REACH_US).max().unwrap_or(0);
+                self.last_word_us = ends.map(|w| w.1 - REACH_US).max().unwrap_or(0);
             }
             EngineEvent::TextFinalUntil { t_us, .. } => {
                 // A frame of slack for rounded times.
@@ -311,8 +320,7 @@ impl StallMonitor {
 
     /// The stretches with text, merged and in order.
     fn spans(&self) -> Vec<(u64, u64)> {
-        let words = self.text.values().flatten();
-        let mut all: Vec<(u64, u64)> = words.map(|w| (w.from_us, w.to_us)).collect();
+        let mut all: Vec<(u64, u64)> = self.text.values().flatten().copied().collect();
         all.sort_unstable();
         let mut out: Vec<(u64, u64)> = Vec::with_capacity(all.len());
         for (a, b) in all {
@@ -324,18 +332,8 @@ impl StallMonitor {
         out
     }
 
-    /// Voiced frames the window's words from `from_us` on can account for.
-    fn enough_for(&self, from_us: u64) -> u64 {
-        let words = self.text.values().flatten();
-        let chars: u64 = words
-            .filter(|w| w.to_us - REACH_US >= from_us)
-            .map(|w| w.chars)
-            .sum();
-        chars * CHAR_US / FRAME_US
-    }
-
-    /// What changed; call until it returns `None`.
-    pub fn check(&mut self, now: Instant) -> Option<StallChange> {
+    /// The state, when it changed; call until it returns `None`.
+    pub fn check(&mut self, now: Instant) -> Option<Stall> {
         let spans = self.spans();
         // `(time, has text)` of the frames with text and of those that had
         // their time and got none.
@@ -348,30 +346,27 @@ impl StallMonitor {
             .map(|(v, text)| (v.pts_us, text))
             .collect();
         let voiced = judged.len() as u64;
-        let bare = judged.iter().filter(|(_, text)| !text).count() as u64;
-        let without = bare.max(voiced.saturating_sub(self.enough_for(self.from_us)));
-        let missing = self.missing(without, voiced);
-        if self.state == State::Fine {
-            if !missing {
-                return None;
+        let without = judged.iter().filter(|(_, text)| !text).count() as u64;
+        self.state = match self.state {
+            Stall::Fine => {
+                if !self.missing(without, voiced) {
+                    return None;
+                }
+                self.ever_missing = true;
+                Stall::Missing
             }
-            self.state = State::Missing;
-            self.ever_missing = true;
-            return Some(StallChange::Missing);
-        }
-        if let Some(from_us) = self.over(&judged, without) {
-            let noticed = self.state == State::Noticed;
-            self.state = State::Fine;
-            self.from_us = from_us;
-            return noticed.then_some(StallChange::Back);
-        }
-        if self.state == State::Missing && missing && without >= frames(self.limits.notice) {
-            let first = judged.iter().find(|(_, text)| !text);
-            let since_us = first.or(judged.first())?.0;
-            self.state = State::Noticed;
-            return Some(StallChange::Notice { since_us });
-        }
-        None
+            state => {
+                if let Some(from_us) = self.over(&judged, without) {
+                    self.from_us = from_us;
+                    Stall::Fine
+                } else if state == Stall::Missing && without >= frames(self.limits.notice) {
+                    Stall::Noticed
+                } else {
+                    return None;
+                }
+            }
+        };
+        Some(self.state)
     }
 
     /// Of `voiced` frames of the window, `without` have no text.
@@ -390,8 +385,7 @@ impl StallMonitor {
         let n = frames(self.limits.back) as usize;
         if let Some(newest) = judged.len().checked_sub(n).map(|i| &judged[i..]) {
             let bare = newest.iter().filter(|(_, text)| !text).count();
-            let short = n.saturating_sub(self.enough_for(newest[0].0) as usize);
-            if bare.max(short) * 8 <= n {
+            if bare * 8 <= n {
                 return Some(newest[0].0);
             }
         }
@@ -411,17 +405,15 @@ impl StallMonitor {
             n
         };
         let (voiced, bare) = count(self.from_us);
-        let short = voiced.saturating_sub(self.enough_for(self.from_us));
-        let window = self.missing(bare.max(short), voiced);
+        let window = self.missing(bare, voiced);
         let (voiced, bare) = count(0);
         let (voiced, bare) = (self.past.0 + voiced, self.past.1 + bare);
-        let short = voiced.saturating_sub(self.chars.values().sum::<u64>() * CHAR_US / FRAME_US);
         // An earlier stall was reported when it happened.
-        let session = !self.ever_missing && self.a_third(bare.max(short), voiced);
+        let session = !self.ever_missing && self.a_third(bare, voiced);
         let (_, tail) = count(self.last_word_us.max(self.end_us.saturating_sub(TAIL_US)));
         let tail = tail >= frames(self.limits.tail);
         StallEnd {
-            missing: self.state == State::Fine && (window || session || tail),
+            missing: self.state == Stall::Fine && (window || session || tail),
             open: self.open.is_some(),
         }
     }
@@ -438,4 +430,4 @@ fn frames(d: Duration) -> u64 {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

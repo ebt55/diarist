@@ -19,6 +19,7 @@ import type { WarningNote } from "./generated/WarningNote";
 import type { WordsUpdate } from "./generated/WordsUpdate";
 import { ME_COLOR, SPEAKER_PALETTE } from "./generated/palette";
 import { RevisionsSeen } from "./liveLag";
+import { liveNotice, stillDismissed, type LiveNotice } from "./liveNotice";
 import { OpenOnce } from "./openOnce";
 import { armedNote, stopDialog, stopPress } from "./stopConfirm";
 import { app, type ConfirmRequest } from "./state.svelte";
@@ -135,6 +136,8 @@ class LiveStore {
   /** The latest endpoint switch after the first open (shown as a chip). */
   deviceNotice = $state.raw<DeviceChange | null>(null);
   degraded = $state.raw<Record<string, DegradedUpdate>>({});
+  /** Channels whose "no live text" note was dismissed (see `stillDismissed`). */
+  noteDismissed = $state.raw<Channel[]>([]);
   warnings = $state.raw<WarningNote[]>([]);
   /** Warnings before this index are dismissed. */
   warningsSeen = $state(0);
@@ -172,6 +175,11 @@ class LiveStore {
     return !this.echoOff && this.warnings.slice(this.warningsSeen).some((w) => w.kind === "echo");
   }
 
+  /** What to say about missing live text, if anything. */
+  get notice(): LiveNotice | null {
+    return liveNotice(this.degraded, this.noteDismissed);
+  }
+
   get elapsedMs(): number {
     return this.startedAt === null ? 0 : Math.max(0, this.now - this.startedAt);
   }
@@ -198,7 +206,7 @@ class LiveStore {
       const next = { ...this.degraded };
       if (d.degraded) next[d.channel] = d;
       else delete next[d.channel];
-      this.degraded = next;
+      this.#setDegraded(next);
     });
     void onEvent<WarningNote>("live:warning", (w) => {
       this.warnings = [...this.warnings, w];
@@ -283,15 +291,15 @@ class LiveStore {
     try {
       const r = await api.stopRecording();
       app.trackPostPass(r.job_id, r.meeting_id, this.title ?? "");
-      app.toast(
-        "info",
-        r.transcribe
-          ? "Recording stopped. Finalizing the transcript…"
-          : "Recording stopped. No issues, so the live transcript is kept.",
-      );
+      app.toast("info", r.message);
     } catch (e) {
       app.error(`Could not stop the recording (${errorText(e)}); press Ctrl+. again. The audio is safe: an interrupted recording is recovered at the next start`);
     }
+  }
+
+  /** Puts the channel's "no live text" note away, until a warning names the channel. */
+  dismissNote(channel: Channel): void {
+    if (!this.noteDismissed.includes(channel)) this.noteDismissed = [...this.noteDismissed, channel];
   }
 
   dismissWarnings(): void {
@@ -314,6 +322,11 @@ class LiveStore {
 
   // ---- events ----------------------------------------------------------------
 
+  #setDegraded(degraded: Record<string, DegradedUpdate>): void {
+    this.degraded = degraded;
+    this.noteDismissed = stillDismissed(this.noteDismissed, degraded);
+  }
+
   #reset(): void {
     this.#utts.clear();
     this.rows = [];
@@ -321,6 +334,7 @@ class LiveStore {
     this.devices = {};
     this.deviceNotice = null;
     this.degraded = {};
+    this.noteDismissed = [];
     this.warnings = [];
     this.warningsSeen = 0;
     this.echoOff = false;
@@ -351,7 +365,7 @@ class LiveStore {
       this.title = v.title;
       this.startedAt = v.started_at;
       this.devices = { ...v.devices, ...this.devices };
-      this.degraded = v.degraded;
+      this.#setDegraded(v.degraded);
       if (v.warnings.length > this.warnings.length) this.warnings = v.warnings;
       if (this.active) this.echoOff = v.echo_off;
     }
@@ -418,7 +432,7 @@ class LiveStore {
     } else if (t.action === "stop_armed") {
       app.toast("info", armedNote(t.via));
     } else if (t.action === "stopped") {
-      app.toast("info", `Recording stopped from ${via}. Finalizing the transcript…`);
+      app.toast("info", t.message ?? "Recording stopped.");
     } else {
       app.error(`Recording (${via}) did not start: ${t.message ?? "unknown error"}. The panel or Diagnostics says what to fix`);
       void api

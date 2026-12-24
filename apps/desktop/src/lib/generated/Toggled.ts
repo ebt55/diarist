@@ -6,4 +6,9 @@ import type { ToggleVia } from "./ToggleVia";
 /**
  * Payload of `live:toggled` (the UI shows a toast).
  */
-export type Toggled = { action: ToggleAction, via: ToggleVia, meeting_id: MeetingId | null, message: string | null, };
+export type Toggled = { action: ToggleAction, via: ToggleVia, meeting_id: MeetingId | null, 
+/**
+ * Why it failed, or what to tell the user after Stop
+ * ([`StopSummary::message`]).
+ */
+message: string | null, };

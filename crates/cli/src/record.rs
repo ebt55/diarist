@@ -9,8 +9,8 @@ use diarist_core::audio::capture::{self, find_device, DeviceFlow};
 use diarist_core::engine::{NemoWsLiveEngine, ServeConfig, ServeSupervisor};
 use diarist_core::gpu;
 use diarist_core::live::{
-    DegradedUpdate, DeviceChange, DeviceSelection, LevelsUpdate, LiveContext, LiveSink,
-    LiveWarning, Recorder, StartOptions, WordsUpdate, MIN_FREE_BYTES, MIN_FREE_VRAM_MB,
+    DegradedCause, DegradedUpdate, DeviceChange, DeviceSelection, LevelsUpdate, LiveContext,
+    LiveSink, LiveWarning, Recorder, StartOptions, WordsUpdate, MIN_FREE_BYTES, MIN_FREE_VRAM_MB,
 };
 use diarist_core::models;
 use diarist_core::pipeline::JobQueue;
@@ -121,10 +121,19 @@ impl LiveSink for CliSink {
     }
 
     fn degraded(&self, u: &DegradedUpdate) {
-        if u.degraded {
-            eprintln!("!! {}: {}", u.channel, u.reason);
-        } else {
-            eprintln!("!! {}: live text is no longer held up", u.channel);
+        match (u.degraded, u.cause) {
+            (true, DegradedCause::NoTextAlone) => eprintln!(
+                "-- {}: {}. Normal for {}. Speech will be in the transcript after Stop",
+                u.channel,
+                u.reason,
+                if u.channel == Channel::Mic {
+                    "typing or noise"
+                } else {
+                    "music"
+                }
+            ),
+            (true, _) => eprintln!("!! {}: {}", u.channel, u.reason),
+            (false, cause) => eprintln!("-- {}: {}", u.channel, cause.over()),
         }
     }
 
@@ -363,19 +372,7 @@ pub fn record(ctx: &Ctx, args: RecordArgs) -> CliResult {
         out.issues,
         out.feed_dropped
     );
-    eprintln!(
-        "post-pass {} (job {})",
-        if out.post_pass.transcribe
-            && out.issues.stalled + out.issues.unfinished + out.issues.unsaved > 0
-        {
-            "running; the live text may be incomplete, so both channels are transcribed again"
-        } else if out.post_pass.transcribe {
-            "running"
-        } else {
-            "skipped (post_pass_mode = on_issues, clean recording)"
-        },
-        out.post_pass.job_id
-    );
+    eprintln!("{} (post-pass job {})", out.message, out.post_pass.job_id);
     let result = out
         .post_pass
         .wait(Duration::from_secs(3_600))

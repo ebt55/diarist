@@ -813,8 +813,8 @@
           onchange={() => app.setSetting("post_pass_mode", "on_issues")}
         />
         <span
-          ><strong>Only on issues</strong>: when live transcription fell behind, stopped, gave little or no text for sound it
-          got, or did not finish cleanly, or when the recording has gaps</span
+          ><strong>Only on issues</strong>: when live text is missing or the recording has gaps. Typing, music or noise can
+          trigger it too.</span
         >
       </label>
       <p class="help">

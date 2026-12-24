@@ -31,7 +31,7 @@
 
   const rows = $derived(live.rows);
   const byId = $derived(new Map(speakers.map((s) => [s.id, s])));
-  const degraded = $derived(Object.values(live.degraded));
+  const notice = $derived(live.notice);
   const warnings = $derived(live.warnings.slice(live.warningsSeen));
   const stopping = $derived(live.phase === "stopping");
 
@@ -190,13 +190,16 @@
     </button>
   </div>
 
-  {#if degraded.length > 0}
+  {#if notice?.headline}
     <div class="banner warn" role="status">
-      <strong>Live text may be incomplete, still recording.</strong>
-      <span>
-        {degraded.map((d) => `${d.channel === "mic" ? "Mic" : "System audio"}: ${d.reason}`).join(" · ")}. The
-        recording is transcribed again when you stop.
-      </span>
+      <strong>{notice.headline}</strong>
+      <span>{notice.text}</span>
+    </div>
+  {:else if notice?.dismiss}
+    {@const channel = notice.dismiss}
+    <div class="banner note" role="status">
+      <span class="note-text">{notice.text}</span>
+      <button type="button" class="link" onclick={() => live.dismissNote(channel)}>Dismiss</button>
     </div>
   {/if}
   {#if warnings.length > 0}
@@ -401,6 +404,15 @@
     border-radius: var(--radius);
     background: var(--warning-bg);
     color: var(--warning-fg);
+  }
+  /* Often harmless: no warning colours. */
+  .banner.note {
+    border-color: var(--border);
+    background: var(--bg-hover-soft);
+    color: var(--fg-muted);
+  }
+  .note-text {
+    flex: 1;
   }
   .banner strong {
     white-space: nowrap;

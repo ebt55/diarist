@@ -5,7 +5,8 @@
 use super::*;
 use crate::audio::echo::synth::{db, monologue};
 use crate::audio::feed::Unfinished;
-use crate::audio::stall::StallLimits;
+use crate::audio::stall::tests::replay;
+use crate::audio::stall::{Stall, StallLimits};
 
 /// Limits for the fake tones (one second on, one off), so a stall shows
 /// within a few seconds. A word may take the 1.1 s from a tone to the word of
@@ -276,7 +277,8 @@ fn sound_that_only_gets_done_is_transcribed_again_in_both_modes() {
         // The recording goes on; the user is told per channel.
         for ch in [Channel::Mic, Channel::Loopback] {
             let told = r.told.of(ch);
-            assert!(told.last().is_some_and(|d| d.degraded), "{ch}: {told:?}");
+            let last = told.last().map(|d| (d.degraded, d.cause));
+            assert_eq!(last, Some((true, DegradedCause::NoText)), "{ch}: {told:?}");
         }
         assert_eq!(r.rec.status().issues.stalled, 2);
         let out = r.rec.stop().unwrap();
@@ -326,8 +328,9 @@ fn one_stalled_channel_is_noticed_while_the_other_works() {
         panic!("{told:?}")
     };
     assert!(told.degraded);
-    let reason = "sound, but little or no live text since 0:0";
-    assert!(told.reason.starts_with(reason), "{told:?}");
+    // No claim about a time or a cause.
+    assert_eq!(told.cause, DegradedCause::NoTextAlone);
+    assert_eq!(told.reason, "some sound has no live text");
     assert!(r.told.of(Channel::Loopback).is_empty());
     // The healthy channel was left alone.
     assert!(r.rec.status().revisions["loopback"] >= 4);
@@ -478,8 +481,12 @@ fn returning_words_clear_the_notice_and_the_issue_stays() {
     assert!(told.last().is_some_and(|d| d.degraded), "{told:?}");
     std::thread::sleep(Duration::from_millis(4_500));
     let told = r.told.of(Channel::Mic);
-    let shown: Vec<bool> = told.iter().map(|d| d.degraded).collect();
-    assert_eq!(shown, [true, false], "{told:?}");
+    let shown: Vec<_> = told.iter().map(|d| (d.degraded, d.cause)).collect();
+    let alone = DegradedCause::NoTextAlone;
+    assert_eq!(shown, [(true, alone), (false, alone)], "{told:?}");
+    assert_eq!(told[1].reason, "");
+    // The text need not be back: the talker may only have stopped.
+    assert!(alone.over().contains("or the sound has stopped"));
     let out = r.rec.stop().unwrap();
     assert_eq!(out.issues.stalled, 1);
     assert_transcribed_again(&r.file, &r.store, m, &out);
@@ -517,27 +524,145 @@ fn a_stall_whose_post_pass_fails_keeps_the_audio_for_a_retry() {
     drop(r.ctx);
 }
 
+/// What `feeds` tells the sink: channel and cause, none when it ended.
+fn tell(
+    feeds: &mut Feeds,
+    ch: Channel,
+    change: impl FnOnce(&mut FeedState),
+) -> Vec<(Channel, Option<DegradedCause>)> {
+    let told = feeds.change(ch, change);
+    told.iter()
+        .map(|u| (u.channel, u.degraded.then_some(u.cause)))
+        .collect()
+}
+
 #[test]
 fn a_stall_and_a_stopped_engine_do_not_hide_each_other() {
-    let mut f = FeedState::default();
-    assert_eq!(f.reason(), None);
-    f.no_text_since = Some(3_723_400);
-    let stall = "sound, but little or no live text since 1:02:03";
-    assert_eq!(f.reason().as_deref(), Some(stall));
+    use DegradedCause::{Down, NoTextAlone};
+    let mic = Channel::Mic;
+    let f = &mut Feeds::default();
+    let stalled = |f: &mut FeedState| f.stall = Stall::Noticed;
+    assert_eq!(tell(f, mic, stalled), [(mic, Some(NoTextAlone))]);
     // The engine stops as well: that is what the user needs to know, and the
     // feed catching up does not take it back.
-    f.behind = true;
-    f.down = Some("gone".into());
-    let down = "live transcription stopped: gone";
-    assert_eq!(f.reason().as_deref(), Some(down));
-    f.behind = false;
-    assert_eq!(f.reason().as_deref(), Some(down));
-    f.no_text_since = None;
-    assert_eq!(f.reason().as_deref(), Some(down));
+    let stopped = |f: &mut FeedState| {
+        f.behind = true;
+        f.down = Some("gone".into());
+    };
+    assert_eq!(tell(f, mic, stopped), [(mic, Some(Down))]);
+    assert!(tell(f, mic, |f| f.behind = false).is_empty());
+    assert!(tell(f, mic, |f| f.stall = Stall::Fine).is_empty());
     // The engine is back, the stall still on.
-    f.no_text_since = Some(62_000);
-    f.down = None;
-    assert!(f.reason().is_some_and(|r| r.ends_with("since 1:02")));
+    assert!(tell(f, mic, stalled).is_empty());
+    assert_eq!(tell(f, mic, |f| f.down = None), [(mic, Some(NoTextAlone))]);
+    assert_eq!(tell(f, mic, |f| f.stall = Stall::Fine), [(mic, None)]);
+}
+
+#[test]
+fn text_missing_on_the_other_channel_makes_a_note_a_warning() {
+    use DegradedCause::{NoText, NoTextAlone};
+    let (mic, system) = (Channel::Mic, Channel::Loopback);
+    let f = &mut Feeds::default();
+    let to = |stall: Stall| move |f: &mut FeedState| f.stall = stall;
+    // What counts as an issue is not shown by itself, also not twice.
+    assert!(tell(f, mic, to(Stall::Missing)).is_empty());
+    assert!(tell(f, system, to(Stall::Missing)).is_empty());
+    let warned = [(mic, Some(NoText)), (system, Some(NoText))];
+    assert_eq!(tell(f, system, to(Stall::Noticed)), warned);
+    assert!(tell(f, mic, to(Stall::Noticed)).is_empty());
+    // The mic has its text again: the system audio's is a note.
+    let note = [(mic, None), (system, Some(NoTextAlone))];
+    assert_eq!(tell(f, mic, to(Stall::Fine)), note);
+    assert_eq!(tell(f, mic, to(Stall::Missing)), warned);
+    // The one with the notice of its own has its text again: the other, which
+    // has not, stays on screen until it has.
+    let note = [(mic, Some(NoTextAlone)), (system, None)];
+    assert_eq!(tell(f, system, to(Stall::Fine)), note);
+    assert_eq!(tell(f, mic, to(Stall::Fine)), [(mic, None)]);
+}
+
+/// Words said per 5 s in the minute two sessions on one batching Vulkan server
+/// lost (runtime 0.2.0, EN model, 24 Dec 2026).
+const SYSTEM_SAID: [usize; 12] = [13, 16, 14, 9, 5, 3, 20, 19, 11, 0, 16, 13];
+const MIC_SAID: [usize; 12] = [0, 0, 10, 6, 9, 5, 0, 4, 8, 8, 0, 10];
+
+/// What the user is told, and when, while both channels' monitors report
+/// `mic` and `system`.
+fn told_over(
+    mic: Vec<(f64, Stall)>,
+    system: Vec<(f64, Stall)>,
+) -> Vec<(f64, Channel, Option<DegradedCause>)> {
+    let mut seen: Vec<(f64, Channel, Stall)> = Vec::new();
+    seen.extend(mic.into_iter().map(|(t, s)| (t, Channel::Mic, s)));
+    seen.extend(system.into_iter().map(|(t, s)| (t, Channel::Loopback, s)));
+    seen.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut feeds = Feeds::default();
+    let mut told = Vec::new();
+    for (t, ch, stall) in seen {
+        let now = tell(&mut feeds, ch, |f| f.stall = stall);
+        told.extend(now.into_iter().map(|(ch, cause)| (t, ch, cause)));
+    }
+    told
+}
+
+#[test]
+fn the_recorded_failure_is_a_warning_on_both_channels() {
+    // The words that came back, at the times they had in that run.
+    let at = |times: &[f64]| -> Vec<(f64, f64)> { times.iter().map(|t| (*t, t + 0.3)).collect() };
+    let system = replay(21, &SYSTEM_SAID, |_| at(&[30.0, 59.1, 59.4]));
+    let mic = replay(22, &MIC_SAID, |_| at(&[23.6, 44.2, 44.5, 55.4]));
+    // The mic says too little for a notice of its own.
+    assert_eq!(mic.first().map(|m| m.1), Some(Stall::Missing), "{mic:?}");
+    assert!(mic.iter().all(|m| m.1 != Stall::Noticed), "{mic:?}");
+    let told = told_over(mic, system);
+    let Some(&(first, ..)) = told.first() else {
+        panic!("nothing told")
+    };
+    eprintln!("warned after {first:.1} s: {told:?}");
+    assert!((25.0..50.0).contains(&first), "{told:?}");
+    let warned = Some(DegradedCause::NoText);
+    let now: Vec<_> = told.iter().filter(|t| t.0 == first).collect();
+    assert_eq!(now.len(), 2, "{told:?}");
+    // Never the note, on either channel.
+    assert!(told.iter().all(|t| t.2 == warned), "{told:?}");
+}
+
+#[test]
+fn typing_beside_a_channel_with_its_text_stays_a_note() {
+    // Sound without words on the mic, and a far side that is transcribed.
+    let mic = replay(21, &SYSTEM_SAID, |_| Vec::new());
+    let system = replay(22, &MIC_SAID, |words| words);
+    assert!(system.is_empty(), "{system:?}");
+    let told = told_over(mic, system);
+    assert!(!told.is_empty());
+    let note = (Channel::Mic, Some(DegradedCause::NoTextAlone));
+    assert!(told.iter().all(|t| (t.1, t.2) == note), "{told:?}");
+}
+
+#[test]
+fn the_message_after_stop_gives_a_reason_only_where_it_decided() {
+    let after = |on_issues: bool, f: fn(&mut LiveIssues)| {
+        let mut i = LiveIssues::default();
+        f(&mut i);
+        stopped_message(on_issues, &i)
+    };
+    let finalizing = "Recording stopped. Finalizing the transcript…";
+    let incomplete: [fn(&mut LiveIssues); 5] = [
+        |i| i.stalled = 1,
+        |i| i.degraded = 1,
+        |i| i.engine_down = 1,
+        |i| i.unfinished = 1,
+        |i| i.unsaved = 1,
+    ];
+    for issue in incomplete {
+        // Every recording is transcribed again: typing is no news.
+        assert_eq!(after(false, issue), finalizing);
+        assert!(after(true, issue).contains("live text may be incomplete"));
+    }
+    assert_eq!(after(false, |_| {}), finalizing);
+    assert!(after(true, |_| {}).contains("the live transcript is kept"));
+    // A gap is the recording's, not the live text's.
+    assert_eq!(after(true, |i| i.gaps = 1), finalizing);
 }
 
 #[test]

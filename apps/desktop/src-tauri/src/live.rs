@@ -391,7 +391,7 @@ impl LiveSink for TauriSink {
         if u.degraded {
             log::warn!("live {}: {}", u.channel, u.reason);
         } else {
-            log::info!("live {}: live text is no longer held up", u.channel);
+            log::info!("live {}: {}", u.channel, u.cause.over());
         }
         emit(&self.app, EV_DEGRADED, u);
     }
@@ -1105,7 +1105,7 @@ pub(crate) fn toggle(app: &AppHandle, via: ToggleVia) {
                             action: ToggleAction::Stopped,
                             via,
                             meeting_id: Some(v.meeting_id),
-                            message: None,
+                            message: Some(v.message),
                         },
                         Err(e) => Toggled {
                             action: ToggleAction::Failed,
@@ -1119,7 +1119,10 @@ pub(crate) fn toggle(app: &AppHandle, via: ToggleVia) {
                 Phase::Starting | Phase::Stopping => return,
             };
             if toggled.action == ToggleAction::Stopped && !window_on_screen(&app) {
-                notify(&app, "Recording stopped. Finalizing the transcript…");
+                notify(
+                    &app,
+                    toggled.message.as_deref().unwrap_or("Recording stopped."),
+                );
             }
             emit(&app, EV_TOGGLED, toggled);
         });

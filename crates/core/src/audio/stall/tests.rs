@@ -21,7 +21,7 @@ type W = (f64, f64);
 struct Play {
     m: StallMonitor,
     base: Instant,
-    seen: Vec<(f64, StallChange)>,
+    seen: Vec<(f64, Stall)>,
     utt: u32,
 }
 
@@ -72,9 +72,9 @@ impl Play {
         self.seen
             .iter()
             .map(|(_, c)| match c {
-                StallChange::Missing => "missing",
-                StallChange::Notice { .. } => "notice",
-                StallChange::Back => "back",
+                Stall::Missing => "missing",
+                Stall::Noticed => "notice",
+                Stall::Fine => "back",
             })
             .collect()
     }
@@ -154,6 +154,24 @@ fn speech(seed: u64, len: f64, turns: &[W]) -> (Vec<f32>, Vec<W>) {
     (x, words.iter().map(|&(a, b)| (s(a), s(b))).collect())
 }
 
+/// The changes, with their times, of a session that was given `said` words
+/// per 5 s (0.3 s each) and returned what `heard` makes of them.
+pub(crate) fn replay(
+    seed: u64,
+    said: &[usize],
+    heard: impl FnOnce(Vec<W>) -> Vec<W>,
+) -> Vec<(f64, Stall)> {
+    let turn = |(i, n): (usize, &usize)| {
+        let from = i as f64 * 5.0;
+        (from, from + (*n as f64 * 0.3).min(4.5))
+    };
+    let turns: Vec<W> = said.iter().enumerate().map(turn).collect();
+    let (x, words) = speech(seed, said.len() as f64 * 5.0, &turns);
+    let mut p = Play::new();
+    p.speech(&x, &heard(words));
+    p.seen
+}
+
 /// Turns of 8 s with 1 s between them.
 fn turns(len: f64) -> Vec<W> {
     (0..(len / 9.0) as usize)
@@ -190,10 +208,6 @@ fn speech_without_words_is_missing_text_and_then_a_notice() {
     // 4 s of voiced sound and 5 s to answer it; 15 s of it for the notice.
     assert!((9.0..15.0).contains(&p.seen[0].0), "{:?}", p.seen);
     assert!((20.0..40.0).contains(&p.seen[1].0), "{:?}", p.seen);
-    let StallChange::Notice { since_us } = p.seen[1].1 else {
-        panic!()
-    };
-    assert!(since_us < 1_000_000, "{since_us}");
     // It was reported: the end adds nothing.
     assert_eq!(p.m.finish(), StallEnd::default());
 }
@@ -215,22 +229,15 @@ fn a_few_stray_words_do_not_hide_a_stall() {
     assert!(p.seen[1].0 < 60.0, "{:?}", p.seen);
 }
 
-/// The WebSocket adapter spreads a partial's words evenly from the start of
-/// the utterance to now, so a word every 12 s would account for everything.
+/// The WebSocket adapter spreads a partial's words evenly from its start to
+/// now, so stray words in one partial account for all the sound in between.
 #[test]
-fn a_partial_that_grows_by_a_stray_word_does_not_hide_a_stall() {
+fn stray_words_in_one_partial_hide_a_stall_until_the_final_at_most() {
     let (x, words) = speech(15, 72.0, &turns(72.0));
     let delta = |text: &str, at: f64| {
         json!({"type": "conversation.item.input_audio_transcription.delta",
                "delta": text, "audio_processed": at})
     };
-    let mut server = vec![
-        (2.0, delta("Well, it's the", 1.8)),
-        (14.0, delta(" make sure", 13.8)),
-        (27.0, delta(" that", 26.8)),
-        (41.0, delta(" we were", 40.8)),
-        (55.0, delta(" designing", 54.8)),
-    ];
     let events = |server: &[(f64, serde_json::Value)]| -> Vec<(f64, EngineEvent)> {
         let mut tr = Translator::new(JobId("j".into()), Channel::Mic, false);
         let mut map = TimeMap::default();
@@ -244,26 +251,42 @@ fn a_partial_that_grows_by_a_stray_word_does_not_hide_a_stall() {
             })
             .collect()
     };
+    // `n` words, one every `step` seconds.
+    let said = "well it's the make sure that we were designing now";
+    let stray = |n: usize, step: f64| -> Vec<(f64, serde_json::Value)> {
+        let heard = said.split(' ').take(n).enumerate();
+        heard
+            .map(|(k, word)| (k as f64 * step + 2.0, word))
+            .map(|(at, word)| (at, delta(&format!(" {word}"), at - 0.2)))
+            .collect()
+    };
+    // 15 s apart: found before the second.
+    let mut p = Play::new();
+    p.run(&x, &[], &events(&stray(5, 15.0)));
+    assert_eq!(p.kinds().first(), Some(&"missing"), "{:?}", p.seen);
+    assert!(p.seen[0].0 < 17.0, "{:?}", p.seen);
+    // 7 s apart: nothing while the partial grows ...
+    let mut server = stray(10, 7.0);
     let mut p = Play::new();
     p.run(&x, &[], &events(&server));
-    assert_eq!(p.kinds(), ["missing", "notice"], "{:?}", p.seen);
-    assert!(p.seen[1].0 < 60.0, "{:?}", p.seen);
+    assert!(p.seen.is_empty(), "{:?}", p.seen);
+    // ... and without a final the session is unfinished.
     assert!(p.m.finish().open);
-    // With the final and its real word times at the end.
+    // The final has the words' real times.
+    let real: Vec<_> = (said.split(' ').enumerate())
+        .map(|(k, word)| (k as f64 * 7.0 + 1.3, word))
+        .map(|(t, word)| json!({"word": word, "start": t, "end": t + 0.3}))
+        .collect();
     server.push((
-        60.0,
+        70.0,
         json!({"type": "conversation.item.input_audio_transcription.completed",
-               "audio_processed": 59.8, "transcript": "Well, it's the make sure",
-               "words": [{"word": "Well,", "start": 1.0, "end": 1.2},
-                         {"word": "it's", "start": 1.3, "end": 1.4},
-                         {"word": "the", "start": 1.5, "end": 1.6},
-                         {"word": "make", "start": 13.1, "end": 13.3},
-                         {"word": "sure", "start": 13.4, "end": 13.6}]}),
+               "audio_processed": 69.8, "transcript": said, "words": real}),
     ));
     let mut p = Play::new();
     p.run(&x, &[], &events(&server));
-    assert_eq!(p.kinds(), ["missing", "notice"], "{:?}", p.seen);
-    assert_eq!(p.m.finish(), StallEnd::default());
+    assert_eq!(p.kinds().first(), Some(&"missing"), "{:?}", p.seen);
+    assert!(p.seen[0].0 > 69.0, "{:?}", p.seen);
+    assert!(!p.m.finish().open);
     // A partial that grows with the speech is text all along.
     let mut said = 0;
     let server: Vec<_> = (0..70)
@@ -427,7 +450,7 @@ fn words_that_are_taken_back_or_unknown_are_not_text() {
 #[test]
 fn a_last_phrase_without_words_is_missing_at_the_end() {
     // "... and that is all." - a pause - "See you all next week."
-    let (x, words) = speech(13, 30.0, &[(0.0, 24.0), (26.0, 28.0)]);
+    let (x, words) = speech(13, 32.0, &[(0.0, 24.0), (26.0, 29.6)]);
     let mut p = Play::new();
     p.speech(&x, &words);
     p.assert_quiet("the phrase has its words");
@@ -444,11 +467,41 @@ fn a_last_phrase_without_words_is_missing_at_the_end() {
     );
     // The same phrase a minute before the end is one of the words any engine
     // drops now and then.
-    let (x, words) = speech(13, 90.0, &[(0.0, 24.0), (26.0, 28.0)]);
+    let (x, words) = speech(13, 90.0, &[(0.0, 24.0), (26.0, 29.6)]);
     let heard: Vec<W> = words.into_iter().filter(|w| w.0 < 25.0).collect();
     let mut p = Play::new();
     p.speech(&x, &heard);
     p.assert_quiet("one phrase of many");
+}
+
+#[test]
+fn a_short_stall_is_reported_when_it_ends() {
+    // 9 s of speech get no words, too few for a notice; then they are back.
+    let (x, words) = speech(17, 60.0, &[(0.0, 9.0), (14.0, 44.0)]);
+    let heard: Vec<W> = words.into_iter().filter(|w| w.0 > 12.0).collect();
+    let mut p = Play::new();
+    p.speech(&x, &heard);
+    assert_eq!(p.kinds(), ["missing", "back"], "{:?}", p.seen);
+}
+
+#[test]
+fn a_short_sound_after_the_last_word_is_not_a_lost_phrase() {
+    // A chair, a breath, the chime of the call that ends.
+    let (x, words) = speech(16, 30.0, &[(0.0, 24.0), (26.0, 27.8)]);
+    let heard: Vec<W> = words.into_iter().filter(|w| w.0 < 25.0).collect();
+    let missing = |limits: StallLimits| {
+        let mut p = Play::new();
+        p.m = StallMonitor::new(limits);
+        p.speech(&x, &heard);
+        assert!(p.seen.is_empty(), "{:?}", p.seen);
+        p.m.finish().missing
+    };
+    assert!(!missing(StallLimits::default()));
+    // The sound counts: a limit of 1 s takes it for a phrase.
+    assert!(missing(StallLimits {
+        tail: Duration::from_secs(1),
+        ..StallLimits::default()
+    }));
 }
 
 #[test]
