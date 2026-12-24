@@ -431,3 +431,35 @@ fn a_dying_server_becomes_an_error() {
         )
         .is_err());
 }
+
+#[test]
+fn a_commit_the_server_never_confirms_is_not_a_clean_end() {
+    let rt = runtime();
+    let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = rt.spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        // Takes everything, the commit too, and only answers the close frame.
+        while let Some(Ok(_)) = ws.next().await {}
+    });
+    let engine = NemoWsLiveEngine::with_endpoint(format!("ws://127.0.0.1:{port}/x"), "k");
+    let mut s = engine
+        .open(
+            JobId("j".into()),
+            Channel::Mic,
+            LiveOpts {
+                diarize: false,
+                language: "en".into(),
+            },
+        )
+        .unwrap();
+    s.push(&[0i16; 1_600], 0).unwrap();
+    let (_keep, dummy) = std::sync::mpsc::channel();
+    let rx = std::mem::replace(s.events(), dummy);
+    // Returns after COMMIT_TIMEOUT.
+    s.close().unwrap();
+    rt.block_on(server).unwrap();
+    let got: Vec<EngineEvent> = rx.try_iter().collect();
+    assert!(matches!(&got[..], [EngineEvent::Error { .. }]), "{got:?}");
+}

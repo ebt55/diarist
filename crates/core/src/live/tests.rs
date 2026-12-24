@@ -12,6 +12,8 @@ use crate::engine::{EngineInfo, FileJob, JobStats, LiveSession};
 use crate::store::{SqliteStore, Store};
 use crate::types::{ModelRole, SegmentId};
 
+mod stall;
+
 /// Emits 10 ms packets of a tone (`hz`, every other second) in real time.
 struct FakeSource {
     stop: Arc<AtomicBool>,

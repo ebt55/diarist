@@ -812,7 +812,10 @@
           checked={app.settings.post_pass_mode === "on_issues"}
           onchange={() => app.setSetting("post_pass_mode", "on_issues")}
         />
-        <span><strong>Only on issues</strong>: when the live session reported a degraded feed, engine restarts or gaps</span>
+        <span
+          ><strong>Only on issues</strong>: when live transcription fell behind, stopped, gave little or no text for sound it
+          got, or did not finish cleanly, or when the recording has gaps</span
+        >
       </label>
       <p class="help">
         Only on issues keeps the live transcript, which uses the lower-latency setting; Always re-transcribes with the

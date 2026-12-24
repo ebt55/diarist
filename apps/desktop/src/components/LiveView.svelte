@@ -192,10 +192,10 @@
 
   {#if degraded.length > 0}
     <div class="banner warn" role="status">
-      <strong>Transcribing paused, still recording.</strong>
+      <strong>Live text may be incomplete, still recording.</strong>
       <span>
         {degraded.map((d) => `${d.channel === "mic" ? "Mic" : "System audio"}: ${d.reason}`).join(" · ")}. The
-        transcript is completed from the recording when you stop.
+        recording is transcribed again when you stop.
       </span>
     </div>
   {/if}

@@ -2,7 +2,13 @@
 import type { Channel } from "./Channel";
 
 /**
- * The engine feed of a channel stopped (record-only) or resumed
- * (`live:degraded`).
+ * A channel's live text is missing or behind, or no longer is
+ * (`live:degraded`): no session is open, the engine fell behind, or there is
+ * sound with little or no text. The latest replaces the earlier ones of the
+ * channel; the recording goes on either way.
  */
-export type DegradedUpdate = { channel: Channel, degraded: boolean, reason: string, };
+export type DegradedUpdate = { channel: Channel, degraded: boolean, 
+/**
+ * Why (empty when `degraded` is false).
+ */
+reason: string, };

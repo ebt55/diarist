@@ -124,7 +124,7 @@ impl LiveSink for CliSink {
         if u.degraded {
             eprintln!("!! {}: {}", u.channel, u.reason);
         } else {
-            eprintln!("!! {}: live transcription resumed", u.channel);
+            eprintln!("!! {}: live text is no longer held up", u.channel);
         }
     }
 
@@ -365,7 +365,9 @@ pub fn record(ctx: &Ctx, args: RecordArgs) -> CliResult {
     );
     eprintln!(
         "post-pass {} (job {})",
-        if out.post_pass.transcribe {
+        if out.post_pass.transcribe && out.issues.stalled + out.issues.unfinished > 0 {
+            "running; the live text may be incomplete, so both channels are transcribed again"
+        } else if out.post_pass.transcribe {
             "running"
         } else {
             "skipped (post_pass_mode = on_issues, clean recording)"

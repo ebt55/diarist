@@ -27,4 +27,13 @@ jumps: number,
 /**
  * Endpoint changes after the first open.
  */
-device_changes: number, };
+device_changes: number, 
+/**
+ * Stretches of speech-like sound that got little or no live text.
+ */
+stalled: number, 
+/**
+ * Sessions that did not end cleanly at Stop: an error, no confirmed end,
+ * or last words that were never final.
+ */
+unfinished: number, };

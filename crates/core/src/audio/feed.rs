@@ -10,6 +10,17 @@
 //! are exactly zero a 1-LSB dither before the engine (runtime bug #48; the
 //! WAV keeps the clean signal), forwards the session's events, and reopens
 //! the session when it fails.
+//!
+//! A session can also take the audio and lose its words without failing. The
+//! worker compares the two ([`crate::audio::stall`]) and reports
+//! [`FeedNotice::Stall`]; it does not reopen such a session. The failure this
+//! was built for is state the server's sessions share, so a new session next
+//! to a working one could take that one down too; the recording goes on and is
+//! transcribed again after Stop.
+//!
+//! At the end the worker closes the session and says how that went
+//! ([`FeedReport::unfinished`]). It waits [`CLOSE_TIMEOUT`] at most, also for a
+//! `close` that never returns.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
@@ -18,6 +29,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::audio::pipeline::Frame;
+use crate::audio::stall::{StallChange, StallLimits, StallMonitor};
 use crate::engine::{EngineEvent, LiveSession};
 use crate::error::Result;
 use crate::types::Channel;
@@ -168,6 +180,38 @@ pub enum FeedNotice {
     Down { reason: String },
     /// The session (re)opened after being down.
     Up { restarts: u32 },
+    /// The session's words started or stopped matching the sound it got.
+    Stall(StallChange),
+}
+
+/// Why a session did not end cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unfinished {
+    /// It ended with an `Error` event.
+    Error(String),
+    /// `close` failed.
+    Close(String),
+    /// `Done` did not come (in time).
+    NoDone,
+    /// `Done` came, but `close` did not return in time.
+    Hung,
+    /// `Done` came while the last words were not marked final.
+    OpenUtterance,
+    /// The feed worker panicked.
+    Panicked,
+}
+
+impl std::fmt::Display for Unfinished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Error(m) => write!(f, "the session failed while closing: {m}"),
+            Self::Close(m) => write!(f, "closing the session failed: {m}"),
+            Self::NoDone => f.write_str("the session did not confirm its end"),
+            Self::Hung => f.write_str("the session did not close in time"),
+            Self::OpenUtterance => f.write_str("the last words were never final"),
+            Self::Panicked => f.write_str("the feed worker panicked"),
+        }
+    }
 }
 
 /// Counters of a finished worker.
@@ -178,6 +222,9 @@ pub struct FeedReport {
     /// Frames received while no session was open.
     pub frames_lost: u64,
     pub restarts: u32,
+    /// Why the last session did not end cleanly. `None` also when no session
+    /// was open at the end: [`FeedNotice::Down`] reported that.
+    pub unfinished: Option<Unfinished>,
 }
 
 /// Opens a live session for the worker.
@@ -195,10 +242,13 @@ impl FeedWorker {
     /// Waits for the worker to drain the queue (the pipeline dropped its
     /// [`FeedTx`]), close the session and forward its last events.
     pub fn join(mut self) -> FeedReport {
-        self.handle
-            .take()
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default()
+        match self.handle.take().map(JoinHandle::join) {
+            Some(Ok(report)) => report,
+            _ => FeedReport {
+                unfinished: Some(Unfinished::Panicked),
+                ..FeedReport::default()
+            },
+        }
     }
 
     /// Asks the worker to stop without waiting for the queue to drain.
@@ -208,16 +258,94 @@ impl FeedWorker {
 }
 
 /// How long `close` may take to deliver the last events.
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
+pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// What a worker tolerates of its session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeedLimits {
+    pub stall: StallLimits,
+    /// See [`CLOSE_TIMEOUT`].
+    pub close: Duration,
+}
+
+impl Default for FeedLimits {
+    fn default() -> Self {
+        Self {
+            stall: StallLimits::default(),
+            close: CLOSE_TIMEOUT,
+        }
+    }
+}
+
+/// Closes `s` and hands `on_event` its last events; returns within `limit`
+/// (plus 100 ms), also when `close` does not: its thread is left behind then.
+fn close_session(
+    mut s: Box<dyn LiveSession>,
+    limit: Duration,
+    mut on_event: impl FnMut(EngineEvent),
+) -> Option<Unfinished> {
+    const POLL: Duration = Duration::from_millis(50);
+    let (_keep, dummy) = mpsc::channel();
+    let events = std::mem::replace(s.events(), dummy);
+    let (tx, closed) = mpsc::channel();
+    std::thread::spawn(move || {
+        // A panic in `close` drops `tx`.
+        let _ = tx.send(s.close().map_err(|e| e.to_string()));
+    });
+    let deadline = Instant::now() + limit;
+    // How `close` returned and how the events ended.
+    let mut result = None;
+    let mut end: Option<std::result::Result<(), Unfinished>> = None;
+    while (result.is_none() || end.is_none()) && Instant::now() < deadline {
+        if result.is_none() {
+            let wait = if end.is_some() { POLL } else { Duration::ZERO };
+            result = match closed.recv_timeout(wait) {
+                Ok(r) => Some(r),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => Some(Err("close panicked".into())),
+            };
+        }
+        if end.is_some() {
+            continue;
+        }
+        match events.recv_timeout(POLL) {
+            Ok(ev) => {
+                end = match &ev {
+                    EngineEvent::Done { .. } => Some(Ok(())),
+                    EngineEvent::Error { message, .. } => {
+                        Some(Err(Unfinished::Error(message.clone())))
+                    }
+                    _ => None,
+                };
+                on_event(ev);
+            }
+            // Every event was sent before `close` returned.
+            Err(RecvTimeoutError::Timeout) if result.is_some() => {
+                end = Some(Err(Unfinished::NoDone));
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => end = Some(Err(Unfinished::NoDone)),
+        }
+    }
+    match (end, result) {
+        (Some(Err(why @ Unfinished::Error(_))), _) => Some(why),
+        (_, Some(Err(message))) => Some(Unfinished::Close(message)),
+        (Some(Ok(())), Some(Ok(()))) => None,
+        (Some(Ok(())), None) => Some(Unfinished::Hung),
+        _ => Some(Unfinished::NoDone),
+    }
+}
 
 /// Starts the worker: frames from `rx` go to the session `open` returns;
-/// a failed session is reopened every `retry_every`.
+/// a failed session is reopened every `retry_every`; `limits` say when one is
+/// reported that does not fail but does not work either.
 pub fn spawn_feed_worker(
     channel: Channel,
     rx: FeedRx,
     mut open: SessionOpener,
     notify: FeedNotify,
     retry_every: Duration,
+    limits: FeedLimits,
 ) -> FeedWorker {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_w = Arc::clone(&stop);
@@ -272,6 +400,7 @@ pub fn spawn_feed_worker(
                 &mut down_since,
             );
             let mut last_try = Instant::now();
+            let mut watch = StallMonitor::new(limits.stall);
             loop {
                 if stop_w.load(Ordering::SeqCst) {
                     break;
@@ -283,7 +412,10 @@ pub fn spawn_feed_worker(
                                 report.frames_dithered += 1;
                             }
                             match s.push(&frame.pcm, frame.pts_us) {
-                                Ok(()) => report.frames_pushed += 1,
+                                Ok(()) => {
+                                    report.frames_pushed += 1;
+                                    watch.frame(Instant::now(), &frame);
+                                }
                                 Err(e) => {
                                     session = None;
                                     down_since = Some(Instant::now());
@@ -311,6 +443,7 @@ pub fn spawn_feed_worker(
                                     failed = Some(message.clone());
                                 }
                                 let terminal = ev.is_terminal();
+                                watch.event(&ev);
                                 notify(channel, FeedNotice::Engine(ev));
                                 if terminal {
                                     failed.get_or_insert_with(|| "session ended".into());
@@ -324,6 +457,12 @@ pub fn spawn_feed_worker(
                             }
                         }
                     }
+                    // After the events: what is on its way is not missing.
+                    if failed.is_none() {
+                        while let Some(change) = watch.check(Instant::now()) {
+                            notify(channel, FeedNotice::Stall(change));
+                        }
+                    }
                     if let Some(reason) = failed {
                         session = None;
                         down_since = Some(Instant::now());
@@ -333,6 +472,7 @@ pub fn spawn_feed_worker(
                 }
                 if session.is_none() && last_try.elapsed() >= retry_every {
                     last_try = Instant::now();
+                    watch = StallMonitor::new(limits.stall);
                     try_open(
                         &mut open,
                         &mut session,
@@ -342,25 +482,18 @@ pub fn spawn_feed_worker(
                     );
                 }
             }
-            if let Some(mut s) = session.take() {
-                let (_keep, dummy) = mpsc::channel();
-                let events = std::mem::replace(s.events(), dummy);
-                let closer = std::thread::spawn(move || s.close());
-                let deadline = Instant::now() + CLOSE_TIMEOUT;
-                while Instant::now() < deadline {
-                    match events.recv_timeout(Duration::from_millis(100)) {
-                        Ok(ev) => {
-                            let terminal = ev.is_terminal();
-                            notify(channel, FeedNotice::Engine(ev));
-                            if terminal {
-                                break;
-                            }
-                        }
-                        Err(RecvTimeoutError::Timeout) => {}
-                        Err(RecvTimeoutError::Disconnected) => break,
-                    }
+            if let Some(s) = session.take() {
+                report.unfinished = close_session(s, limits.close, |ev| {
+                    watch.event(&ev);
+                    notify(channel, FeedNotice::Engine(ev));
+                });
+                let end = watch.finish();
+                if end.missing {
+                    notify(channel, FeedNotice::Stall(StallChange::Missing));
                 }
-                let _ = closer.join();
+                if end.open && report.unfinished.is_none() {
+                    report.unfinished = Some(Unfinished::OpenUtterance);
+                }
             }
             report
         })
@@ -374,6 +507,7 @@ pub fn spawn_feed_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::JobId;
 
     fn frame(i: u64) -> Frame {
         Frame {
@@ -423,5 +557,107 @@ mod tests {
         sig[10] = 3;
         assert!(!dither_silence(&mut sig, &mut st));
         assert_eq!(sig.iter().filter(|&&s| s != 0).count(), 1);
+    }
+
+    /// A session whose `close` does what the test says.
+    struct Closes {
+        rx: Receiver<EngineEvent>,
+        close: Box<dyn FnOnce() -> Result<()> + Send>,
+    }
+    impl LiveSession for Closes {
+        fn push(&mut self, _: &[i16], _: u64) -> Result<()> {
+            Ok(())
+        }
+        fn events(&mut self) -> &mut Receiver<EngineEvent> {
+            &mut self.rx
+        }
+        fn close(self: Box<Self>) -> Result<()> {
+            (self.close)()
+        }
+    }
+
+    #[test]
+    fn a_close_says_how_it_went_and_returns_in_time() {
+        let job = || JobId("j".into());
+        let done = || EngineEvent::Done {
+            job_id: job(),
+            stats: Default::default(),
+        };
+        let error = || EngineEvent::Error {
+            job_id: job(),
+            code: crate::engine::ErrorCode::Other,
+            message: "boom".into(),
+        };
+        let refuse = || Err(crate::error::CoreError::Engine("no".into()));
+        type Close = Box<dyn FnOnce(mpsc::Sender<EngineEvent>) -> Result<()> + Send>;
+        let hang = |ev: Option<EngineEvent>| -> Close {
+            Box::new(move |tx| {
+                let _ = ev.map(|ev| tx.send(ev));
+                // Longer than the test runs.
+                std::thread::sleep(Duration::from_secs(60));
+                Ok(())
+            })
+        };
+        let send = |ev: EngineEvent, r: fn() -> Result<()>| -> Close {
+            Box::new(move |tx| {
+                let _ = tx.send(ev);
+                r()
+            })
+        };
+        let cases: Vec<(Close, Option<Unfinished>)> = vec![
+            (send(done(), || Ok(())), None),
+            (
+                send(error(), || Ok(())),
+                Some(Unfinished::Error("boom".into())),
+            ),
+            (
+                send(done(), refuse),
+                Some(Unfinished::Close("engine: no".into())),
+            ),
+            (Box::new(|_| Ok(())), Some(Unfinished::NoDone)),
+            (
+                Box::new(|_| panic!("fake")),
+                Some(Unfinished::Close("close panicked".into())),
+            ),
+            (hang(None), Some(Unfinished::NoDone)),
+            (hang(Some(done())), Some(Unfinished::Hung)),
+            (hang(Some(error())), Some(Unfinished::Error("boom".into()))),
+        ];
+        for (i, (close, expected)) in cases.into_iter().enumerate() {
+            let (tx, rx) = mpsc::channel();
+            let session = Closes {
+                rx,
+                close: Box::new(move || close(tx)),
+            };
+            let t = Instant::now();
+            let got = close_session(Box::new(session), Duration::from_millis(400), |_| {});
+            assert!(
+                t.elapsed() < Duration::from_secs(2),
+                "case {i}: {:?}",
+                t.elapsed()
+            );
+            match (&got, &expected) {
+                // The message is the error's own wording.
+                (Some(Unfinished::Close(m)), Some(Unfinished::Close(_))) => {
+                    assert!(m.contains("no") || m == "close panicked", "case {i}: {m}")
+                }
+                _ => assert_eq!(got, expected, "case {i}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_worker_that_panicked_is_not_a_clean_end() {
+        let (tx, rx) = feed(5, 2);
+        let worker = spawn_feed_worker(
+            Channel::Mic,
+            rx,
+            Box::new(|| panic!("fake open")),
+            Arc::new(|_, _| {}),
+            Duration::from_secs(5),
+            FeedLimits::default(),
+        );
+        drop(tx);
+        assert_eq!(worker.join().unfinished, Some(Unfinished::Panicked));
     }
 }

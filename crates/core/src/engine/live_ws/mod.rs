@@ -19,7 +19,8 @@
 //! the server's 30 s read timeout never fires. `close` sends
 //! `input_audio_buffer.commit`, waits for `input_audio_buffer.committed`
 //! (the last `.completed` comes before it), closes with code 1000 and ends
-//! with `Done`.
+//! with `Done`. Without the `committed` it ends with an `Error`: the last
+//! words may be missing.
 
 mod supervisor;
 
@@ -566,11 +567,17 @@ async fn reader_task(
                 message,
             });
         }
-        None if !seen.committed && !writer.is_finished() => {
+        None if !seen.committed => {
+            // The writer ends once `committed` did not come in time.
+            let message = if writer.is_finished() {
+                "the server did not confirm the end of the audio"
+            } else {
+                "the server closed the session"
+            };
             let _ = ev_tx.send(EngineEvent::Error {
                 job_id,
                 code: ErrorCode::Crash,
-                message: "the server closed the session".into(),
+                message: message.into(),
             });
         }
         None => {

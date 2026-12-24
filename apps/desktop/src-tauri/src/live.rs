@@ -351,7 +351,7 @@ impl LiveSink for TauriSink {
         if u.degraded {
             log::warn!("live {}: {}", u.channel, u.reason);
         } else {
-            log::info!("live {}: transcription resumed", u.channel);
+            log::info!("live {}: live text is no longer held up", u.channel);
         }
         emit(&self.app, EV_DEGRADED, u);
     }

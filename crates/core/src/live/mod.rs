@@ -43,6 +43,15 @@
 //! [`restore_echo_dropped`] puts a finished run's removed words back as a
 //! new run.
 //!
+//! A session can take a channel's sound and return few or no words, without
+//! an error ([`crate::audio::stall`]). The recording goes on and that session
+//! is left alone; the missing words count as an issue
+//! ([`LiveIssues::stalled`]), and when 15 s of sound have none, the sink gets a
+//! [`DegradedUpdate`] until they are back. A session that does not end cleanly
+//! is an issue too ([`LiveIssues::unfinished`]). Any issue makes Stop
+//! transcribe the recorded channels again, whatever `post_pass_mode` says; if
+//! that fails, the WAVs stay for [`rerun_post_pass`].
+//!
 //! [`Recorder::stop`] stops the captures, ends both WAVs at the same length,
 //! closes the sessions (their last finals still land), materialises the live
 //! run, resumes the queue and submits the post-pass ([`postpass`]) ahead of
@@ -93,14 +102,15 @@ use crate::audio::capture::{
 use crate::audio::clock::ClockMap;
 use crate::audio::echo::{EchoMode, EchoMonitor, EchoState, COUPLED_AT};
 use crate::audio::feed::{
-    feed, spawn_feed_worker, FeedNotice, FeedReport, FeedTransition, FeedWorker, FEED_CAPACITY,
-    FEED_RECOVER_BELOW,
+    feed, spawn_feed_worker, FeedLimits, FeedNotice, FeedReport, FeedTransition, FeedWorker,
+    FEED_CAPACITY, FEED_RECOVER_BELOW,
 };
 use crate::audio::gain::AgcConfig;
 use crate::audio::pipeline::{
     spawn_pipeline, FrameTap, Level, PipelineCommand, PipelineEvent, PipelineNotice,
     PipelineResult, PipelineThreadConfig,
 };
+use crate::audio::stall::StallChange;
 use crate::engine::{Engine, EngineEvent, EngineWord, LiveEngine, LiveOpts};
 use crate::error::{CoreError, Result};
 use crate::models::free_disk_bytes;
@@ -244,13 +254,16 @@ pub struct LevelsUpdate {
     pub raw_peak_dbfs: f32,
 }
 
-/// The engine feed of a channel stopped (record-only) or resumed
-/// (`live:degraded`).
+/// A channel's live text is missing or behind, or no longer is
+/// (`live:degraded`): no session is open, the engine fell behind, or there is
+/// sound with little or no text. The latest replaces the earlier ones of the
+/// channel; the recording goes on either way.
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[ts(export)]
 pub struct DegradedUpdate {
     pub channel: Channel,
     pub degraded: bool,
+    /// Why (empty when `degraded` is false).
     pub reason: String,
 }
 
@@ -332,12 +345,25 @@ pub struct LiveIssues {
     pub jumps: u32,
     /// Endpoint changes after the first open.
     pub device_changes: u32,
+    /// Stretches of speech-like sound that got little or no live text.
+    pub stalled: u32,
+    /// Sessions that did not end cleanly at Stop: an error, no confirmed end,
+    /// or last words that were never final.
+    pub unfinished: u32,
 }
 
 impl LiveIssues {
-    /// Degraded feed, engine restarts or gaps happened.
+    /// The live transcript may lack something: everything but device changes
+    /// counts.
     pub fn any(&self) -> bool {
-        self.degraded + self.engine_down + self.restarts + self.gaps + self.jumps > 0
+        self.degraded
+            + self.engine_down
+            + self.restarts
+            + self.gaps
+            + self.jumps
+            + self.stalled
+            + self.unfinished
+            > 0
     }
 }
 
@@ -541,6 +567,16 @@ impl QuietDetector {
 impl Recorder {
     /// Starts a recording (see the module docs).
     pub fn start(ctx: LiveContext, opts: StartOptions, sink: Arc<dyn LiveSink>) -> Result<Self> {
+        Self::start_with(ctx, opts, sink, FeedLimits::default())
+    }
+
+    /// [`Recorder::start`] with other limits (tests: shorter ones).
+    fn start_with(
+        ctx: LiveContext,
+        opts: StartOptions,
+        sink: Arc<dyn LiveSink>,
+        limits: FeedLimits,
+    ) -> Result<Self> {
         if let Some(free) = (ctx.vram_free_mb)() {
             crate::gpu::check_free_vram(free, ctx.min_free_vram_mb)?;
         }
@@ -665,6 +701,7 @@ impl Recorder {
             utt_base: HashMap::new(),
             max_utt: HashMap::new(),
             speakers: HashMap::new(),
+            feeds: HashMap::new(),
             shared: Arc::clone(&shared),
             loopback_active: Instant::now(),
             mic_active: None,
@@ -724,6 +761,7 @@ impl Recorder {
                         let _ = tx.send(Ev::Feed(c, n));
                     }),
                     Duration::from_secs(5),
+                    limits,
                 );
                 cmds.push((ch, cmd_tx.clone()));
                 me.rigs.push(Rig {
@@ -1017,24 +1055,36 @@ impl Recorder {
         }
         // 4. Sessions close (commit, last finals), then the event thread.
         let mut feed_reports = BTreeMap::new();
+        let mut unfinished = 0;
         for rig in &mut self.rigs {
             if let Some(f) = rig.feed.take() {
-                feed_reports.insert(rig.channel.to_string(), f.join());
+                let report = f.join();
+                if let Some(why) = &report.unfinished {
+                    log::warn!("live {} meeting {}: {why}", rig.channel, self.meeting.id);
+                    unfinished += 1;
+                }
+                feed_reports.insert(rig.channel.to_string(), report);
             }
         }
         let _ = self.events_tx.send(Ev::Stop);
-        let live_echo = self
-            .event_thread
-            .take()
-            .and_then(|t| t.join().ok())
-            .flatten();
+        let live_echo = match self.event_thread.take().map(JoinHandle::join) {
+            Some(Ok(echo)) => echo,
+            Some(Err(_)) => {
+                // Words that came after the panic were not stored.
+                log::error!("live events meeting {}: thread panicked", self.meeting.id);
+                unfinished += 1;
+                None
+            }
+            None => None,
+        };
         self.stopped = true;
-        let issues = self
+        let mut issues = self
             .shared
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .issues
             .clone();
+        issues.unfinished += unfinished;
         if let Some(e) = first_err {
             return Err(e);
         }
@@ -1246,6 +1296,7 @@ struct EventLoop {
     utt_base: HashMap<Channel, u32>,
     max_utt: HashMap<Channel, u32>,
     speakers: HashMap<(Channel, String), SpeakerId>,
+    feeds: HashMap<Channel, FeedState>,
     shared: Arc<Mutex<Shared>>,
     loopback_active: Instant,
     mic_active: Option<Instant>,
@@ -1253,6 +1304,45 @@ struct EventLoop {
     quiet: QuietDetector,
     loopback_device: String,
     echo: Option<LiveEcho>,
+}
+
+/// What keeps a channel's live text away. Each cause comes and goes on its
+/// own; the user is told the first of them, in the order of the fields.
+#[derive(Default)]
+struct FeedState {
+    /// No session is open: why.
+    down: Option<String>,
+    /// The feed dropped to record-only.
+    behind: bool,
+    /// Sound with little or no text since this meeting time (ms).
+    no_text_since: Option<i64>,
+    /// The reason the sink has.
+    shown: Option<String>,
+}
+
+impl FeedState {
+    fn reason(&self) -> Option<String> {
+        if let Some(why) = &self.down {
+            return Some(format!("live transcription stopped: {why}"));
+        }
+        if self.behind {
+            return Some("the engine fell behind; recording only".into());
+        }
+        // Only what was observed: music has no words either.
+        self.no_text_since
+            .map(|ms| format!("sound, but little or no live text since {}", clock(ms)))
+    }
+}
+
+/// Meeting time as the recording timer shows it: `m:ss`, `h:mm:ss`.
+fn clock(ms: i64) -> String {
+    let s = ms.max(0) / 1_000;
+    let (h, m, s) = (s / 3_600, s / 60 % 60, s % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
 }
 
 /// The meeting's live run among its runs (in creation order): the latest of
@@ -1360,6 +1450,22 @@ impl EventLoop {
 
     fn issues(&self, f: impl FnOnce(&mut LiveIssues)) {
         f(&mut self.shared.lock().unwrap_or_else(|e| e.into_inner()).issues);
+    }
+
+    /// Changes a channel's feed state and tells the sink when the reason it
+    /// has is no longer the one that holds.
+    fn feed_state(&mut self, channel: Channel, change: impl FnOnce(&mut FeedState)) {
+        let state = self.feeds.entry(channel).or_default();
+        change(state);
+        let reason = state.reason();
+        if reason != state.shown {
+            state.shown.clone_from(&reason);
+            self.sink.degraded(&DegradedUpdate {
+                channel,
+                degraded: reason.is_some(),
+                reason: reason.unwrap_or_default(),
+            });
+        }
     }
 
     fn meeting_us(&self, ch: Channel, us: u64) -> u64 {
@@ -1474,10 +1580,10 @@ impl EventLoop {
             FeedNotice::Engine(_) => {}
             FeedNotice::Down { reason } => {
                 self.issues(|i| i.engine_down += 1);
-                self.sink.degraded(&DegradedUpdate {
-                    channel: ch,
-                    degraded: true,
-                    reason: format!("live transcription stopped: {reason}"),
+                // The stall went with its session.
+                self.feed_state(ch, |f| {
+                    f.down = Some(reason);
+                    f.no_text_since = None;
                 });
             }
             FeedNotice::Up { restarts } => {
@@ -1487,11 +1593,21 @@ impl EventLoop {
                 // A new session numbers utterances from 0 again.
                 let next = self.max_utt.get(&ch).map_or(0, |m| m + 1);
                 self.utt_base.insert(ch, next);
-                self.sink.degraded(&DegradedUpdate {
-                    channel: ch,
-                    degraded: false,
-                    reason: String::new(),
-                });
+                self.feed_state(ch, |f| f.down = None);
+            }
+            FeedNotice::Stall(StallChange::Missing) => {
+                log::warn!(
+                    "live {ch} meeting {}: sound with little or no text; it is transcribed again after Stop",
+                    self.meeting
+                );
+                self.issues(|i| i.stalled += 1);
+            }
+            FeedNotice::Stall(StallChange::Notice { since_us }) => {
+                let since = (self.meeting_us(ch, since_us) / 1_000) as i64;
+                self.feed_state(ch, |f| f.no_text_since = Some(since));
+            }
+            FeedNotice::Stall(StallChange::Back) => {
+                self.feed_state(ch, |f| f.no_text_since = None);
             }
         }
     }
@@ -1544,18 +1660,10 @@ impl EventLoop {
             PipelineNotice::Event(PipelineEvent::Overlap { .. }) => {}
             PipelineNotice::Feed(FeedTransition::Degraded) => {
                 self.issues(|i| i.degraded += 1);
-                self.sink.degraded(&DegradedUpdate {
-                    channel: ch,
-                    degraded: true,
-                    reason: "the engine fell behind; recording only".into(),
-                });
+                self.feed_state(ch, |f| f.behind = true);
             }
             PipelineNotice::Feed(FeedTransition::Recovered) => {
-                self.sink.degraded(&DegradedUpdate {
-                    channel: ch,
-                    degraded: false,
-                    reason: String::new(),
-                });
+                self.feed_state(ch, |f| f.behind = false);
             }
             PipelineNotice::Error(message) => {
                 self.sink.warning(&LiveWarning::Capture {
