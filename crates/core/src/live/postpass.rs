@@ -727,7 +727,8 @@ pub(super) struct MicWords<'a> {
 pub(super) enum RawSource {
     /// The live run's mic words ([`live_mic_words`]).
     Live,
-    /// The file engine over `mic.wav` (the live run has no mic words).
+    /// The file engine over `mic.wav` (the live run has no mic words, or too
+    /// few: [`live_words_cover`]).
     Transcribed,
 }
 
@@ -772,6 +773,50 @@ pub(super) fn live_mic_words(store: &dyn RunStore, run: RunId) -> Vec<Transcript
         .collect();
     words.sort_by_key(|w| (w.start_ms, w.end_ms));
     words
+}
+
+/// The share of the transcribed mic's words that may have no live word near
+/// them for the live words to stand for the raw mic. On meeting 16 it is 6 and
+/// 14 of 366 (docs/eval/2026-10-27-live-lookahead.md); a live session that
+/// lost a tenth of the mic leaves as many words without evidence. A
+/// needless extra pass takes 4 s for 8 minutes of mic, 45 s for 112
+/// (docs/eval/2026-10-21-echo-round2.md).
+///
+/// A short word on its own that the live session stamped late (the runtime
+/// does so by up to 0.7 s) is out of the gate's reach and counts here too: the
+/// gate would find no evidence for it in the live words either. A mic with
+/// little but such words gets the pass.
+const MAX_UNCOVERED: f64 = 0.1;
+/// The longest a live word counts as (ms). A partial that never became final
+/// has its few words spread over all the sound since it began.
+const LIVE_WORD_MS: i64 = 2_000;
+
+/// Whether the live run's mic words can stand for the raw mic in the transfer
+/// gate: all but [`MAX_UNCOVERED`] of `cancelled`, the words transcribed after
+/// the canceller, have one near them, as the gate looks for it
+/// ([`transfer::OVERLAP_MS`]). The raw mic has the owner's words and the echo,
+/// so it has words wherever the cancelled one does; live words that do not
+/// are from a session that lost some (a stalled server, a crash), and the
+/// gate would take the missing ones for no echo. `live` is in time order.
+pub(super) fn live_words_cover(live: &[TranscriptWord], cancelled: &[TranscriptWord]) -> bool {
+    let overlap = transfer::OVERLAP_MS;
+    // The latest end among each word and those before it.
+    let ends: Vec<i64> = live
+        .iter()
+        .scan(i64::MIN, |last, w| {
+            *last = (*last).max(w.end_ms.clamp(w.start_ms, w.start_ms + LIVE_WORD_MS));
+            Some(*last)
+        })
+        .collect();
+    let uncovered = cancelled
+        .iter()
+        .filter(|c| {
+            let until = c.end_ms.max(c.start_ms) + overlap;
+            let n = live.partition_point(|w| w.start_ms <= until);
+            n == 0 || ends[n - 1] < c.start_ms - overlap
+        })
+        .count();
+    uncovered as f64 <= cancelled.len() as f64 * MAX_UNCOVERED
 }
 
 /// The echo step of the post-pass for the mic words (meeting time) once
@@ -1344,9 +1389,9 @@ pub fn run_post_pass(
         let cancelled = prep.as_ref().is_some_and(EchoPrep::cancelled);
         let mic_source = if cancelled { &aec_wav } else { &mic };
         // The transfer gate's raw-mic words (plan 15 section 9.2): the live
-        // run's, else one more pass of the file engine over `mic.wav`
-        // (crash recovery and re-runs alike: the live run is kept until the
-        // post-pass is done).
+        // run's when they cover the mic, else one more pass of the file
+        // engine over `mic.wav` (crash recovery and re-runs alike: the live
+        // run is kept until the post-pass is done).
         let user_off = live_echo["user_off"].as_bool().unwrap_or(false);
         let t_live = Instant::now();
         let live_raw = (cancelled && !user_off).then(|| live_mic_words(store, job.live_run));
@@ -1362,12 +1407,21 @@ pub fn run_post_pass(
         )?;
         let raw = match live_raw {
             None => None,
-            Some(words) if !words.is_empty() => Some(Ok(RawMic {
+            Some(words) if live_words_cover(&words, &mic_words) => Some(Ok(RawMic {
                 words,
                 source: RawSource::Live,
                 wall_s: live_s,
             })),
-            Some(_) => {
+            Some(words) => {
+                if !words.is_empty() {
+                    // Only known now: the progress goes back to 75 percent.
+                    log::warn!(
+                        "post-pass meeting {}: the live run's {} mic words miss parts of the mic ({} words after the canceller); the raw mic is transcribed for the echo transfer",
+                        job.meeting,
+                        words.len(),
+                        mic_words.len()
+                    );
+                }
                 let t_raw = Instant::now();
                 match transcribe_channel((3, 4), Channel::Mic, &mic, false, mic_frames) {
                     Ok(words) => Some(Ok(RawMic {

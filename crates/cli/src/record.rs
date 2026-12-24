@@ -11,8 +11,8 @@ use diarist_core::engine::{
 };
 use diarist_core::gpu;
 use diarist_core::live::{
-    DegradedUpdate, DeviceChange, DeviceSelection, LevelsUpdate, LiveContext, LiveSink,
-    LiveWarning, Recorder, StartOptions, WordsUpdate, MIN_FREE_BYTES, MIN_FREE_VRAM_MB,
+    DegradedCause, DegradedUpdate, DeviceChange, DeviceSelection, LevelsUpdate, LiveContext,
+    LiveSink, LiveWarning, Recorder, StartOptions, WordsUpdate, MIN_FREE_BYTES, MIN_FREE_VRAM_MB,
 };
 use diarist_core::models;
 use diarist_core::pipeline::JobQueue;
@@ -123,10 +123,19 @@ impl LiveSink for CliSink {
     }
 
     fn degraded(&self, u: &DegradedUpdate) {
-        if u.degraded {
-            eprintln!("!! {}: {}", u.channel, u.reason);
-        } else {
-            eprintln!("!! {}: live transcription resumed", u.channel);
+        match (u.degraded, u.cause) {
+            (true, DegradedCause::NoTextAlone) => eprintln!(
+                "-- {}: {}. Normal for {}. Speech will be in the transcript after Stop",
+                u.channel,
+                u.reason,
+                if u.channel == Channel::Mic {
+                    "typing or noise"
+                } else {
+                    "music"
+                }
+            ),
+            (true, _) => eprintln!("!! {}: {}", u.channel, u.reason),
+            (false, cause) => eprintln!("-- {}: {}", u.channel, cause.over()),
         }
     }
 
@@ -368,15 +377,7 @@ pub fn record(ctx: &Ctx, args: RecordArgs) -> CliResult {
         out.issues,
         out.feed_dropped
     );
-    eprintln!(
-        "post-pass {} (job {})",
-        if out.post_pass.transcribe {
-            "running"
-        } else {
-            "skipped (post_pass_mode = on_issues, clean recording)"
-        },
-        out.post_pass.job_id
-    );
+    eprintln!("{} (post-pass job {})", out.message, out.post_pass.job_id);
     let result = out
         .post_pass
         .wait(Duration::from_secs(3_600))

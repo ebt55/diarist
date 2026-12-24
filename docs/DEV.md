@@ -470,7 +470,8 @@ diarist-cli record --seconds 60 --mic "CABLE Output" --loopback "Speakers (Hyper
   and `owner_high` (words the canceller left alone 18 dB or more over the
   floor: the talking-owner guard of the silent tier, which needs at most
   10). After the post-pass canceller `engine_info.echo.transfer` has the
-  raw mic's `source` (`live` or `transcribed`), `raw_words`,
+  raw mic's `source` (`live`, or `transcribed` when the live run has no
+  mic words near more than a tenth of the cancelled mic's), `raw_words`,
   `raw_dropped`, `raw_layers`, `raw_band`, `raw_wall_s`, `gate_s`, the
   `guard` and its counts (`candidates`, `removed`, `text`, `level`,
   `plain`, `guarded`, `unmatched`, and `floor`, the words the floor rule

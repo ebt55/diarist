@@ -28,7 +28,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use diarist_core::audio::capture::{self, find_device, DeviceFlow, DeviceInfo as AudioDevice};
@@ -62,6 +62,9 @@ pub const SHORTCUT: &str = "Ctrl+Alt+R";
 const VRAM_READING_TTL: Duration = Duration::from_secs(15);
 /// `live:levels` is emitted at most this often.
 const LEVELS_EVERY: Duration = Duration::from_millis(100);
+/// How long Stop waits for a server it retires, so that the next one finds
+/// its GPU memory free.
+const RETIRE_WAIT: Duration = Duration::from_secs(3);
 /// Warnings kept for `live:state` (the newest ones).
 const MAX_WARNINGS: usize = 20;
 
@@ -103,7 +106,7 @@ struct Slot {
 }
 
 /// What a server was launched with; another selection needs another server.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ServeKey {
     engine_dir: PathBuf,
     asr: PathBuf,
@@ -266,6 +269,43 @@ impl LiveState {
         }
     }
 
+    /// `Recorder::stop` returned (still `Stopping`, so no recording has the
+    /// server): notes the post-pass and, with `in_doubt`, takes the server
+    /// away and `retire`s it on its own thread, for a server that hangs may
+    /// not end when it is killed. The post-pass comes first: the queue runs
+    /// again, and one noted after it ended would stay listed. Returns whether
+    /// a server was stopped and is gone within [`RETIRE_WAIT`].
+    fn after_stop(
+        &self,
+        post_pass: Option<(&JobId, MeetingId)>,
+        title: &str,
+        in_doubt: bool,
+        retire: impl FnOnce(ServeSupervisor) + Send + 'static,
+    ) -> bool {
+        if let Some((job, meeting)) = post_pass {
+            self.register_post_pass(job, Some(meeting), title);
+        }
+        let old = if in_doubt {
+            lock(&self.serve).take()
+        } else {
+            None
+        };
+        let Some(old) = old else { return false };
+        let (done, gone) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("serve-retire".into())
+            .spawn(move || {
+                retire(old.supervisor);
+                let _ = done.send(());
+            });
+        let gone = spawned.is_ok() && gone.recv_timeout(RETIRE_WAIT).is_ok();
+        log::info!(
+            "live server: retired after a session that went wrong{}",
+            if gone { "" } else { "; it has not ended yet" }
+        );
+        gone
+    }
+
     /// Drops the recorder without finishing the meeting (it stays in
     /// `recording`, so the next launch recovers it) and stops the server.
     pub(crate) fn shutdown(&self) {
@@ -356,7 +396,7 @@ impl LiveSink for TauriSink {
         if u.degraded {
             log::warn!("live {}: {}", u.channel, u.reason);
         } else {
-            log::info!("live {}: transcription resumed", u.channel);
+            log::info!("live {}: {}", u.channel, u.cause.over());
         }
         emit(&self.app, EV_DEGRADED, u);
     }
@@ -911,13 +951,21 @@ pub(crate) fn stop(app: &AppHandle) -> CmdResult<StopSummary> {
     emit_state(app);
     let t = Instant::now();
     let result = rec.stop();
+    let retired = live.after_stop(
+        result
+            .as_ref()
+            .ok()
+            .map(|o| (&o.post_pass.job_id, o.meeting_id)),
+        &title,
+        result.as_ref().map_or(true, |o| o.server_in_doubt()),
+        |server| server.stop(),
+    );
     let out = {
         let mut slot = lock(&live.slot);
         slot.phase = Phase::Idle;
         slot.session = None;
         match result {
             Ok(o) => {
-                live.register_post_pass(&o.post_pass.job_id, Some(o.meeting_id), &title);
                 slot.error = None;
                 Ok(o.summary())
             }
@@ -945,6 +993,12 @@ pub(crate) fn stop(app: &AppHandle) -> CmdResult<StopSummary> {
         Err(e) => log::error!("{e}"),
     }
     emit_state(app);
+    if retired {
+        let app = app.clone();
+        let _ = std::thread::Builder::new()
+            .name("serve-preload".into())
+            .spawn(move || preload(&app));
+    }
     out
 }
 
@@ -1060,7 +1114,7 @@ pub(crate) fn toggle(app: &AppHandle, via: ToggleVia) {
                             action: ToggleAction::Stopped,
                             via,
                             meeting_id: Some(v.meeting_id),
-                            message: None,
+                            message: Some(v.message),
                         },
                         Err(e) => Toggled {
                             action: ToggleAction::Failed,
@@ -1074,7 +1128,10 @@ pub(crate) fn toggle(app: &AppHandle, via: ToggleVia) {
                 Phase::Starting | Phase::Stopping => return,
             };
             if toggled.action == ToggleAction::Stopped && !window_on_screen(&app) {
-                notify(&app, "Recording stopped. Finalizing the transcript…");
+                notify(
+                    &app,
+                    toggled.message.as_deref().unwrap_or("Recording stopped."),
+                );
             }
             emit(&app, EV_TOGGLED, toggled);
         });
@@ -1122,32 +1179,39 @@ pub(crate) fn startup(app: &AppHandle) {
             };
             live.set_recovered();
             crate::maintenance::finish_recovery(&app, items, error);
-            let (store, paths, _, demo) = app_parts(&app);
+            let (.., demo) = app_parts(&app);
             if demo {
                 return;
             }
             crate::maintenance::start_retention(&app);
-            let preload = settings::effective(&*store)
-                .map(|s| settings::get_bool(&s, settings::ENGINE_PRELOAD))
-                .unwrap_or(false);
-            if !preload {
-                log::info!("live server starts on the first Record (engine.preload is off)");
-                return;
-            }
-            match select(
-                &paths,
-                &*store,
-                &recording_language(&*store, &paths.root, None),
-            ) {
-                Ok(built) => {
-                    ensure_server(&app, &built.selection, &built.device);
-                }
-                Err(e) => log::info!("live server not preloaded: {e}"),
-            }
+            preload(&app);
         });
     if let Err(e) = spawned {
         log::error!("cannot start crash recovery: {e}");
         live.set_recovered();
+    }
+}
+
+/// Starts the live server when `engine.preload` is on (at launch, and after
+/// Stop retired one); never in place of a recording's.
+fn preload(app: &AppHandle) {
+    let (store, paths, _, _) = app_parts(app);
+    let preload = settings::effective(&*store)
+        .map(|s| settings::get_bool(&s, settings::ENGINE_PRELOAD))
+        .unwrap_or(false);
+    if !preload {
+        log::info!("live server starts on the next Record (engine.preload is off)");
+        return;
+    }
+    match select(
+        &paths,
+        &*store,
+        &recording_language(&*store, &paths.root, None),
+    ) {
+        Ok(built) => {
+            ensure_server_if(app, &built.selection, &built.device, true);
+        }
+        Err(e) => log::info!("live server not preloaded: {e}"),
     }
 }
 
@@ -1546,4 +1610,48 @@ pub async fn process_again_check(
 #[tauri::command]
 pub async fn turn_off_echo_for_recording(app: AppHandle) -> CmdResult<bool> {
     blocking(move || turn_off_echo(&app)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_server_that_does_not_end_does_not_hold_stop() {
+        let live = Arc::new(LiveState::new());
+        let serve = || Serve {
+            key: ServeKey::default(),
+            // Nothing is launched.
+            supervisor: ServeSupervisor::new(ServeConfig::new("", "", "", "")),
+            multilingual: false,
+            resident_mb: None,
+            log_path: None,
+        };
+        let job = JobId("post-pass".into());
+        *lock(&live.serve) = Some(serve());
+        let (tx, seen) = mpsc::channel();
+        let state = Arc::clone(&live);
+        let t = Instant::now();
+        let gone = live.after_stop(Some((&job, MeetingId(7))), "Standup", true, move |_| {
+            let post_pass = lock(&state.post_passes)
+                .get("post-pass")
+                .and_then(|p| p.meeting_id);
+            let free = state.serve.try_lock().is_ok_and(|s| s.is_none());
+            let _ = tx.send((post_pass, free));
+            // `Child::wait` on a process that does not end.
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        assert!(!gone);
+        let took = t.elapsed();
+        assert!(took < RETIRE_WAIT + Duration::from_secs(1), "{took:?}");
+        // The post-pass was noted before, and the slot is free meanwhile.
+        assert_eq!(seen.recv().unwrap(), (Some(MeetingId(7)), true));
+
+        *lock(&live.serve) = Some(serve());
+        assert!(live.after_stop(None, "", true, |s| s.stop()));
+        // After a clean recording the server stays warm.
+        *lock(&live.serve) = Some(serve());
+        assert!(!live.after_stop(None, "", false, |_| panic!("stopped")));
+        assert!(lock(&live.serve).is_some());
+    }
 }

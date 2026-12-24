@@ -12,6 +12,8 @@ use crate::engine::{EngineInfo, FileJob, JobStats, LiveSession};
 use crate::store::{SqliteStore, Store};
 use crate::types::{ModelRole, SegmentId};
 
+mod stall;
+
 /// Emits 10 ms packets of a tone (`hz`, every other second) in real time.
 struct FakeSource {
     stop: Arc<AtomicBool>,
@@ -170,6 +172,8 @@ struct FakeFile {
     unknown: AtomicBool,
     /// What every job's `Done` reports as detected (`JobStats.languages`).
     languages: Mutex<Vec<String>>,
+    /// Jobs on `mic.wav` have words before this second only.
+    raw_mic_until: AtomicU32,
 }
 impl Engine for FakeFile {
     fn transcribe_file(&self, job: FileJob) -> crate::error::Result<Receiver<EngineEvent>> {
@@ -188,6 +192,11 @@ impl Engine for FakeFile {
             .unwrap();
             return Ok(rx);
         }
+        let secs = if job.wav_path.ends_with("mic.wav") {
+            secs.min(self.raw_mic_until.load(Ordering::SeqCst))
+        } else {
+            secs
+        };
         let words = (0..u64::from(secs))
             .map(|s| EngineWord {
                 t0_us: s * 1_000_000 + 50_000,
@@ -264,6 +273,7 @@ fn context(dir: &Path, vram: Option<u32>) -> (LiveContext, Arc<SqliteStore>, Arc
         fail_next: AtomicBool::new(false),
         unknown: AtomicBool::new(false),
         languages: Mutex::new(Vec::new()),
+        raw_mic_until: AtomicU32::new(u32::MAX),
     });
     let sources: Arc<SourceFactory> = Arc::new(|cfg: CaptureConfig, ring| {
         let hz = if cfg.channel == Channel::Mic {
@@ -1821,6 +1831,10 @@ fn echo_post_pass_case(
     }
     let (meeting, live) = interrupted_meeting(&store, dir.path(), "Echo", false);
     if let Some(secs) = live_mic {
+        if !owner {
+            // Nor does the file engine hear more in the raw mic.
+            file.raw_mic_until.store(secs.end as u32, Ordering::SeqCst);
+        }
         live_mic_seconds(&store, live, secs);
     }
     if user_off {
@@ -2117,14 +2131,15 @@ fn a_silent_owner_leaves_the_owners_level_unknown_and_the_floor_rule_in_force() 
         (Some("unknown"), Some(f64::from(FLOOR_MARGIN_DB))),
         "{e}"
     );
-    // The live run heard only the far end (its mic words while it talked,
-    // every one echo): both signatures of a silent owner, the silent tier.
+    // The raw mic has words only while the far end talked, every one echo:
+    // both signatures of a silent owner, the silent tier. The live run's 28
+    // are the same, but do not cover the 60 of the cancelled mic.
     let r = echo_post_pass_case(None, true, false, false, Some(0..28), false);
     let e = check(&r);
     let t = &e["transfer"];
     assert_eq!(
         (t["source"].as_str(), t["raw_words"].as_u64()),
-        (Some("live"), Some(28)),
+        (Some("transcribed"), Some(28)),
         "{e}"
     );
     assert_eq!(t["raw_echo_share"], 1.0, "{e}");
@@ -2170,6 +2185,82 @@ fn the_transfer_takes_the_live_runs_mic_words_when_there_are_any() {
     assert!((32..60).all(|s| kept.contains(&s)), "{kept:?}");
     // The post-pass run has no live utterances.
     assert!(postpass::live_mic_words(&*r.store, r.report.current_run).is_empty());
+}
+
+#[test]
+fn the_transfer_does_not_take_a_stalled_live_mics_words() {
+    // The live mic session lost all but two words: they say nothing about
+    // the rest of the mic, so the raw mic is transcribed.
+    let r = echo_post_pass_case(None, true, false, false, Some(0..2), true);
+    let run = r.store.get_run(r.report.current_run).unwrap();
+    let e = &run.engine_info["echo"];
+    let t = &e["transfer"];
+    assert_eq!(
+        (t["source"].as_str(), t["raw_words"].as_u64()),
+        (Some("transcribed"), Some(60)),
+        "{e}"
+    );
+    assert!(
+        r.raw_job
+            .as_ref()
+            .is_some_and(|(p, diarize)| p.ends_with("mic.wav") && !diarize),
+        "{:?}",
+        r.raw_job
+    );
+}
+
+#[test]
+fn live_words_cover_the_mic_or_the_raw_mic_is_transcribed() {
+    let words = |spans: &[(u64, u64)]| {
+        let word = |&(start_ms, end_ms): &(u64, u64)| EngineWord {
+            t0_us: start_ms * 1_000,
+            t1_us: end_ms * 1_000,
+            text: "word".into(),
+            conf: None,
+            spk: None,
+        };
+        let words: Vec<EngineWord> = spans.iter().map(word).collect();
+        crate::transcript::words_from_engine(Channel::Mic, &words, ME_LABEL)
+    };
+    // Five minutes of the owner and the echo, two words a second.
+    let every = |k: u64| -> Vec<(u64, u64)> {
+        (0..600 / k)
+            .map(|i| (i * k * 500, i * k * 500 + 300))
+            .collect()
+    };
+    let cancelled = words(&every(4));
+    let covers = |live: &[(u64, u64)]| postpass::live_words_cover(&words(live), &cancelled);
+    assert!(covers(&every(1)));
+    // Stamped 0.7 s late, among other words.
+    assert!(covers(
+        &every(1)
+            .iter()
+            .map(|(a, b)| (a + 700, b + 700))
+            .collect::<Vec<_>>()
+    ));
+    // On its own a short word stamped so late is out of the gate's reach. One
+    // in ten may be.
+    let answers: Vec<(u64, u64)> = (0..10).map(|i| (i * 10_000, i * 10_000 + 300)).collect();
+    let mut live = answers.clone();
+    let mut late = |i: usize, by: u64| {
+        live[i] = (answers[i].0 + by, answers[i].1 + by);
+        postpass::live_words_cover(&words(&live), &words(&answers))
+    };
+    assert!((0..10).all(|i| late(i, 600)));
+    assert!(late(4, 700));
+    assert!(!late(5, 700));
+    // A session that ended after 95 percent of it, or 80; that began late.
+    assert!(covers(&every(1)[..570]));
+    assert!(!covers(&every(1)[..480]));
+    assert!(!covers(&every(1)[120..]));
+    // Stray words, also when each is spread over the sound since the last,
+    // as a partial that never became final has them.
+    let stray = |len: u64| (0..15).map(move |i| (i * 20_000, i * 20_000 + len));
+    assert!(!covers(&stray(300).collect::<Vec<_>>()));
+    assert!(!covers(&stray(20_000).collect::<Vec<_>>()));
+    assert!(!covers(&[]));
+    // Nothing to decide about: no pass for it.
+    assert!(postpass::live_words_cover(&[], &[]));
 }
 
 #[test]

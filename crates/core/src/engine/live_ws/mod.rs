@@ -19,13 +19,15 @@
 //! the server's 30 s read timeout never fires. `close` sends
 //! `input_audio_buffer.commit`, waits for `input_audio_buffer.committed`
 //! (the last `.completed` comes before it), closes with code 1000 and ends
-//! with `Done`.
+//! with `Done`. Without the `committed` it ends with an `Error`: the last
+//! words may be missing. The server has 2 s to answer the close frame; then
+//! the socket goes without it, as it does when a session is dropped.
 
 mod supervisor;
 
 pub use supervisor::{
-    batching_json, batching_text, ServeConfig, ServeEndpoint, ServeSnapshot, ServeStatus, ServeSupervisor,
-    SessionLease,
+    batching_json, batching_text, ServeConfig, ServeEndpoint, ServeSnapshot, ServeStatus,
+    ServeSupervisor, SessionLease,
 };
 
 use std::sync::mpsc::{self, Receiver};
@@ -56,6 +58,10 @@ const KEEPALIVE: Duration = Duration::from_secs(5);
 const PUSH_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long `close` waits for `input_audio_buffer.committed`.
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the server may take to answer the close frame, and a dropped
+/// session's tasks to end. With [`COMMIT_TIMEOUT`] it stays under the feed's
+/// [`crate::audio::feed::CLOSE_TIMEOUT`], so the feed hears why.
+const GOODBYE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The process-wide runtime for WebSocket I/O.
 fn runtime() -> &'static tokio::runtime::Runtime {
@@ -347,6 +353,8 @@ pub struct WsSession {
     tx: Option<tmpsc::Sender<Outgoing>>,
     events: Receiver<EngineEvent>,
     finished: Option<oneshot::Receiver<()>>,
+    /// The reader and the writer: each holds half of the socket.
+    tasks: [tokio::task::AbortHandle; 2],
     _lease: Option<SessionLease>,
 }
 
@@ -406,7 +414,8 @@ impl WsSession {
         let map = Arc::new(Mutex::new(TimeMap::default()));
         let started = Instant::now();
         let writer = rt.spawn(writer_task(sink, rx, Arc::clone(&map), committed_rx));
-        rt.spawn(reader_task(
+        let writing = writer.abort_handle();
+        let reader = rt.spawn(reader_task(
             stream,
             Translator::new(job_id.clone(), channel, opts.diarize),
             map,
@@ -422,6 +431,7 @@ impl WsSession {
             tx: Some(tx),
             events: ev_rx,
             finished: Some(finished_rx),
+            tasks: [reader.abort_handle(), writing],
             _lease: lease,
         })
     }
@@ -432,6 +442,24 @@ impl WsSession {
 
     pub fn job_id(&self) -> &JobId {
         &self.job_id
+    }
+}
+
+impl Drop for WsSession {
+    /// Without its sender the writer says goodbye and the reader ends; tasks
+    /// that a server holds up are ended, so no socket outlives its session.
+    fn drop(&mut self) {
+        self.tx = None;
+        if self.tasks.iter().all(|t| t.is_finished()) {
+            return;
+        }
+        let tasks = self.tasks.clone();
+        runtime().spawn(async move {
+            tokio::time::sleep(GOODBYE_TIMEOUT + Duration::from_millis(500)).await;
+            for t in tasks {
+                t.abort();
+            }
+        });
     }
 }
 
@@ -514,13 +542,29 @@ async fn reader_task(
     ev_tx: mpsc::Sender<EngineEvent>,
     committed_tx: oneshot::Sender<()>,
     finished_tx: oneshot::Sender<()>,
-    writer: tokio::task::JoinHandle<()>,
+    mut writer: tokio::task::JoinHandle<()>,
     started: Instant,
 ) {
     let mut committed_tx = Some(committed_tx);
     let mut seen = Seen::default();
     let mut failure: Option<String> = None;
-    while let Some(msg) = stream.next().await {
+    // Set when the writer has ended, with the close frame or because it could
+    // not send: until when the server may still say something.
+    let mut last_call = None;
+    loop {
+        let msg = match last_call {
+            Some(until) => tokio::time::timeout_at(until, stream.next())
+                .await
+                .unwrap_or(None),
+            None => tokio::select! {
+                msg = stream.next() => msg,
+                _ = &mut writer => {
+                    last_call = Some(tokio::time::Instant::now() + GOODBYE_TIMEOUT);
+                    continue;
+                }
+            },
+        };
+        let Some(msg) = msg else { break };
         match msg {
             Ok(Message::Text(t)) => {
                 let Ok(v) = serde_json::from_str::<Value>(t.as_str()) else {
@@ -567,11 +611,19 @@ async fn reader_task(
                 message,
             });
         }
-        None if !seen.committed && !writer.is_finished() => {
+        None if !seen.committed => {
+            // The writer ends once `committed` did not come in time. A server
+            // that works confirms within a second, also in the middle of
+            // speech (0.14 s in the recorded session; 0.2.0, CUDA and Vulkan).
+            let message = if last_call.is_some() || writer.is_finished() {
+                "the server did not confirm the end of the audio"
+            } else {
+                "the server closed the session"
+            };
             let _ = ev_tx.send(EngineEvent::Error {
                 job_id,
                 code: ErrorCode::Crash,
-                message: "the server closed the session".into(),
+                message: message.into(),
             });
         }
         None => {
@@ -634,7 +686,8 @@ impl LiveSession for WsSession {
         }
         if let Some(fin) = self.finished.take() {
             let _ = runtime().block_on(async {
-                tokio::time::timeout(COMMIT_TIMEOUT + Duration::from_secs(5), fin).await
+                let limit = COMMIT_TIMEOUT + GOODBYE_TIMEOUT + Duration::from_secs(1);
+                tokio::time::timeout(limit, fin).await
             });
         }
         Ok(())
