@@ -53,7 +53,7 @@
 //! recorded channels again, whatever `post_pass_mode` says; if that fails, the
 //! WAVs stay for [`rerun_post_pass`]. After a session that went wrong the
 //! caller starts the next recording on a new server
-//! ([`LiveIssues::server_in_doubt`]).
+//! ([`StopOutcome::server_in_doubt`]).
 //!
 //! [`Recorder::stop`] stops the captures, ends both WAVs at the same length,
 //! closes the sessions (their last finals still land), materialises the live
@@ -106,7 +106,7 @@ use crate::audio::clock::ClockMap;
 use crate::audio::echo::{EchoMode, EchoMonitor, EchoState, COUPLED_AT};
 use crate::audio::feed::{
     feed, spawn_feed_worker, FeedLimits, FeedNotice, FeedReport, FeedTransition, FeedWorker,
-    FEED_CAPACITY, FEED_RECOVER_BELOW,
+    Unfinished, FEED_CAPACITY, FEED_RECOVER_BELOW,
 };
 use crate::audio::gain::AgcConfig;
 use crate::audio::pipeline::{
@@ -120,7 +120,7 @@ use crate::models::free_disk_bytes;
 use crate::pipeline::JobQueue;
 use crate::punct::PunctSource;
 use crate::settings;
-use crate::store::{NewAudioTrack, NewMeeting, RunStore};
+use crate::store::{NewAudioTrack, NewMeeting, RunStore, StoreResult};
 use crate::transcript::{SegmentOptions, ME_LABEL, UNKNOWN_LABEL};
 use crate::types::{
     AudioFormat, Channel, ClockAnchor, JobId, Meeting, MeetingId, MeetingStatus, RunId, RunKind,
@@ -371,13 +371,6 @@ impl LiveIssues {
             + self.unsaved
             > 0
     }
-
-    /// A session lost words, failed or did not end cleanly. What went wrong
-    /// can be state of the server its sessions shared, which a new session
-    /// would share too: the next recording needs a new server.
-    pub fn server_in_doubt(&self) -> bool {
-        self.stalled + self.engine_down + self.unfinished > 0
-    }
 }
 
 /// A snapshot of a running recording.
@@ -436,6 +429,17 @@ pub struct StopOutcome {
 }
 
 impl StopOutcome {
+    /// A session lost words, failed or did not end cleanly. What went wrong
+    /// can be state of the server its sessions shared, which a new session
+    /// would share too: the next recording needs a new server. A recording
+    /// that ended before a first session opened says nothing about the
+    /// server, which may just have been starting; one that was reported down
+    /// counts.
+    pub fn server_in_doubt(&self) -> bool {
+        let clean = |r: &FeedReport| matches!(r.unfinished, None | Some(Unfinished::NotOpen));
+        self.issues.stalled + self.issues.engine_down > 0 || !self.feed_reports.values().all(clean)
+    }
+
     /// What the UI needs of it (`stop_recording`).
     pub fn summary(&self) -> StopSummary {
         StopSummary {
@@ -716,6 +720,7 @@ impl Recorder {
             speakers: HashMap::new(),
             feeds: HashMap::new(),
             refused: HashSet::new(),
+            refusal: None,
             shared: Arc::clone(&shared),
             loopback_active: Instant::now(),
             mic_active: None,
@@ -1312,8 +1317,10 @@ struct EventLoop {
     max_utt: HashMap<Channel, u32>,
     speakers: HashMap<(Channel, String), SpeakerId>,
     feeds: HashMap<Channel, FeedState>,
-    /// Channels whose last words the store refused.
+    /// Channels whose last words the store refused or was not asked to take.
     refused: HashSet<Channel>,
+    /// When the store last refused a write, and why.
+    refusal: Option<(Instant, String)>,
     shared: Arc<Mutex<Shared>>,
     loopback_active: Instant,
     mic_active: Option<Instant>,
@@ -1383,6 +1390,12 @@ pub(crate) fn round3(v: f32) -> f64 {
 
 /// Level above which a channel counts as active.
 const ACTIVE_DBFS: f32 = -50.0;
+
+/// How long the event thread leaves the store alone after it refused a write.
+/// While another program has the database locked, every write waits 5 s for it
+/// (`busy_timeout`); with one per word the thread would fall behind by half a
+/// minute a second, and Stop waits for it.
+const STORE_REST: Duration = Duration::from_secs(5);
 
 impl EventLoop {
     fn run(mut self, rx: Receiver<Ev>) -> Option<LiveEcho> {
@@ -1492,11 +1505,29 @@ impl EventLoop {
             .unwrap_or(us)
     }
 
+    /// Writes to the store, unless it refused a write in the last
+    /// [`STORE_REST`]: then that refusal stands for this one.
+    fn write<T>(
+        &mut self,
+        f: impl FnOnce(&dyn RunStore) -> StoreResult<T>,
+    ) -> std::result::Result<T, String> {
+        if let Some((at, why)) = &self.refusal {
+            if at.elapsed() < STORE_REST {
+                return Err(why.clone());
+            }
+        }
+        let written = f(&*self.store).map_err(|e| e.to_string());
+        let why = written.as_ref().err().cloned();
+        self.refusal = why.map(|why| (Instant::now(), why));
+        written
+    }
+
     fn speaker(&mut self, ch: Channel, label: &str) -> Option<SpeakerId> {
         if let Some(id) = self.speakers.get(&(ch, label.to_owned())) {
             return Some(*id);
         }
-        let id = self.store.live_speaker(self.run, ch, label).ok()?.id;
+        let run = self.run;
+        let id = self.write(|s| s.live_speaker(run, ch, label)).ok()?.id;
         self.speakers.insert((ch, label.to_owned()), id);
         Some(id)
     }
@@ -1522,10 +1553,8 @@ impl EventLoop {
                         ..w
                     })
                     .collect();
-                match self
-                    .store
-                    .append_live_utterance(self.run, ch, utt, rev, &words)
-                {
+                let run = self.run;
+                match self.write(|s| s.append_live_utterance(run, ch, utt, rev, &words)) {
                     Ok(_) => {
                         self.refused.remove(&ch);
                         *self

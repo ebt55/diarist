@@ -2238,6 +2238,17 @@ fn live_words_cover_the_mic_or_the_raw_mic_is_transcribed() {
             .map(|(a, b)| (a + 700, b + 700))
             .collect::<Vec<_>>()
     ));
+    // On its own a short word stamped so late is out of the gate's reach. One
+    // in ten may be.
+    let answers: Vec<(u64, u64)> = (0..10).map(|i| (i * 10_000, i * 10_000 + 300)).collect();
+    let mut live = answers.clone();
+    let mut late = |i: usize, by: u64| {
+        live[i] = (answers[i].0 + by, answers[i].1 + by);
+        postpass::live_words_cover(&words(&live), &words(&answers))
+    };
+    assert!((0..10).all(|i| late(i, 600)));
+    assert!(late(4, 700));
+    assert!(!late(5, 700));
     // A session that ended after 95 percent of it, or 80; that began late.
     assert!(covers(&every(1)[..570]));
     assert!(!covers(&every(1)[..480]));

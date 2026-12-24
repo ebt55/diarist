@@ -333,6 +333,7 @@ fn one_stalled_channel_is_noticed_while_the_other_works() {
     assert!(r.rec.status().revisions["loopback"] >= 4);
     let out = r.rec.stop().unwrap();
     assert_eq!((out.issues.stalled, out.issues.unfinished), (1, 0));
+    assert!(out.server_in_doubt());
     assert_transcribed_again(&r.file, &r.store, m, &out);
     drop(r.ctx);
 }
@@ -363,6 +364,7 @@ fn a_session_that_does_not_end_cleanly_is_an_issue_and_stop_stays_bounded() {
         assert_eq!(out.feed_reports["mic"].unfinished, Some(why));
         assert_eq!(out.feed_reports["loopback"].unfinished, None, "{ending:?}");
         assert_eq!((out.issues.stalled, out.issues.unfinished), (0, 1));
+        assert!(out.server_in_doubt(), "{ending:?}");
         assert_transcribed_again(&r.file, &r.store, m, &out);
         drop(r.ctx);
     }
@@ -408,6 +410,7 @@ fn a_silent_mic_is_not_a_stall() {
     assert!(r.told.warnings.lock().unwrap().is_empty());
     let out = r.rec.stop().unwrap();
     assert!(!out.issues.any(), "{:?}", out.issues);
+    assert!(!out.server_in_doubt());
     assert!(!out.post_pass.transcribe);
     let report = out
         .post_pass
@@ -539,32 +542,46 @@ fn a_stall_and_a_stopped_engine_do_not_hide_each_other() {
 
 #[test]
 fn stop_does_not_wait_for_an_engine_that_does_not_answer() {
-    /// The server accepts and says nothing.
-    struct Mute;
-    impl LiveEngine for Mute {
+    /// `open` fails after so long.
+    struct Closed(Duration);
+    impl LiveEngine for Closed {
         fn open(
             &self,
             _: JobId,
             _: Channel,
             _: LiveOpts,
         ) -> crate::error::Result<Box<dyn LiveSession>> {
-            std::thread::sleep(Duration::from_secs(8));
+            std::thread::sleep(self.0);
             Err(CoreError::Engine("fake timeout".into()))
         }
     }
-    let r = start_with(HEALTHY, HEALTHY, "on_issues", short(), |ctx| {
-        ctx.live_engine = Arc::new(Mute);
-    });
-    let m = r.rec.meeting_id();
-    std::thread::sleep(Duration::from_millis(2_300));
+    // The server accepts and says nothing; it refuses at once.
+    for (after, down) in [(8, 0), (0, 2)] {
+        let r = start_with(HEALTHY, HEALTHY, "on_issues", short(), |ctx| {
+            ctx.live_engine = Arc::new(Closed(Duration::from_secs(after)));
+        });
+        let m = r.rec.meeting_id();
+        std::thread::sleep(Duration::from_millis(2_300));
+        let t = Instant::now();
+        let out = r.rec.stop().unwrap();
+        let took = t.elapsed();
+        assert!(took < Duration::from_secs(3), "stop took {took:?}");
+        // There are no words, whether or not a session said it was down.
+        assert_eq!((out.issues.engine_down, out.issues.unfinished), (down, 2));
+        // One that never said so may just have been starting.
+        assert_eq!(out.server_in_doubt(), down > 0);
+        assert_transcribed_again(&r.file, &r.store, m, &out);
+        drop(r.ctx);
+    }
+}
+
+/// Waits for `done`, for as long as a test may take.
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let t = Instant::now();
-    let out = r.rec.stop().unwrap();
-    let took = t.elapsed();
-    assert!(took < Duration::from_secs(3), "stop took {took:?}");
-    // No session ever said it was down, and there are no words.
-    assert_eq!((out.issues.engine_down, out.issues.unfinished), (0, 2));
-    assert_transcribed_again(&r.file, &r.store, m, &out);
-    drop(r.ctx);
+    while !done() {
+        assert!(t.elapsed() < Duration::from_secs(20), "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -574,50 +591,97 @@ fn words_the_store_refuses_are_an_issue_told_once_per_outage() {
     let db = rusqlite::Connection::open(r._dir.path().join("diarist.db")).unwrap();
     let refuse = || {
         db.execute_batch(
-            "CREATE TRIGGER t BEFORE INSERT ON live_utterances WHEN NEW.channel = 'loopback'
+            "CREATE TRIGGER t BEFORE INSERT ON live_utterances
              BEGIN SELECT RAISE(ABORT, 'fake disk full'); END;",
         )
         .unwrap()
     };
     let told = || r.told.warnings.lock().unwrap().clone();
     refuse();
+    // Each channel is told of once, whether the store refused its words or
+    // was left alone after it had refused the other's.
     std::thread::sleep(Duration::from_millis(3_300));
     let first = told();
-    let [LiveWarning::Capture { channel, message }] = &first[..] else {
-        panic!("{first:?}")
-    };
-    assert_eq!(*channel, Channel::Loopback);
-    assert!(message.contains("fake disk full"), "{message}");
-    // Two seconds of words that are stored, then the next outage.
+    let mut channels = Vec::new();
+    for w in &first {
+        let LiveWarning::Capture { channel, message } = w else {
+            panic!("{first:?}")
+        };
+        assert!(message.contains("fake disk full"), "{message}");
+        channels.push(*channel);
+    }
+    assert_eq!(channels.len(), 2, "{channels:?}");
+    assert_ne!(channels[0], channels[1]);
+    assert!(r.rec.status().revisions.is_empty());
+    // Words are stored again after the pause; the next outage is told again.
     db.execute_batch("DROP TRIGGER t").unwrap();
-    std::thread::sleep(Duration::from_millis(2_000));
+    wait_until("words of both channels are stored", || {
+        r.rec.status().revisions.len() == 2
+    });
     refuse();
-    std::thread::sleep(Duration::from_millis(2_000));
-    assert_eq!(told().len(), 2, "{:?}", told());
+    wait_until("the second outage is told", || told().len() == 4);
     let out = r.rec.stop().unwrap();
     let i = &out.issues;
-    assert_eq!((i.stalled, i.unfinished, i.unsaved), (0, 0, 2));
+    assert_eq!((i.stalled, i.unfinished, i.unsaved), (0, 0, 4));
     // Nothing was wrong with the server.
-    assert!(!i.server_in_doubt());
+    assert!(!out.server_in_doubt());
     assert_transcribed_again(&r.file, &r.store, m, &out);
     drop(r.ctx);
 }
 
 #[test]
-fn a_session_that_went_wrong_puts_the_server_in_doubt() {
-    let with = |f: fn(&mut LiveIssues)| {
+fn a_locked_database_does_not_hold_stop() {
+    let r = start(HEALTHY, HEALTHY, "on_issues");
+    let (m, folder) = (r.rec.meeting_id(), r.rec.folder().to_path_buf());
+    wait_until("words of both channels are stored", || {
+        r.rec.status().revisions.len() == 2
+    });
+    let db = rusqlite::Connection::open(r._dir.path().join("diarist.db")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    // Ten words and more, each of which would wait 5 s for the database.
+    std::thread::sleep(Duration::from_millis(5_300));
+    // Let go in the end, so that a Stop that waits for them all ends as well.
+    let (stopped, wait) = channel::<()>();
+    let unlock = std::thread::spawn(move || {
+        let _ = wait.recv_timeout(Duration::from_secs(45));
+        db.execute_batch("ROLLBACK").unwrap();
+    });
+    let t = Instant::now();
+    let out = r.rec.stop();
+    let took = t.elapsed();
+    let _ = stopped.send(());
+    unlock.join().unwrap();
+    // The write under way, then the clock anchors of both channels and
+    // Stop's own first write, 5 s each: they share one connection. One more
+    // word may be tried in between.
+    assert!(took < Duration::from_secs(30), "stop took {took:?}");
+    // It fails, and the next launch finishes the meeting from its audio.
+    assert!(out.is_err());
+    let meetings = r.store.list_meetings().unwrap();
+    let meeting = meetings.iter().find(|x| x.id == m).unwrap();
+    assert!(needs_recovery(&*r.store, r._dir.path(), meeting));
+    for ch in ["mic", "loopback"] {
+        let wav = hound::WavReader::open(folder.join(format!("{ch}.wav"))).unwrap();
+        assert!(wav.duration() >= 5 * 16_000, "{ch}: {}", wav.duration());
+    }
+    drop(r.ctx);
+}
+
+#[test]
+fn everything_but_a_device_change_is_an_issue() {
+    let any = |f: fn(&mut LiveIssues)| {
         let mut i = LiveIssues::default();
         f(&mut i);
-        assert_eq!(i.any(), i != LiveIssues::default(), "{i:?}");
-        i.server_in_doubt()
+        i.any()
     };
-    assert!(!with(|_| {}));
-    assert!(with(|i| i.stalled = 1));
-    assert!(with(|i| i.unfinished = 1));
-    assert!(with(|i| i.engine_down = 1));
-    // The machine, the devices, the disk.
-    assert!(!with(|i| i.degraded = 1));
-    assert!(!with(|i| i.gaps = 1));
-    assert!(!with(|i| i.jumps = 1));
-    assert!(!with(|i| i.unsaved = 1));
+    assert!(!any(|_| {}));
+    assert!(!any(|i| i.device_changes = 1));
+    assert!(any(|i| i.degraded = 1));
+    assert!(any(|i| i.engine_down = 1));
+    assert!(any(|i| i.restarts = 1));
+    assert!(any(|i| i.gaps = 1));
+    assert!(any(|i| i.jumps = 1));
+    assert!(any(|i| i.stalled = 1));
+    assert!(any(|i| i.unfinished = 1));
+    assert!(any(|i| i.unsaved = 1));
 }

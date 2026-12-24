@@ -739,7 +739,7 @@ mod tests {
     }
     struct Counting {
         counts: Counts,
-        push: fn() -> Result<()>,
+        push: Box<dyn Fn() -> Result<()> + Send>,
         tx: mpsc::Sender<EngineEvent>,
         rx: Receiver<EngineEvent>,
     }
@@ -762,12 +762,15 @@ mod tests {
         }
     }
     impl Counts {
-        fn session(&self, push: fn() -> Result<()>) -> Result<Box<dyn LiveSession>> {
+        fn session(
+            &self,
+            push: impl Fn() -> Result<()> + Send + 'static,
+        ) -> Result<Box<dyn LiveSession>> {
             let (tx, rx) = mpsc::channel();
             let counts = self.clone();
             Ok(Box::new(Counting {
                 counts,
-                push,
+                push: Box::new(push),
                 tx,
                 rx,
             }))
@@ -816,9 +819,9 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_open_is_retried_after_a_pause_and_never_after_the_end() {
+    fn a_failed_open_is_retried_after_a_pause() {
         let (mut tx, rx) = feed(FEED_CAPACITY, FEED_RECOVER_BELOW);
-        let opens = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let opens = Arc::new(Mutex::new(Vec::new()));
         let o = Arc::clone(&opens);
         let open: SessionOpener = Box::new(move || {
             let from = Instant::now();
@@ -831,17 +834,52 @@ mod tests {
         for i in 0..FEED_CAPACITY as u64 {
             tx.offer(frame(i));
         }
-        let before = opens.lock().unwrap().len();
         let (report, took) = end(tx, w);
         assert!(took < Duration::from_millis(500), "{took:?}");
         let opens = opens.lock().unwrap();
-        // The one that was running may still end.
-        assert!(opens.len() <= before + 1, "{before} then {}", opens.len());
+        assert!(opens.len() >= 2, "{}", opens.len());
         for w in opens.windows(2) {
             let pause = w[1].0 - w[0].1;
             assert!(pause >= Duration::from_millis(50), "{pause:?}");
         }
         assert_eq!(report.frames_lost, FEED_CAPACITY as u64);
+        assert_eq!(report.unfinished, Some(Unfinished::NotOpen));
+    }
+
+    #[test]
+    fn nothing_is_opened_after_the_end() {
+        let (mut tx, rx) = feed(FEED_CAPACITY, FEED_RECOVER_BELOW);
+        let opens = Arc::new(AtomicUsize::new(0));
+        let o = Arc::clone(&opens);
+        // The session is still busy with the first frame when the feed ends,
+        // and fails on it then.
+        let (fail, gate) = mpsc::channel::<()>();
+        let mut gate = Some(gate);
+        let (open, began) = begins(move || {
+            o.fetch_add(1, Ordering::SeqCst);
+            let gate = gate.take();
+            Counts::default().session(move || {
+                if let Some(gate) = &gate {
+                    let _ = gate.recv_timeout(FOR_EVER);
+                }
+                down()
+            })
+        });
+        // Without a pause the next attempt is due at once, with the rest of
+        // the frames still queued.
+        let quiet = Arc::new(|_, _| {});
+        let limits = FeedLimits::default();
+        let w = spawn_feed_worker(Channel::Mic, rx, open, quiet, Duration::ZERO, limits);
+        for i in 0..10 {
+            tx.offer(frame(i));
+        }
+        began.recv().unwrap();
+        drop(tx);
+        fail.send(()).unwrap();
+        let report = w.join();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert_eq!((report.frames_pushed, report.frames_lost), (0, 10));
         assert_eq!(report.unfinished, Some(Unfinished::NotOpen));
     }
 

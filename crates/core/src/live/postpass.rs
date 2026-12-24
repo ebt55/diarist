@@ -781,6 +781,11 @@ pub(super) fn live_mic_words(store: &dyn RunStore, run: RunId) -> Vec<Transcript
 /// lost a tenth of the mic leaves as many words without evidence. A
 /// needless extra pass takes 4 s for 8 minutes of mic, 45 s for 112
 /// (docs/eval/2026-10-21-echo-round2.md).
+///
+/// A short word on its own that the live session stamped late (the runtime
+/// does so by up to 0.7 s) is out of the gate's reach and counts here too: the
+/// gate would find no evidence for it in the live words either. A mic with
+/// little but such words gets the pass.
 const MAX_UNCOVERED: f64 = 0.1;
 /// The longest a live word counts as (ms). A partial that never became final
 /// has its few words spread over all the sound since it began.
