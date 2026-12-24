@@ -32,7 +32,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use diarist_core::audio::capture::{self, find_device, DeviceFlow, DeviceInfo as AudioDevice};
-use diarist_core::engine::{NemoWsLiveEngine, ServeConfig, ServeStatus, ServeSupervisor};
+use diarist_core::engine::{
+    batching_json, batching_text, NemoWsLiveEngine, ServeConfig, ServeStatus, ServeSupervisor,
+};
 use diarist_core::gpu::{self, VramReading, VramSource};
 pub use diarist_core::live::LivePhase as Phase;
 use diarist_core::live::{
@@ -100,7 +102,7 @@ struct Slot {
     error: Option<String>,
 }
 
-/// The paths a server was launched with; another selection needs another server.
+/// What a server was launched with; another selection needs another server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ServeKey {
     engine_dir: PathBuf,
@@ -111,6 +113,9 @@ struct ServeKey {
     /// `--asr.streaming.rnnt_right_context` (`engine.live_lookahead`, the
     /// model's own value); `None`: no flag.
     right_context: Option<u32>,
+    /// ASR batching as the server was told ([`ServeConfig::batching`]: off on
+    /// Vulkan; `None`: no flag).
+    batching: Option<bool>,
 }
 
 struct Serve {
@@ -513,12 +518,18 @@ fn ensure_server_if(
             Default::default()
         })
     };
+    let (_, paths, _, _) = app_parts(app);
+    let mut cfg = ServeConfig::new(&sel.engine_dir, paths.models(), &sel.asr, &sel.diarizer);
+    // The runtime package's device: the Vulkan and CPU packages refuse `cuda:0`.
+    cfg.device = device.to_owned();
+    cfg.right_context = lookahead.right_context;
     let key = ServeKey {
         engine_dir: sel.engine_dir.clone(),
         asr: sel.asr.clone(),
         diar: sel.diarizer.clone(),
         device: device.to_owned(),
         right_context: lookahead.right_context,
+        batching: cfg.batching(),
     };
     let live = handle(app);
     let mut serve = lock(&live.serve);
@@ -542,17 +553,12 @@ fn ensure_server_if(
     }
     if let Some(old) = serve.take() {
         log::info!(
-            "live server: the model or the live lookahead changed (now {} at {}), stopping the old server",
+            "live server: the model, the runtime or the live lookahead changed (now {} at {}), stopping the old server",
             file_name(&key.asr),
             diarist_core::protocol::lookahead_text(key.right_context.map(i64::from))
         );
         old.supervisor.stop();
     }
-    let (_, paths, _, _) = app_parts(app);
-    let mut cfg = ServeConfig::new(&sel.engine_dir, paths.models(), &sel.asr, &sel.diarizer);
-    // The runtime package's device: the Vulkan and CPU packages refuse `cuda:0`.
-    cfg.device = key.device.clone();
-    cfg.right_context = key.right_context;
     if let Some(why) = &lookahead.refused {
         log::warn!("live lookahead: {why}");
     }
@@ -578,11 +584,12 @@ fn ensure_server_if(
     let before = free_vram(app, Duration::from_secs(5), &key.device).map(|r| r.free_mb);
     supervisor.start();
     log::info!(
-        "live server starting: device {} | asr {} | diarizer {} | lookahead {} | free VRAM before {} | idle stop {}",
+        "live server starting: device {} | asr {} | diarizer {} | lookahead {} | ASR batching {} | free VRAM before {} | idle stop {}",
         key.device,
         sel.asr_file.display_name,
         sel.diarizer_file.display_name,
         diarist_core::protocol::lookahead_text(key.right_context.map(i64::from)),
+        batching_text(key.batching),
         before.map_or("unknown".into(), |m| format!("{m} MB")),
         supervisor
             .config()
@@ -773,6 +780,8 @@ pub(crate) fn start(app: &AppHandle, req: StartRequest, strict: bool) -> CmdResu
         }
         let (supervisor, multilingual) = ensure_server(app, &built.selection, &built.device);
         let supervisor_lookahead = supervisor.config().right_context;
+        let mut live_engine_info = engine_info(&built.selection, &built.device);
+        live_engine_info["live_batching"] = batching_json(supervisor.config().batching());
         let reading = gate_vram(app, &built.device);
         let free = reading.map(|r| r.free_mb);
         let ctx = LiveContext {
@@ -789,7 +798,7 @@ pub(crate) fn start(app: &AppHandle, req: StartRequest, strict: bool) -> CmdResu
             vram_free_mb: Arc::new(move || free),
             min_free_vram_mb: MIN_FREE_VRAM_MB,
             min_free_bytes: MIN_FREE_BYTES,
-            live_engine_info: engine_info(&built.selection, &built.device),
+            live_engine_info,
             // What the server was launched with (part of its key).
             live_right_context: supervisor_lookahead,
             on_job_event: Some(job_event_fn(app, Arc::clone(&meeting_slot))),

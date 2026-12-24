@@ -6,7 +6,11 @@
 //!
 //! `nemo-speech --json serve --asr-model <asr> --diar-model <diar> --device <device>
 //!  --host 127.0.0.1 --port <free> --no-ui --asr.batching.state_arena_slots 2
-//!  --asr.endpointing.enable=true [--asr.streaming.rnnt_right_context <N>]`
+//!  --asr.endpointing.enable=true [--asr.batching.enabled=false]
+//!  [--asr.streaming.rnnt_right_context <N>]`
+//!
+//! ASR batching, which `serve` turns on by default, is turned off on the
+//! Vulkan package only ([`ServeConfig::batching`]).
 //!
 //! The listener opens only after the models load (4.6 to 5.9 s), so
 //! readiness is `GET /ready` returning 200. A monitor thread restarts the
@@ -18,7 +22,7 @@
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -29,6 +33,40 @@ use ts_rs::TS;
 use crate::engine::nemo_cli::RIGHT_CONTEXT_FLAG;
 use crate::engine::process;
 use crate::error::{CoreError, Result};
+use crate::models::device::Backend;
+use crate::protocol::LOOKAHEAD_RUNTIME_DEFAULT;
+
+/// Turns the runtime's ASR batching on or off (`serve`'s default: on).
+const BATCHING_FLAG: &str = "--asr.batching.enabled";
+
+/// Whether a server on `device` from `engine_dir` computes on Vulkan. A
+/// device that names a backend decides it. The runtime also takes `auto` and
+/// `gpu[:N]`, which a Vulkan build resolves to its first GPU: then the folder
+/// decides, by the Vulkan library only that package holds, else by its name.
+fn on_vulkan(device: &str, engine_dir: &Path) -> bool {
+    match Backend::of_device(device) {
+        Some(b) => b == Backend::Vulkan,
+        None => {
+            engine_dir.join("bin").join("ggml-vulkan.dll").is_file()
+                || Backend::of_dir(engine_dir) == Some(Backend::Vulkan)
+        }
+    }
+}
+
+/// [`ServeConfig::batching`] as a run's `engine_info.live_batching` stores
+/// it: `true`, `false` or `runtime default` (no flag).
+pub fn batching_json(batching: Option<bool>) -> serde_json::Value {
+    batching.map_or_else(|| LOOKAHEAD_RUNTIME_DEFAULT.into(), Into::into)
+}
+
+/// The same for the log: `on`, `off` or `runtime default`.
+pub fn batching_text(batching: Option<bool>) -> &'static str {
+    match batching {
+        Some(true) => "on",
+        Some(false) => "off",
+        None => LOOKAHEAD_RUNTIME_DEFAULT,
+    }
+}
 
 /// How the server is launched.
 #[derive(Debug, Clone)]
@@ -56,7 +94,8 @@ pub struct ServeConfig {
     pub ready_timeout: Duration,
     /// The server's stdout and stderr are appended here (else discarded).
     pub log_path: Option<PathBuf>,
-    /// Extra flags appended verbatim.
+    /// Extra flags appended verbatim. One that sets the lookahead or ASR
+    /// batching replaces the flag this config would pass.
     pub extra_args: Vec<String>,
 }
 
@@ -107,7 +146,16 @@ impl ServeConfig {
         ] {
             a.push(s.into());
         }
-        if let Some(r) = self.right_context.filter(|_| !self.extra_right_context()) {
+        if let Some(on) = self
+            .batching()
+            .filter(|_| self.extra(BATCHING_FLAG).is_none())
+        {
+            a.push(format!("{BATCHING_FLAG}={on}").into());
+        }
+        if let Some(r) = self
+            .right_context
+            .filter(|_| self.extra(RIGHT_CONTEXT_FLAG).is_none())
+        {
             a.push(RIGHT_CONTEXT_FLAG.into());
             a.push(r.to_string().into());
         }
@@ -115,12 +163,34 @@ impl ServeConfig {
         a
     }
 
-    /// [`Self::extra_args`] carry a lookahead (`FLAG N` or `FLAG=N`).
-    fn extra_right_context(&self) -> bool {
-        self.extra_args.iter().any(|x| {
-            x == RIGHT_CONTEXT_FLAG
-                || x.strip_prefix(RIGHT_CONTEXT_FLAG)
-                    .is_some_and(|rest| rest.starts_with('='))
+    /// ASR batching as the server is told; `None`: no flag, the runtime's
+    /// default (on for `serve`).
+    ///
+    /// Off on Vulkan: with batching on, two sessions (mic and system audio)
+    /// on runtime 0.2.0 lose 92 to 98 percent of the words on both channels,
+    /// with no error and a normal end of the session. One session, and two on
+    /// CUDA, are not affected (docs/eval/2026-12-24-vulkan-live.md). Upstream
+    /// issue 89 reports the same and an abort on an Intel GPU. No released
+    /// runtime has the fix; one that does has to pass the two-session live
+    /// test on Vulkan with batching on before this goes.
+    pub fn batching(&self) -> Option<bool> {
+        if let Some(v) = self.extra(BATCHING_FLAG) {
+            return Some(v != "false");
+        }
+        on_vulkan(&self.device, &self.engine_dir).then_some(false)
+    }
+
+    /// The value [`Self::extra_args`] give `flag` (`FLAG=V` or `FLAG V`;
+    /// empty for a flag alone).
+    fn extra(&self, flag: &str) -> Option<&str> {
+        let args = &self.extra_args;
+        args.iter().enumerate().find_map(|(i, x)| {
+            let rest = x.strip_prefix(flag)?;
+            if rest.is_empty() {
+                let next = args.get(i + 1).filter(|v| !v.starts_with("--"));
+                return Some(next.map_or("", String::as_str));
+            }
+            rest.strip_prefix('=')
         })
     }
 }
@@ -632,28 +702,29 @@ mod tests {
                 .into_iter()
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect();
-            assert_eq!(
-                args,
-                [
-                    "--json",
-                    "serve",
-                    "--asr-model",
-                    "E:/m/asr.gguf",
-                    "--diar-model",
-                    "E:/m/diar.gguf",
-                    "--device",
-                    device,
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    "8766",
-                    "--no-ui",
-                    "--asr.batching.state_arena_slots",
-                    "2",
-                    "--asr.endpointing.enable=true"
-                ],
-                "{package}"
-            );
+            let mut want = vec![
+                "--json",
+                "serve",
+                "--asr-model",
+                "E:/m/asr.gguf",
+                "--diar-model",
+                "E:/m/diar.gguf",
+                "--device",
+                device,
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8766",
+                "--no-ui",
+                "--asr.batching.state_arena_slots",
+                "2",
+                "--asr.endpointing.enable=true",
+            ];
+            // ASR batching is off on Vulkan alone (upstream issue 89).
+            if device == "vulkan:0" {
+                want.push("--asr.batching.enabled=false");
+            }
+            assert_eq!(args, want, "{package}");
         }
         // The app and the CLI set the selection's device.
         let mut cfg = ServeConfig::new("E:/engine", "E:/models", "a.gguf", "d.gguf");
@@ -665,6 +736,96 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         assert!(joined.contains("--device vulkan:0 --host"), "{joined}");
+        assert!(joined.ends_with("--asr.batching.enabled=false"), "{joined}");
+    }
+
+    /// The rule follows what the server computes on: the device it is
+    /// launched with, which the app and the CLI set after `new`, else the
+    /// runtime folder (`--device auto` on the Vulkan package).
+    #[test]
+    fn batching_is_off_on_vulkan_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = |name: &str, lib: &str| {
+            let d = dir.path().join(name);
+            std::fs::create_dir_all(d.join("bin")).unwrap();
+            std::fs::write(d.join("bin").join(lib), b"").unwrap();
+            d
+        };
+        let vulkan = runtime("nemo-speech-0.2.0-windows-x86_64-vulkan", "ggml-vulkan.dll");
+        let cuda = runtime("nemo-speech-0.2.0-windows-x86_64-cuda", "ggml-cuda.dll");
+        let cpu = runtime("nemo-speech-0.2.0-windows-x86_64-cpu", "ggml-cpu.dll");
+        let my_vulkan = runtime("my-runtime", "ggml-vulkan.dll");
+        let my_cuda = runtime("my-other-runtime", "ggml-cuda.dll");
+        let named = PathBuf::from("E:/missing/x-vulkan");
+        for (folder, device, off) in [
+            (&vulkan, "vulkan:0", true),
+            (&vulkan, "vulkan:1", true),
+            (&vulkan, "vulkan", true),
+            (&vulkan, "auto", true),
+            (&vulkan, "gpu", true),
+            (&vulkan, "gpu:0", true),
+            (&vulkan, "cpu", false),
+            (&my_vulkan, "vulkan:0", true),
+            (&my_vulkan, "auto", true),
+            (&my_vulkan, "gpu:0", true),
+            (&named, "auto", true),
+            (&cuda, "cuda:0", false),
+            (&cuda, "auto", false),
+            (&cuda, "gpu:0", false),
+            (&my_cuda, "cuda:1", false),
+            (&my_cuda, "auto", false),
+            (&cpu, "cpu", false),
+            (&cpu, "auto", false),
+        ] {
+            let mut cfg = ServeConfig::new(folder, "E:/models", "a.gguf", "d.gguf");
+            cfg.device = device.into();
+            let at = format!("{device} in {}", folder.display());
+            assert_eq!(cfg.batching(), off.then_some(false), "{at}");
+            let want: &[&str] = if off {
+                &["--asr.batching.enabled=false"]
+            } else {
+                &[]
+            };
+            assert_eq!(batching_flags(&cfg), want, "{at}");
+        }
+    }
+
+    fn batching_flags(cfg: &ServeConfig) -> Vec<String> {
+        cfg.args(1)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .filter(|a| a.starts_with(BATCHING_FLAG))
+            .collect()
+    }
+
+    /// An extra flag is the only one, in either form (the live GPU test
+    /// measures batching on with it), and [`ServeConfig::batching`] reports it.
+    #[test]
+    fn an_extra_batching_flag_replaces_the_rule() {
+        let mut cfg = ServeConfig::new("E:/x-vulkan", "E:/models", "a.gguf", "d.gguf");
+        for (extra, on) in [
+            (vec!["--asr.batching.enabled=true"], true),
+            (vec!["--asr.batching.enabled", "true"], true),
+            (vec!["--asr.batching.enabled", "--verbose"], true),
+            (vec!["--asr.batching.enabled"], true),
+            (vec!["--asr.batching.enabled=false"], false),
+            (vec!["--asr.batching.enabled", "false"], false),
+        ] {
+            cfg.extra_args = extra.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(batching_flags(&cfg), [extra[0]], "{extra:?}");
+            assert_eq!(cfg.batching(), Some(on), "{extra:?}");
+        }
+        // Another key with the same start is not one.
+        cfg.extra_args = vec!["--asr.batching.enabled_x=1".into()];
+        assert_eq!(cfg.batching(), Some(false));
+        assert_eq!(batching_flags(&cfg).len(), 2);
+        // What runs and the log say.
+        assert_eq!(batching_json(None), "runtime default");
+        assert_eq!(batching_json(Some(false)), false);
+        assert_eq!(
+            [None, Some(true), Some(false)].map(batching_text),
+            ["runtime default", "on", "off"]
+        );
     }
 
     /// The live lookahead (docs/plans/16 section 5): no flag unless a value

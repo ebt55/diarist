@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use diarist_core::audio::capture::{self, find_device, DeviceFlow};
-use diarist_core::engine::{NemoWsLiveEngine, ServeConfig, ServeSupervisor};
+use diarist_core::engine::{
+    batching_json, batching_text, NemoWsLiveEngine, ServeConfig, ServeSupervisor,
+};
 use diarist_core::gpu;
 use diarist_core::live::{
     DegradedUpdate, DeviceChange, DeviceSelection, LevelsUpdate, LiveContext, LiveSink,
@@ -241,9 +243,11 @@ pub fn record(ctx: &Ctx, args: RecordArgs) -> CliResult {
         eprintln!("warning: live lookahead: {why}");
     }
     cfg.right_context = lookahead.right_context;
+    let batching = cfg.batching();
     eprintln!(
-        "live lookahead {}",
-        diarist_core::protocol::lookahead_text(cfg.right_context.map(i64::from))
+        "live lookahead {} | ASR batching {}",
+        diarist_core::protocol::lookahead_text(cfg.right_context.map(i64::from)),
+        batching_text(batching)
     );
     cfg.idle_timeout = None;
     cfg.log_path = Some(ctx.paths.logs().join("serve.log"));
@@ -274,6 +278,7 @@ pub fn record(ctx: &Ctx, args: RecordArgs) -> CliResult {
             "adapter": "nemo-ws",
             "models": {"asr": sel.asr_file.display_name, "diarizer": sel.diarizer_file.display_name},
             "device": device,
+            "live_batching": batching_json(batching),
         }),
         live_right_context: supervisor.config().right_context,
         on_job_event: Some(Arc::new(|e| {
