@@ -979,7 +979,7 @@ impl LagTrack {
             sxy += x * y;
         }
         let den = n * sxx - sx * sx;
-        (den.abs() > f64::EPSILON).then(|| (n * sxy - sx * sy) / den)
+        (den.abs() > f64::EPSILON).then_some((n * sxy - sx * sy) / den)
     }
 
     /// The tracked lag predicted at `t`.
@@ -1927,7 +1927,7 @@ fn fit_slope(points: &[(i64, f32)]) -> Option<f64> {
         sxy += x * y;
     }
     let den = n * sxx - sx * sx;
-    (den.abs() > f64::EPSILON).then(|| (n * sxy - sx * sy) / den)
+    (den.abs() > f64::EPSILON).then_some((n * sxy - sx * sy) / den)
 }
 
 // ---- the word gate ----------------------------------------------------------------

@@ -632,7 +632,7 @@ async fn reader_task(
             let _ = ev_tx.send(EngineEvent::Done {
                 job_id,
                 stats: JobStats {
-                    rtf: (audio_ms > 0).then(|| wall_ms as f64 / audio_ms as f64),
+                    rtf: (audio_ms > 0).then_some(wall_ms as f64 / audio_ms as f64),
                     speakers: Some(tr.speakers()),
                     audio_ms: Some(audio_ms),
                     wall_ms: Some(wall_ms),

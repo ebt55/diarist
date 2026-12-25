@@ -182,7 +182,7 @@ pub fn file_events(
     events.push(EngineEvent::Done {
         job_id: job_id.clone(),
         stats: JobStats {
-            rtf: (audio_ms > 0).then(|| wall_ms as f64 / audio_ms as f64),
+            rtf: (audio_ms > 0).then_some(wall_ms as f64 / audio_ms as f64),
             speakers: Some(speakers),
             audio_ms: Some(audio_ms),
             wall_ms: Some(wall_ms),

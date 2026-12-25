@@ -843,7 +843,7 @@ fn match_speakers(
         }
     }
     let total: usize = tagged.values().sum();
-    let share = (total > 0).then(|| agree as f64 / total as f64);
+    let share = (total > 0).then_some(agree as f64 / total as f64);
     checks.limit(
         "words with their speaker's tag",
         share,
