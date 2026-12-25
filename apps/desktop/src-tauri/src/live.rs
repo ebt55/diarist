@@ -40,9 +40,9 @@ pub use diarist_core::live::LivePhase as Phase;
 use diarist_core::live::{
     self, Attempt, DegradedUpdate, DeviceChange, DeviceSelection, FailedStops, LevelsUpdate,
     LiveContext, LiveLevels, LiveSink, LiveStateView, LiveStatusView, LiveWarning, PostPassView,
-    Recorder, RecoveredMeeting, RecoveryAction, ServeView, StartOptions, StartRequest, StopSummary,
-    TextFinal, ToggleAction, ToggleVia, Toggled, WarningNote, WordsUpdate, MIN_FREE_BYTES,
-    MIN_FREE_VRAM_MB,
+    Recorder, RecoveredMeeting, RecoveryAction, ServeView, StartOptions, StartRequest, StopFailed,
+    StopOutcome, StopSummary, TextFinal, ToggleAction, ToggleVia, Toggled, WarningNote,
+    WordsUpdate, MIN_FREE_BYTES, MIN_FREE_VRAM_MB,
 };
 use diarist_core::models::{self, DataPaths, ResolvedSelection, SelectedEngine};
 use diarist_core::pipeline::JobQueue;
@@ -344,6 +344,37 @@ impl LiveState {
             if gone { "" } else { "; it has not ended yet" }
         );
         gone
+    }
+
+    /// The slot is free again, whatever Stop came to. Returns what to tell
+    /// the user and, when Stop failed, the meeting that is left to finish.
+    fn settle(
+        &self,
+        result: Result<StopOutcome, StopFailed>,
+        title: &str,
+    ) -> (CmdResult<StopSummary>, Option<MeetingId>) {
+        let mut slot = lock(&self.slot);
+        slot.phase = Phase::Idle;
+        slot.session = None;
+        match result {
+            Ok(o) => {
+                slot.error = None;
+                (Ok(o.summary()), None)
+            }
+            Err(failed) => {
+                // The recorder is gone, so Stop cannot be tried again; the
+                // meeting is finished from its audio (`finish_stopped`).
+                let msg = format!(
+                    "Stopping failed: {failed}. The recorded audio is saved. While Diarist is \
+                     open it tries to finish the meeting; if it cannot, open the meeting and \
+                     choose Finish now."
+                );
+                let meeting = failed.meeting_id();
+                self.failed_stops.add(failed, title);
+                slot.error = Some(msg.clone());
+                (Err(msg), Some(meeting))
+            }
+        }
     }
 
     /// Drops the recorder without finishing the meeting (it stays in
@@ -1000,30 +1031,7 @@ pub(crate) fn stop(app: &AppHandle) -> CmdResult<StopSummary> {
         result.as_ref().map_or(true, |o| o.server_in_doubt()),
         |server| server.stop(),
     );
-    let mut left = None;
-    let out = {
-        let mut slot = lock(&live.slot);
-        slot.phase = Phase::Idle;
-        slot.session = None;
-        match result {
-            Ok(o) => {
-                slot.error = None;
-                Ok(o.summary())
-            }
-            Err(failed) => {
-                // The recorder is gone, so Stop cannot be tried again; the
-                // meeting is finished from its audio (`finish_stopped`).
-                let msg = format!(
-                    "Stopping failed: {failed}. The audio is saved. Diarist tries to finish the \
-                     meeting in the background; if it cannot, open the meeting and choose Finish now."
-                );
-                left = Some(failed.meeting_id());
-                live.failed_stops.add(failed, &title);
-                slot.error = Some(msg.clone());
-                Err(msg)
-            }
-        }
-    };
+    let (out, left) = live.settle(result, &title);
     match &out {
         Ok(v) => log::info!(
             "recording stopped: meeting {} ({} ms) in {:.1} s; post-pass job {} ({}); issues {:?}",
@@ -1067,16 +1075,21 @@ fn stop_notice(on_screen: bool, out: &CmdResult<StopSummary>) -> Option<&str> {
 }
 
 /// The same after the last try at finishing the failed Stop of `title`:
-/// whether it worked, unless the user or a deletion settled it before.
+/// whether it worked, unless the user or a deletion settled it before. The
+/// window itself says that the transcript is being finalized or that the
+/// tries are over, and nothing of a meeting that ended without a post-pass.
 fn retry_notice(on_screen: bool, title: &str, last: &Attempt) -> Option<String> {
     match last {
-        _ if on_screen => None,
-        Attempt::Finished(Some(r)) => Some(format!("\"{title}\": {}", recovered_text(r))),
-        Attempt::Failed(e) => Some(format!(
-            "Diarist could not finish \"{title}\": {e}. The audio is saved. Open the meeting and \
-             choose Finish now."
+        Attempt::Finished(Some(r))
+            if !(on_screen && r.action == RecoveryAction::PostPassQueued) =>
+        {
+            Some(format!("\"{title}\": {}", recovered_text(r)))
+        }
+        Attempt::Failed(e) if !on_screen => Some(format!(
+            "Diarist could not finish \"{title}\": {e}. The recorded audio is saved. Open the \
+             meeting and choose Finish now."
         )),
-        Attempt::Finished(None) | Attempt::Busy | Attempt::Unknown => None,
+        _ => None,
     }
 }
 
@@ -1095,6 +1108,11 @@ fn retry_stopped(app: &AppHandle, meeting: MeetingId, title: String) {
                 || finish_stopped(&bg, meeting),
             );
             emit_state(&bg);
+            // It may have been renamed since it was recorded.
+            let (store, _, _, _) = app_parts(&bg);
+            let title = store
+                .get_meeting(meeting)
+                .map_or(title, |d| d.meeting.title);
             if let Some(text) = retry_notice(window_on_screen(&bg), &title, &last) {
                 notify(&bg, &text);
             }
@@ -1112,15 +1130,15 @@ fn finish_stopped(app: &AppHandle, meeting: MeetingId) -> Attempt {
     let live = handle(app);
     let mut name = String::new();
     let attempt = live.failed_stops.finish(meeting, |title| {
-        name = title.to_owned();
         // The meeting shows that it is being finished.
         emit_state(app);
         let (store, _, _, _) = app_parts(app);
-        let language = store.get_meeting(meeting).ok().map(|d| d.meeting.language);
+        let m = store.get_meeting(meeting).ok().map(|d| d.meeting);
+        name = m.as_ref().map_or(title, |m| m.title.as_str()).to_owned();
         offline_context(
             app,
-            Arc::new(Mutex::new(Some((meeting, title.to_owned())))),
-            language.as_deref(),
+            Arc::new(Mutex::new(Some((meeting, name.clone())))),
+            m.as_ref().map(|m| m.language.as_str()),
         )
     });
     match &attempt {
@@ -1531,6 +1549,13 @@ pub(crate) fn post_pass_title(app: &AppHandle, job: &JobId) -> Option<String> {
         .map(|p| p.title.clone())
 }
 
+/// Meeting `meeting` was deleted: a failed Stop of it is settled.
+pub(crate) fn forget(app: &AppHandle, meeting: MeetingId) {
+    if handle(app).failed_stops.forget(meeting) {
+        emit_state(app);
+    }
+}
+
 /// Why meeting `meeting` cannot be deleted now: it is recording or being
 /// finished, or its post-pass is queued or running.
 pub(crate) fn delete_blocker(app: &AppHandle, meeting: MeetingId) -> Option<&'static str> {
@@ -1744,6 +1769,10 @@ pub async fn turn_off_echo_for_recording(app: AppHandle) -> CmdResult<bool> {
 
 #[cfg(test)]
 mod tests {
+    use diarist_core::audio::capture::{CaptureStatus, PacketSource};
+    use diarist_core::engine::{Engine, EngineEvent, EngineInfo, FileJob};
+    use diarist_core::store::{SqliteStore, Store};
+
     use super::*;
 
     #[test]
@@ -1793,9 +1822,90 @@ mod tests {
         for last in [Attempt::Finished(None), Attempt::Unknown, Attempt::Busy] {
             assert_eq!(told(&last), None);
         }
+        // On screen the window says so itself, but not that a meeting ended
+        // without a post-pass.
         for last in [finished, failed] {
             assert_eq!(retry_notice(true, "Standup", &last), None);
         }
+        let live_only = Attempt::Finished(Some(RecoveredMeeting {
+            meeting_id: MeetingId(7),
+            was: MeetingStatus::Recording,
+            action: RecoveryAction::PromotedLive,
+            live_run: None,
+            mic_frames: 0,
+            loopback_frames: 0,
+            post_pass: None,
+            note: None,
+        }));
+        let text = retry_notice(true, "Standup", &live_only).unwrap();
+        assert!(text.contains("the live transcript is the final one"));
+    }
+
+    /// Nothing is heard, transcribed or shown.
+    struct Nothing;
+    impl PacketSource for Nothing {
+        fn reopen(&self) {}
+        fn status(&self) -> CaptureStatus {
+            CaptureStatus::default()
+        }
+        fn stop(self: Box<Self>) {}
+    }
+    impl LiveSink for Nothing {
+        fn words(&self, _: &WordsUpdate) {}
+    }
+    impl Engine for Nothing {
+        fn transcribe_file(&self, _: FileJob) -> diarist_core::Result<mpsc::Receiver<EngineEvent>> {
+            Err(CoreError::Engine("none".into()))
+        }
+        fn cancel(&self, _: JobId) {}
+        fn info(&self) -> EngineInfo {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    fn a_failed_stop_is_listed_until_its_meeting_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SqliteStore::open(dir.path().join("diarist.db")).unwrap());
+        let ctx = LiveContext {
+            store: store.clone(),
+            queue: Arc::new(JobQueue::new()),
+            data_root: dir.path().to_path_buf(),
+            live_engine: Arc::new(NemoWsLiveEngine::with_endpoint("ws://127.0.0.1:9/", "")),
+            file_engine: Arc::new(Nothing),
+            sources: Arc::new(|_, _| Ok(Box::new(Nothing) as Box<dyn PacketSource>)),
+            vram_free_mb: Arc::new(|| None),
+            min_free_vram_mb: 0,
+            min_free_bytes: 0,
+            live_engine_info: serde_json::json!({}),
+            live_right_context: None,
+            on_job_event: None,
+            punct: diarist_core::punct::PunctSource::None,
+        };
+        let rec = Recorder::start(ctx, StartOptions::default(), Arc::new(Nothing)).unwrap();
+        let m = rec.meeting_id();
+        // Stop fails without its meeting (its open files may stay).
+        let _ = store.delete_meeting(m);
+
+        let live = LiveState::new();
+        lock(&live.slot).phase = Phase::Stopping;
+        let (out, left) = live.settle(rec.stop(), "Standup");
+        assert_eq!(left, Some(m));
+        let text = out.unwrap_err();
+        assert!(text.starts_with("Stopping failed: "), "{text}");
+        assert!(text.ends_with("choose Finish now."), "{text}");
+        let v = live.view(false);
+        assert_eq!((v.phase, v.error), (Phase::Idle, Some(text)));
+        assert_eq!(v.unfinished.len(), 1);
+        assert_eq!(v.unfinished[0].title, "Standup");
+        // It blocks a post-pass, and a move of the data folder.
+        let why = live.rerun_blocker(m).unwrap();
+        assert!(why.contains("not finished yet"), "{why}");
+        assert!(live.is_finishing());
+        // Nothing tries it any more once it is deleted.
+        assert!(live.failed_stops.forget(m) && !live.failed_stops.forget(m));
+        assert!(!live.is_finishing() && live.view(false).unfinished.is_empty());
+        assert_eq!(live.rerun_blocker(m), None);
     }
 
     #[test]

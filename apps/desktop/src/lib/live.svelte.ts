@@ -312,7 +312,7 @@ class LiveStore {
     try {
       app.toast("info", await api.finishRecording(id));
     } catch (e) {
-      app.error(`The recording is still not finished (${errorText(e)}). The audio is saved; try again in a moment`);
+      app.error(`The recording is still not finished (${errorText(e)}). The recorded audio is saved; try again in a moment`);
     }
   }
 
@@ -378,7 +378,7 @@ class LiveStore {
     if (before.some((b) => !now.some((u) => u.meeting_id === b.meeting_id))) void app.refreshMeetings();
     for (const u of gaveUp(before, now)) {
       const id = u.meeting_id;
-      app.toast("error", gaveUpText(u), { label: "Open", run: () => app.open(id), meetingId: id });
+      app.toast("error", gaveUpText(u, app.meetings.find((m) => m.id === id)?.title), { label: "Open", run: () => app.open(id), meetingId: id });
     }
   }
 

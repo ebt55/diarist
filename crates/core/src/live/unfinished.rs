@@ -14,12 +14,15 @@
 //! when it failed, before a post-pass was queued.
 
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::ErrorKind;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use super::recover::{recover_processing, recover_recording};
 use super::{LiveContext, RecoveredMeeting, UnfinishedView};
+use crate::audio::capture::audio_err;
 use crate::error::{CoreError, Result};
 use crate::store::StoreError;
 use crate::types::{MeetingId, MeetingStatus};
@@ -70,19 +73,45 @@ pub fn recover_stopped(
 ) -> std::result::Result<Option<RecoveredMeeting>, StopFailed> {
     let id = failed.meeting;
     let recovered = || -> Result<Option<RecoveredMeeting>> {
-        let status = match ctx.store.get_meeting(id) {
-            Ok(d) => d.meeting.status,
+        let meeting = match ctx.store.get_meeting(id) {
+            Ok(d) => d.meeting,
             Err(StoreError::NotFound { .. }) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
         // Stop can fail after it made the meeting `processing`.
-        match status {
-            MeetingStatus::Recording => recover_recording(ctx, id).map(Some),
-            MeetingStatus::Processing => recover_processing(ctx, id).map(Some),
+        match meeting.status {
+            MeetingStatus::Recording => {
+                audio_in_reach(ctx, &meeting.uid)?;
+                recover_recording(ctx, id).map(Some)
+            }
+            MeetingStatus::Processing => {
+                audio_in_reach(ctx, &meeting.uid)?;
+                recover_processing(ctx, id).map(Some)
+            }
             MeetingStatus::Done | MeetingStatus::Failed => Ok(None),
         }
     };
     recovered().map_err(|error| StopFailed::new(id, error))
+}
+
+/// An error while another program holds one of the WAVs, as one that had the
+/// database a moment ago may. Recovery would take the audio for gone, and the
+/// live transcript would become the final one.
+fn audio_in_reach(ctx: &LiveContext, uid: &str) -> Result<()> {
+    let folder = ctx.data_root.join("audio").join(uid);
+    for wav in ["mic.wav", "loopback.wav"] {
+        let opened = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(folder.join(wav));
+        match opened {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                return Err(audio_err(format!("cannot open {wav}: {e}")));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// How a try at finishing a meeting ended.
@@ -208,6 +237,12 @@ impl FailedStops {
         if let Some(entry) = self.entries().get_mut(&meeting) {
             entry.retrying = false;
         }
+    }
+
+    /// `meeting` was deleted: nothing is left to finish. Returns whether it
+    /// was in the list.
+    pub fn forget(&self, meeting: MeetingId) -> bool {
+        self.entries().remove(&meeting).is_some()
     }
 
     /// Whether `meeting` waits to be finished.

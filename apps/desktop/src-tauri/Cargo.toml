@@ -48,6 +48,9 @@ tauri-plugin-notification = "2.7"
 # Decodes the tray's icon frames (icons/theme/*); already in the tree.
 png = "0.18"
 
+[dev-dependencies]
+tempfile = "3"
+
 [target.'cfg(windows)'.dependencies]
 # Window and tray icons from the frames for the taskbar's theme and scale
 # (icons.rs), and the taskbar overlay while recording (taskbar.rs: Shell and

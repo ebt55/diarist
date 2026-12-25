@@ -15,7 +15,7 @@ const left = (over: Partial<UnfinishedView> = {}): UnfinishedView => ({
 describe("the banner", () => {
   test("says that the audio is saved, whatever happens", () => {
     for (const u of [left(), left({ retrying: false }), left({ finishing: true })]) {
-      expect(unfinishedBanner(u).text).toStartWith("The audio is saved");
+      expect(unfinishedBanner(u).text).toStartWith("The recorded audio is saved");
     }
   });
 
@@ -23,8 +23,8 @@ describe("the banner", () => {
     expect(unfinishedBanner(left()).text).toContain("tries again by itself");
     const last = unfinishedBanner(left({ retrying: false })).text;
     expect(last).not.toContain("by itself");
-    // Nothing tells the user to restart: it is one of two ways.
-    expect(last).toContain("Finish now tries again; so does restarting Diarist");
+    expect(last).toContain("Finish now tries again");
+    expect(last).not.toContain("restart");
     expect(last).toContain("(database is locked)");
   });
 
@@ -48,5 +48,6 @@ describe("giving up", () => {
   test("names the recording", () => {
     expect(gaveUpText(left())).toContain('"Standup" (database is locked)');
     expect(gaveUpText(left({ title: "" }))).toContain('"Recording"');
+    expect(gaveUpText(left(), "Renamed")).toContain('"Renamed"');
   });
 });

@@ -968,6 +968,33 @@ fn a_stop_that_failed_late_is_finished_from_there() {
 }
 
 #[test]
+fn a_wav_in_use_is_not_taken_for_gone() {
+    use std::os::windows::fs::OpenOptionsExt;
+    for (what, status) in [
+        ("UPDATE ON meetings", MeetingStatus::Recording),
+        ("INSERT ON audio_tracks", MeetingStatus::Processing),
+    ] {
+        let (r, failed) = failed_stop(what);
+        let m = failed.meeting_id();
+        let stops = FailedStops::default();
+        stops.add(failed, "Standup");
+        let uid = r.store.get_meeting(m).unwrap().meeting.uid;
+        let wav = r.ctx.data_root.join("audio").join(uid).join("loopback.wav");
+        // A backup program reads it and lets nobody write (FILE_SHARE_READ).
+        let mut options = std::fs::OpenOptions::new();
+        let held = options.read(true).share_mode(1).open(&wav).unwrap();
+        let Attempt::Failed(why) = try_once(&stops, m, &r.ctx) else {
+            panic!("finished without the audio")
+        };
+        assert!(why.contains("loopback.wav"), "{why}");
+        assert_eq!(r.store.get_meeting(m).unwrap().meeting.status, status);
+        drop(held);
+        let done = queued(try_once(&stops, m, &r.ctx));
+        assert_finished(&r.store, m, &done);
+    }
+}
+
+#[test]
 fn two_tries_at_once_finish_a_meeting_once() {
     let (r, failed) = failed_stop("UPDATE ON meetings");
     let m = failed.meeting_id();

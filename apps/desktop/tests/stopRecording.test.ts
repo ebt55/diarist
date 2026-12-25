@@ -25,8 +25,8 @@ plugin({
 
 const MEETING = 7;
 const STOP_FAILED =
-  "Stopping failed: database is locked. The audio is saved. Diarist tries to finish the meeting in the background; " +
-  "if it cannot, open the meeting and choose Finish now.";
+  "Stopping failed: database is locked. The recorded audio is saved. While Diarist is open it tries to finish the " +
+  "meeting; if it cannot, open the meeting and choose Finish now.";
 
 /** What the backend does when it is asked to stop. */
 let stopRecording: () => Promise<unknown>;
@@ -203,7 +203,7 @@ describe("a recording whose Stop failed", () => {
       throw "database is locked";
     };
     await live.finish(MEETING);
-    expect(lastToast()).toContain("still not finished (database is locked). The audio is saved");
+    expect(lastToast()).toContain("still not finished (database is locked). The recorded audio is saved");
     finishRecording = async () => "The recording was saved (61 s); the transcript is being finalized.";
     await live.finish(MEETING);
     expect(lastToast()).toStartWith("The recording was saved (61 s)");

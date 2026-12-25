@@ -11,12 +11,12 @@ export const UNFINISHED_AUDIO = "Playback is ready when the recording is finishe
 
 /** The meeting's banner: its text and its button. */
 export function unfinishedBanner(u: UnfinishedView): { text: string; action: string } {
-  if (u.finishing) return { text: "The audio is saved. Diarist is finishing the meeting now.", action: "Finishing…" };
-  const why = `The audio is saved, but Diarist could not finish the meeting (${u.error}).`;
+  if (u.finishing) return { text: "The recorded audio is saved. Diarist is finishing the meeting now.", action: "Finishing…" };
+  const why = `The recorded audio is saved, but Diarist could not finish the meeting (${u.error}).`;
   return {
     text: u.retrying
       ? `${why} It tries again by itself; Finish now tries at once.`
-      : `${why} Finish now tries again; so does restarting Diarist.`,
+      : `${why} Finish now tries again.`,
     action: "Finish now",
   };
 }
@@ -27,6 +27,7 @@ export function gaveUp(before: readonly UnfinishedView[], now: readonly Unfinish
   return now.filter((u) => !u.retrying && !u.finishing && retried.has(u.meeting_id));
 }
 
-export function gaveUpText(u: UnfinishedView): string {
-  return `Diarist could not finish "${u.title || "Recording"}" (${u.error}). The audio is saved; open the meeting and choose Finish now`;
+/** `title`: the meeting's now, which can have changed since it was recorded. */
+export function gaveUpText(u: UnfinishedView, title: string = u.title): string {
+  return `Diarist could not finish "${title || "Recording"}" (${u.error}). The recorded audio is saved; open the meeting and choose Finish now`;
 }

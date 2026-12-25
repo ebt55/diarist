@@ -362,6 +362,7 @@ pub async fn delete_meeting(
     }
     with_store(&store, move |s| s.delete_meeting(id)).await?;
     log::info!("deleted meeting {id}");
+    crate::live::forget(&app, id);
     Ok(())
 }
 
