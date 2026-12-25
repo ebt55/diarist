@@ -35,6 +35,7 @@
 
 use std::io::ErrorKind;
 use std::path::Path;
+use std::sync::Arc;
 
 use super::rerun::{
     discard_unfinished_post_passes, flac_holds, playback_flac, read_marker, NotHeld, RerunMarker,
@@ -45,6 +46,7 @@ use super::{
 };
 use crate::audio::flac::part_path;
 use crate::audio::wav::repair_header;
+use crate::engine::Engine;
 use crate::error::Result;
 use crate::punct::rebuild::descends_from;
 use crate::settings;
@@ -165,17 +167,37 @@ pub fn needs_recovery(store: &dyn RunStore, data_root: &Path, m: &MeetingSummary
 /// Finishes every live meeting a crash left in `recording` or `processing`,
 /// and every finished one with files of an interrupted post-pass beside its
 /// recording (see the module docs). Never call it while a
-/// [`super::Recorder`] runs or a post-pass is queued.
+/// [`super::Recorder`] runs or a post-pass is queued. The post-passes run on
+/// the context's file engine, whatever the meetings' languages:
+/// [`recover_with`] picks one for each.
 pub fn recover(ctx: &LiveContext) -> Result<Vec<RecoveredMeeting>> {
+    recover_with(ctx, &|_| Arc::clone(&ctx.file_engine))
+}
+
+/// [`recover`], each post-pass on the engine `engine_for` gives for its
+/// meeting's language. Without a model for one it gives an engine that says
+/// so ([`crate::engine::Unavailable`]): the meeting is recovered all the
+/// same, and its post-pass fails and can be run again.
+pub fn recover_with(
+    ctx: &LiveContext,
+    engine_for: &dyn Fn(&str) -> Arc<dyn Engine>,
+) -> Result<Vec<RecoveredMeeting>> {
     let store: &dyn RunStore = &*ctx.store;
+    let in_its_language = |id: MeetingId| -> Result<LiveContext> {
+        let language = store.get_meeting(id)?.meeting.language;
+        Ok(LiveContext {
+            file_engine: engine_for(&language),
+            ..ctx.clone()
+        })
+    };
     let mut out = Vec::new();
     for m in store.list_meetings()? {
         if !needs_recovery(store, &ctx.data_root, &m) {
             continue;
         }
         let r = match m.status {
-            MeetingStatus::Recording => recover_recording(ctx, m.id)?,
-            MeetingStatus::Processing => recover_processing(ctx, m.id)?,
+            MeetingStatus::Recording => recover_recording(&in_its_language(m.id)?, m.id)?,
+            MeetingStatus::Processing => recover_processing(&in_its_language(m.id)?, m.id)?,
             MeetingStatus::Done | MeetingStatus::Failed => {
                 match beside_flac(store, &ctx.data_root, m.id, m.status)? {
                     Some(r) => r,

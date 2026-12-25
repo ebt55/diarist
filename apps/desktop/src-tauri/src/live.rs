@@ -33,7 +33,8 @@ use std::time::{Duration, Instant};
 
 use diarist_core::audio::capture::{self, find_device, DeviceFlow, DeviceInfo as AudioDevice};
 use diarist_core::engine::{
-    batching_json, batching_text, NemoWsLiveEngine, ServeConfig, ServeStatus, ServeSupervisor,
+    batching_json, batching_text, Engine, NemoWsLiveEngine, ServeConfig, ServeStatus,
+    ServeSupervisor, Unavailable,
 };
 use diarist_core::gpu::{self, VramReading, VramSource};
 pub use diarist_core::live::LivePhase as Phase;
@@ -1389,7 +1390,8 @@ fn recover_meetings(app: &AppHandle) -> CmdResult<Vec<RecoveredItem>> {
             pending.len()
         )
     })?;
-    let recovered = live::recover(&ctx).map_err(|e| e.to_string())?;
+    let engine_for = |language: &str| recovery_engine(&paths, &*store, language);
+    let recovered = live::recover_with(&ctx, &engine_for).map_err(|e| e.to_string())?;
     let live = handle(app);
     let mut items = Vec::new();
     for r in recovered {
@@ -1415,6 +1417,28 @@ fn recover_meetings(app: &AppHandle) -> CmdResult<Vec<RecoveredItem>> {
     }
     emit_state(app);
     Ok(items)
+}
+
+/// The engine for the post-pass of a recovered meeting in `language`, as for
+/// a recording in it. When no installed model covers the language any more,
+/// one that refuses and names the model to install: the meeting then shows
+/// that, with Retry.
+fn recovery_engine(paths: &DataPaths, store: &dyn RunStore, language: &str) -> Arc<dyn Engine> {
+    let overrides = models::EngineOverrides::default();
+    match models::select_engine_for(paths, store, language, false, &overrides) {
+        Ok((built, _)) => {
+            let model = &built.selection.asr_file.display_name;
+            log::info!("recovery, language {language}: {model}");
+            built.engine
+        }
+        Err(e) => {
+            log::warn!("recovery, language {language}: {e}");
+            Arc::new(Unavailable(match e {
+                CoreError::Models(m) => m,
+                other => other.to_string(),
+            }))
+        }
+    }
 }
 
 /// What recovery did with a meeting, for the user.
@@ -1770,8 +1794,9 @@ pub async fn turn_off_echo_for_recording(app: AppHandle) -> CmdResult<bool> {
 #[cfg(test)]
 mod tests {
     use diarist_core::audio::capture::{CaptureStatus, PacketSource};
-    use diarist_core::engine::{Engine, EngineEvent, EngineInfo, FileJob};
-    use diarist_core::store::{SqliteStore, Store};
+    use diarist_core::engine::{EngineEvent, EngineInfo, FileJob};
+    use diarist_core::store::{ScannedModelFile, SqliteStore, Store};
+    use diarist_core::types::{ModelCapabilities, ModelSource};
 
     use super::*;
 
@@ -1860,6 +1885,75 @@ mod tests {
         fn cancel(&self, _: JobId) {}
         fn info(&self) -> EngineInfo {
             unimplemented!()
+        }
+    }
+
+    /// The English model selected and, with `multilingual`, Nemotron 3.5.
+    fn models_store(root: &std::path::Path, multilingual: bool) -> SqliteStore {
+        let file = |name: &str, role, languages: &[&str]| ScannedModelFile {
+            path: format!("models/{name}.gguf"),
+            role,
+            architecture: None,
+            display_name: name.into(),
+            quant: None,
+            size_bytes: 1,
+            sha256: None,
+            source: ModelSource::User,
+            capabilities: ModelCapabilities {
+                streaming: true,
+                languages: languages.iter().map(|l| (*l).to_owned()).collect(),
+                ..Default::default()
+            },
+            manifest_name: None,
+        };
+        let mut files = vec![
+            file("runtime", ModelRole::Engine, &[]),
+            file("diar", ModelRole::Diarizer, &[]),
+            file("english", ModelRole::Asr, &["en"]),
+        ];
+        if multilingual {
+            files.push(file("many", ModelRole::Asr, &["en", "de", "auto"]));
+        }
+        let store = SqliteStore::open(root.join("diarist.db")).unwrap();
+        store.sync_model_files(&files, 1).unwrap();
+        for (role, name) in [
+            (ModelRole::Engine, "runtime"),
+            (ModelRole::Diarizer, "diar"),
+            (ModelRole::Asr, "english"),
+        ] {
+            models::select(&store, role, name).unwrap();
+        }
+        store
+    }
+
+    #[test]
+    fn a_recovered_meeting_gets_a_model_for_its_language() {
+        for multilingual in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = models_store(dir.path(), multilingual);
+            let engine = |l: &str| recovery_engine(&DataPaths::at(dir.path()), &store, l);
+            // English, and a meeting without a language: the selected model.
+            for language in ["en", "en-US", ""] {
+                assert_eq!(engine(language).info().models["asr"], "english.gguf");
+            }
+            for language in ["de", "auto"] {
+                if multilingual {
+                    assert_eq!(engine(language).info().models["asr"], "many.gguf");
+                    continue;
+                }
+                // Nothing for it: refused, never the English model.
+                let refused = engine(language).transcribe_file(FileJob {
+                    job_id: JobId::new(),
+                    wav_path: dir.path().join("mic.wav"),
+                    diarize: true,
+                    language: language.into(),
+                    diar_preset: Default::default(),
+                });
+                let Err(CoreError::Models(why)) = refused else {
+                    panic!("{language} is not refused")
+                };
+                assert!(why.contains("needs Nemotron 3.5"), "{why}");
+            }
         }
     }
 

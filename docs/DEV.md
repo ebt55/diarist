@@ -535,7 +535,10 @@ At launch, before a recorder can start, `live::recover` finishes live
 meetings a crash left behind:
 
 - `recording`: WAV headers are repaired from the file lengths, the live run
-  is materialised and made current, and the post-pass is queued.
+  is materialised and made current, and the post-pass is queued, with the
+  model for the meeting's language, as when it was recorded. When none is
+  installed any more, the post-pass fails with the model to install, and
+  Retry runs it.
 - `processing` (the post-pass was queued or running) with both WAVs: the
   runs the interrupted post-pass wrote are deleted and it is queued again.
   A copy of the live run (Restore, a punctuation rebuild) that was current

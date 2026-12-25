@@ -79,7 +79,9 @@ pub mod views;
 
 pub use postpass::{run_post_pass, PostPassJob, PostPassReport};
 pub use power::{KeepAwake, PowerEvent, PowerNotifications};
-pub use recover::{needs_recovery, recover, RecoveredMeeting, RecoveryAction, PROMOTED_NOTE};
+pub use recover::{
+    needs_recovery, recover, recover_with, RecoveredMeeting, RecoveryAction, PROMOTED_NOTE,
+};
 pub use rerun::{
     rerun_check, rerun_post_pass, RerunAudio, RerunCheck, AUDIO_GONE, LEFTOVERS, NO_LIVE_RUN,
     RERUN_MARKER,
