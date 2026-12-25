@@ -560,6 +560,30 @@ The app log says what it did (`recovered meeting 3 (was processing):
 PostPassQueued; ...`). To try it, end the app from Task Manager while it
 records (or while it shows "Finalizing") and start it again.
 
+### A Stop that fails
+
+Stop writes to the database. When another program keeps it locked through
+all of Stop, Stop fails: both WAVs are complete, the meeting stays
+`recording` (or `processing`, with no post-pass queued). The app keeps such
+meetings in `live::FailedStops` (`live:state` `unfinished`; the list and the
+meeting say "not finished") and finishes them like crash recovery does, one
+at a time, with `live::recover_stopped`:
+
+- by itself, six times over about nine minutes (`RETRY_STOP_AFTER` in the
+  desktop's `live.rs`), and not while another recording runs;
+- on **Finish now** in the meeting (`finish_recording`), at any time. While
+  another recording runs, the post-pass waits in the paused queue;
+- at the next launch, like after a crash.
+
+Only a recorder that is gone leaves a `StopFailed`, and a try takes it, so
+no try can reach a meeting that is being recorded, nor one that another try
+has. Meanwhile the data folder cannot be moved. With the window hidden a
+Windows notification says that Stop failed, and later how it went.
+
+To try it with a scratch data root (`DIARIST_DATA_DIR`), hold the lock
+during a recording with `sqlite3 "<data folder>\diarist.db"` and `BEGIN
+IMMEDIATE;`, stop, then `ROLLBACK;`.
+
 ### Smoke run over DevTools
 
 A scratch data root whose `models` and `engine` are junctions to the repo

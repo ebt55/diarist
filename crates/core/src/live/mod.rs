@@ -63,8 +63,9 @@
 //! imports queued meanwhile, unless `post_pass_mode = on_issues` and nothing
 //! went wrong, in which case only the audio work runs and the live run
 //! stays. [`recover`] finishes meetings a crash left in `recording` or
-//! `processing`; [`rerun_post_pass`] queues a failed or cancelled post-pass
-//! again.
+//! `processing`; [`recover_stopped`] does so for one whose Stop failed, while
+//! the program goes on ([`FailedStops`]); [`rerun_post_pass`] queues a failed
+//! or cancelled post-pass again.
 
 pub mod echo_gate;
 pub mod postpass;
@@ -73,6 +74,7 @@ mod recover;
 mod rerun;
 mod restore;
 mod snapshot;
+mod unfinished;
 pub mod views;
 
 pub use postpass::{run_post_pass, PostPassJob, PostPassReport};
@@ -85,9 +87,11 @@ pub use rerun::{
 pub(crate) use restore::{check_idle, segment_options};
 pub use restore::{remove_restored_echo, restore_echo_dropped, EchoRestore};
 pub use snapshot::{snapshot, snapshot_except};
+pub use unfinished::{recover_stopped, Attempt, FailedStops, StopFailed};
 pub use views::{
     LiveLevels, LivePhase, LiveStateView, LiveStatusView, PostPassView, ServeView, StartRequest,
-    StopSummary, TextFinal, ToggleAction, ToggleVia, Toggled, WarningNote, STOP_CONFIRM_WINDOW_MS,
+    StopSummary, TextFinal, ToggleAction, ToggleVia, Toggled, UnfinishedView, WarningNote,
+    STOP_CONFIRM_WINDOW_MS,
 };
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1056,7 +1060,17 @@ impl Recorder {
     }
 
     /// Stops the recording, finishes the live run and submits the post-pass.
-    pub fn stop(mut self) -> Result<StopOutcome> {
+    /// When that fails, the audio is on the disk and nothing was queued:
+    /// [`recover_stopped`] finishes the meeting, or the next launch does.
+    pub fn stop(mut self) -> std::result::Result<StopOutcome, StopFailed> {
+        let meeting = self.meeting.id;
+        let out = self.finish();
+        // Its threads end here, before anybody can go on with the meeting.
+        drop(self);
+        out.map_err(|e| StopFailed::new(meeting, e))
+    }
+
+    fn finish(&mut self) -> Result<StopOutcome> {
         let store = Arc::clone(&self.ctx.store);
         let stop_qpc = qpc_now_100ns();
         // The queue resumes when this returns, however it returns: after the

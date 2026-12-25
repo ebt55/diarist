@@ -188,8 +188,9 @@ pub fn recover(ctx: &LiveContext) -> Result<Vec<RecoveredMeeting>> {
     Ok(out)
 }
 
-/// A meeting whose recorder died.
-fn recover_recording(ctx: &LiveContext, id: MeetingId) -> Result<RecoveredMeeting> {
+/// A meeting whose recorder died, or could not finish it at Stop
+/// ([`super::recover_stopped`]).
+pub(super) fn recover_recording(ctx: &LiveContext, id: MeetingId) -> Result<RecoveredMeeting> {
     let store: &dyn RunStore = &*ctx.store;
     let meeting = store.get_meeting(id)?.meeting;
     let folder = ctx.data_root.join("audio").join(&meeting.uid);
@@ -232,8 +233,9 @@ fn recover_recording(ctx: &LiveContext, id: MeetingId) -> Result<RecoveredMeetin
     Ok(r)
 }
 
-/// A meeting whose post-pass was queued or running.
-fn recover_processing(ctx: &LiveContext, id: MeetingId) -> Result<RecoveredMeeting> {
+/// A meeting whose post-pass was queued or running, or whose Stop failed
+/// before it queued one.
+pub(super) fn recover_processing(ctx: &LiveContext, id: MeetingId) -> Result<RecoveredMeeting> {
     let store: &dyn RunStore = &*ctx.store;
     if let Some(r) = beside_flac(store, &ctx.data_root, id, MeetingStatus::Processing)? {
         return Ok(r);

@@ -8,6 +8,8 @@ import { compileModule } from "svelte/compiler";
 import type { JobEvent } from "../src/lib/generated/JobEvent";
 import type { LivePhase } from "../src/lib/generated/LivePhase";
 import type { Toggled } from "../src/lib/generated/Toggled";
+import type { UnfinishedView } from "../src/lib/generated/UnfinishedView";
+import { gaveUpText } from "../src/lib/unfinished";
 
 // The stores use runes: compiled here as Vite does it for the app.
 plugin({
@@ -22,27 +24,35 @@ plugin({
 });
 
 const MEETING = 7;
-const STOP_FAILED = "Stopping failed: database is locked. The audio is saved; restart Diarist to finish the meeting.";
+const STOP_FAILED =
+  "Stopping failed: database is locked. The audio is saved. Diarist tries to finish the meeting in the background; " +
+  "if it cannot, open the meeting and choose Finish now.";
 
 /** What the backend does when it is asked to stop. */
 let stopRecording: () => Promise<unknown>;
+/** What it does on "Finish now". */
+let finishRecording: () => Promise<unknown>;
+/** How often the meeting list was asked for. */
+let listed = 0;
 
-const state = (phase: LivePhase, jobs: string[] = []) =>
-  emit("live:state", {
-    phase,
-    meeting_id: phase === "idle" ? null : MEETING,
-    run_id: null,
-    title: "Standup",
-    started_at: 0,
-    elapsed_ms: 0,
-    devices: {},
-    degraded: {},
-    warnings: [],
-    post_passes: jobs.map((job_id) => ({ job_id, meeting_id: MEETING, title: "Standup" })),
-    queue_paused: false,
-    echo_off: false,
-    error: null,
-  });
+const view = (phase: LivePhase, meeting: number | null, jobs: string[] = [], unfinished: UnfinishedView[] = []) => ({
+  phase,
+  meeting_id: meeting,
+  run_id: null,
+  title: "Standup",
+  started_at: 0,
+  elapsed_ms: 0,
+  devices: {},
+  degraded: {},
+  warnings: [],
+  post_passes: jobs.map((job_id) => ({ job_id, meeting_id: MEETING, title: "Standup" })),
+  unfinished,
+  queue_paused: false,
+  echo_off: false,
+  error: null,
+});
+const state = (phase: LivePhase, jobs: string[] = [], unfinished: UnfinishedView[] = []) =>
+  emit("live:state", view(phase, phase === "idle" ? null : MEETING, jobs, unfinished));
 const job = (e: JobEvent) => emit(`job:${e.type}`, e);
 const progress = (job_id: string) => job({ type: "progress", job_id, stage: "transcribing", done_ms: 1, total_ms: 2 });
 
@@ -61,13 +71,18 @@ async function stop(): Promise<void> {
   await stopped;
 }
 const lastToast = () => app.toasts.at(-1)?.message;
+const lastToastId = () => app.toasts.at(-1)?.id;
 
 beforeAll(async () => {
   (globalThis as { window?: unknown }).window ??= globalThis;
   mockIPC(
     (cmd) => {
       if (cmd === "stop_recording") return stopRecording();
-      if (cmd === "list_meetings") return [];
+      if (cmd === "finish_recording") return finishRecording();
+      if (cmd === "list_meetings") {
+        listed++;
+        return [];
+      }
       if (cmd === "ui_log") return null;
       throw new Error(`${cmd} is not mocked`);
     },
@@ -137,5 +152,61 @@ describe("a Stop that fails", () => {
     expect(lastToast()).toBe(STOP_FAILED);
     await emit("live:toggled", failed("failed", "no engine"));
     expect(lastToast()).toStartWith("Recording (Ctrl+Alt+R) did not start: no engine");
+  });
+});
+
+describe("a recording whose Stop failed", () => {
+  const left = (over: Partial<UnfinishedView> = {}): UnfinishedView => ({
+    meeting_id: MEETING,
+    title: "Standup",
+    error: "database is locked",
+    finishing: false,
+    retrying: true,
+    ...over,
+  });
+
+  test("is not finished until the backend says so, and the list is read again then", async () => {
+    await state("idle", [], [left()]);
+    expect(live.unfinishedOf(MEETING)?.retrying).toBe(true);
+    expect(live.unfinishedOf(MEETING + 1)).toBeNull();
+    const before = listed;
+    const told = lastToastId();
+    await state("idle", [], [left({ finishing: true })]);
+    expect(listed).toBe(before);
+    await state("idle", ["late"]);
+    expect(live.unfinishedOf(MEETING)).toBeNull();
+    expect(listed).toBe(before + 1);
+    // The post-pass tells how it went on, as after any Stop.
+    expect(lastToastId()).toBe(told);
+    expect(app.postPassOf(MEETING)?.job_id).toBe("late");
+  });
+
+  test("stays while another one records", async () => {
+    await emit("live:state", view("recording", MEETING + 1, [], [left()]));
+    expect(live.meetingId).toBe(MEETING + 1);
+    expect(live.unfinishedOf(MEETING)).not.toBeNull();
+    await state("idle");
+  });
+
+  test("is up to the user once the backend stops trying, which is told once", async () => {
+    await state("idle", [], [left()]);
+    await state("idle", [], [left({ retrying: false })]);
+    expect(lastToast()).toBe(gaveUpText(left()));
+    expect(app.toasts.at(-1)?.action?.label).toBe("Open");
+    const told = lastToastId();
+    await state("idle", [], [left({ retrying: false })]);
+    expect(lastToastId()).toBe(told);
+  });
+
+  test("is finished by hand, or says why not", async () => {
+    finishRecording = async () => {
+      throw "database is locked";
+    };
+    await live.finish(MEETING);
+    expect(lastToast()).toContain("still not finished (database is locked). The audio is saved");
+    finishRecording = async () => "The recording was saved (61 s); the transcript is being finalized.";
+    await live.finish(MEETING);
+    expect(lastToast()).toStartWith("The recording was saved (61 s)");
+    await state("idle");
   });
 });
