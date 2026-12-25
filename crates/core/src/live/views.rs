@@ -124,7 +124,10 @@ impl LiveLevels {
 pub enum ToggleAction {
     Started,
     Stopped,
+    /// The recording did not start.
     Failed,
+    /// The recording ended, but its meeting is not finished.
+    StopFailed,
     /// Stop was asked while the window is visible: the UI asks "Stop
     /// recording?" itself.
     ConfirmStop,
@@ -152,6 +155,8 @@ pub struct Toggled {
     pub action: ToggleAction,
     pub via: ToggleVia,
     pub meeting_id: Option<MeetingId>,
+    /// Why it failed, or what to tell the user after Stop
+    /// ([`StopSummary::message`]).
     pub message: Option<String>,
 }
 
@@ -182,6 +187,8 @@ pub struct StopSummary {
     /// False when `post_pass_mode = on_issues` kept the live run.
     pub transcribe: bool,
     pub issues: LiveIssues,
+    /// What to tell the user ([`super::StopOutcome::message`]).
+    pub message: String,
 }
 
 /// The live engine server for Diagnostics: the supervisor's state, uptime,

@@ -1,5 +1,8 @@
 """Analyses for the accuracy-lever spike (docs/research/12-accuracy-levers.md),
 over runs that run.py or nemo_direct.py already cached. Never touches the GPU.
+Every speed or VRAM figure here is therefore historic: table, compare, baseline
+and gaps-why name the runtimes and devices the runs were made on and when, and
+speeds are not pooled over runs of different ones.
 
   uv run python -I levers.py offsets --base nemotron35 --configs n35_rc_3,n35_rc_6 --sessions ami,aug2,sep5
   uv run python -I levers.py tags --configs nemotron35,n35_rc_3 --session aug14
@@ -76,6 +79,7 @@ from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import identity as I  # noqa: E402
 from common import EVAL_DIR, WORK, load_sessions, normalize_token, read_rttm, read_seglst  # noqa: E402
 
 RUNS = WORK / "runs"
@@ -134,13 +138,13 @@ def cmd_offsets(a) -> None:
     print("| Session | Config | Aligned words | Mean Δ start vs base, ms | Median, ms | p90 abs, ms | Flag |")
     print("|---|---|---|---|---|---|---|")
     for sid in sessions:
-        bpath = RUNS / a.base / sid / "engine.words.json"
+        bpath = I.current(RUNS / a.base / sid) / "engine.words.json"
         if not bpath.is_file():
             print(f"| {sid} | {a.base} | missing | | | | |")
             continue
         base = norm_seq(raw_words(bpath))
         for c in configs:
-            p = RUNS / c / sid / "engine.words.json"
+            p = I.current(RUNS / c / sid) / "engine.words.json"
             if not p.is_file():
                 print(f"| {sid} | {c} | missing | | | | |")
                 continue
@@ -153,7 +157,7 @@ def cmd_offsets(a) -> None:
         print("| Config | Aligned words | Mean Δ start, ms | Median, ms | p90 abs, ms |")
         print("|---|---|---|---|---|")
         for c in [a.base, *configs]:
-            p = RUNS / c / "ami" / "engine.words.json"
+            p = I.current(RUNS / c / "ami") / "engine.words.json"
             if p.is_file():
                 st = offset_stats(ref, norm_seq(raw_words(p)))
                 print(f"| {c} | {st['pairs']} | {st.get('mean_ms')} | {st.get('median_ms')} | {st.get('p90_abs_ms')} |")
@@ -204,7 +208,7 @@ def cmd_tags(a) -> None:
     print("| Config | Session | Words | Compared | Not covered by diarizer | Tag speakers | Diarizer speakers | Agreement % |")
     print("|---|---|---|---|---|---|---|---|")
     for c in [x.strip() for x in a.configs.split(",") if x.strip()]:
-        d = RUNS / c / a.session
+        d = I.current(RUNS / c / a.session)
         if not (d / "engine.words.json").is_file() or not (d / "diarizer.rttm").is_file():
             print(f"| {c} | {a.session} | missing | | | | | |")
             continue
@@ -221,7 +225,7 @@ def cmd_diff(a) -> None:
     print(f"| Session | Words {a.a} | Words {a.b} | Raw words differing (edit ops) | Identical | Speaker tags identical |")
     print("|---|---|---|---|---|---|")
     for sid in [x.strip() for x in a.sessions.split(",") if x.strip()]:
-        pa, pb = RUNS / a.a / sid / "engine.words.json", RUNS / a.b / sid / "engine.words.json"
+        pa, pb = (I.current(RUNS / c / sid) / "engine.words.json" for c in (a.a, a.b))
         if not (pa.is_file() and pb.is_file()):
             print(f"| {sid} | missing | | | | |")
             continue
@@ -282,6 +286,12 @@ def cmd_clip_score(a) -> None:
         print(f"| {p} | {len(ws)} | {100 * wer:.1f} | {100 * cp:.1f} |")
 
 
+def _made_with(configs: list[str], sids: list[str], runs: Path | None = None) -> None:
+    """Prints when and on what the stored runs behind a table were made."""
+    metas = {f"{c}/{sid}": I.read_run(I.current((runs or RUNS) / c / sid)) for c in configs for sid in sids}
+    print("", *I.stored_runs_note({k: m for k, m in metas.items() if m}), sep="\n")
+
+
 def _load(path: Path) -> dict | None:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -305,7 +315,7 @@ def cmd_table(a) -> None:
     head = ["Config", "ASR", "Engine args"]
     for sid in short:
         head += [f"{sid} cpWER", f"{sid} WDER", f"{sid} near"] if sid != "ami" else ["ami cpWER", "ami WDER near"]
-    head += ["Transcribe s (short set)", "x real time", f"{a.long} VRAM Δ MiB", f"{a.long} tag agreement %",
+    head += ["Transcribe s then (short set)", "x real time then", f"{a.long} VRAM Δ MiB then", f"{a.long} tag agreement %",
              f"{a.long} words", "Δ start vs R=1, median ms (short set)"]
     print("| " + " | ".join(head) + " |")
     print("|" + "---|" * len(head))
@@ -313,10 +323,11 @@ def cmd_table(a) -> None:
         cfg = configs.get(c, {})
         cells = [c, cfg.get("asr", "?"), " ".join(cfg.get("engine_args") or []) or "–"]
         asr_s = audio_s = 0.0
+        timed: list[dict] = []
         offs = []
         for sid in short:
-            m = _load(RUNS / c / sid / "metrics.json") or {}
-            r = _load(RUNS / c / sid / "run.json") or {}
+            d = I.current(RUNS / c / sid)
+            m, r = _load(d / "metrics.json") or {}, I.read_run(d) or {}
             if sid == "ami":
                 cells += [pc(m.get("cpwer")), pc(m.get("wder_near"))]
             else:
@@ -324,15 +335,17 @@ def cmd_table(a) -> None:
             if r.get("asr_wall_s"):
                 asr_s += r["asr_wall_s"]
                 audio_s += r.get("audio_s") or 0
+                timed.append(r)
             base = base_of.get(cfg.get("asr"))
-            bp, cp = RUNS / str(base) / sid / "engine.words.json", RUNS / c / sid / "engine.words.json"
+            bp, cp = I.current(RUNS / str(base) / sid) / "engine.words.json", d / "engine.words.json"
             if base and base != c and bp.is_file() and cp.is_file():
                 b, o = norm_seq(raw_words(bp)), norm_seq(raw_words(cp))
                 offs += [o[j][1] - b[i][1] for i, j in equal_pairs(b, o)]
-        cells += [f"{asr_s:.0f}" if asr_s else "–", f"{audio_s / asr_s:.0f}" if asr_s else "–"]
-        rl = _load(RUNS / c / a.long / "run.json") or {}
+        how = I.mix(timed)
+        cells += [f"{asr_s:.0f}", f"{audio_s / asr_s:.0f}"] if asr_s and not how else [f"runtimes {how}" if how else "–", "–"]
+        d = I.current(RUNS / c / a.long)
+        rl = _load(d / "run.json") or {}
         cells.append(str(rl.get("vram_asr_peak_delta_mib") or "–"))
-        d = RUNS / c / a.long
         if (d / "engine.words.json").is_file() and (d / "diarizer.rttm").is_file():
             st = tag_agreement(raw_words(d / "engine.words.json"), read_rttm(d / "diarizer.rttm"))
             cells += [f"{100 * st['agreement']:.1f}", str(st["words"])]
@@ -340,6 +353,7 @@ def cmd_table(a) -> None:
             cells += ["–", "–"]
         cells.append(f"{round(1000 * statistics.median(offs))}" if offs else ("0 (base)" if c in base_of.values() else "–"))
         print("| " + " | ".join(cells) + " |")
+    _made_with([x.strip() for x in a.configs.split(",") if x.strip()], [*short, a.long])
 
 
 def cmd_boost(a) -> None:
@@ -393,7 +407,7 @@ def cmd_fleurs_utts(a) -> None:
         with wave.open(str(root / "audio.wav")) as wv:
             audio = np.frombuffer(wv.readframes(wv.getnframes()), dtype=np.int16).astype(np.float32) / 32768
         for c in [x.strip() for x in a.configs.split(",") if x.strip()]:
-            d = RUNS / c / f"fleurs-{lang}-{a.mode}"
+            d = I.current(RUNS / c / f"fleurs-{lang}-{a.mode}")
             if not (d / "engine.words.json").is_file():
                 print(f"{lang} {c} {a.mode}: missing")
                 continue
@@ -430,7 +444,7 @@ def cmd_compare(a) -> None:
     print("|---|---|---|---|---|---|---|")
     for sid in sids:
         for c in configs:
-            m = _load(RUNS / c / sid / "metrics.json")
+            m = _load(I.current(RUNS / c / sid) / "metrics.json")
             if not m:
                 print(f"| {sessions[sid].label} | {c} | missing | | | | |")
                 continue
@@ -438,6 +452,7 @@ def cmd_compare(a) -> None:
                 f"| {sessions[sid].label} | {c} | {m['ref_speakers']} / {m['hyp_speakers']} | {pc(m.get('der_c025'))} | "
                 f"{pc(m.get('wder'))} | {pc(m.get('wder_near'))} | {pc(m.get('cpwer'))} |"
             )
+    _made_with(configs, sids)
 
 
 BASELINE_MODEL = {"nemotron-en": "EN", "nemotron-3.5": "3.5"}
@@ -446,9 +461,12 @@ BASELINE_MODEL = {"nemotron-en": "EN", "nemotron-3.5": "3.5"}
 def _pool(rows: list[dict]) -> dict:
     """Pooled metrics over (metrics.json, run.json) rows: error counts summed,
     WDER over all aligned pairs, DER weighted by scored reference speech,
-    speed over the rows with a clean timing only."""
+    speed over the rows with a clean timing only, and only when those ran on
+    one runtime and device."""
     s = lambda k: sum((m.get(k) or 0) for m, _, _ in rows)  # noqa: E731
     timed = [(m, r) for m, r, ok in rows if ok and r.get("asr_wall_s")]
+    if I.mix([r for _, r in timed]):
+        timed = []
     der_t = s("der_c025_total_s")
     return {
         "n": len(rows), "min": s("audio_s") / 60,
@@ -473,7 +491,7 @@ def cmd_baseline(a) -> None:
     its deletions, insertions and substitutions, WDER, DER c0.25, speaker-count
     error, gaps of 2 s and 5 s or more (metrics.py), minutes and times real
     time of the transcribe step (audio over run.json asr_wall_s, model load
-    included). --clean-timing names a JSON object {"<config>/<session>": bool};
+    included), as those runs were timed when they were made. --clean-timing names a JSON object {"<config>/<session>": bool};
     speed is then shown only where it is true."""
     import re
     import tomllib
@@ -497,8 +515,9 @@ def cmd_baseline(a) -> None:
         if s.group not in groups:
             continue
         for c in configs:
-            m, r = _load(RUNS / c / sid / "metrics.json"), _load(RUNS / c / sid / "run.json")
-            if m and r and r.get("status") == "ok":
+            d = I.current(RUNS / c / sid)
+            m, r = _load(d / "metrics.json"), I.read_run(d)
+            if m and r:
                 ok = clean.get(f"{c}/{sid}", False) if clean is not None else True
                 rows.append((s, c, m, r, ok))
     titles = {
@@ -508,7 +527,7 @@ def cmd_baseline(a) -> None:
         "pub-lang": "pub-lang: other languages, close and distant (AliMeeting zh, SUMM-RE fr, Indic DiarBench hi)",
     }
     head = ("| Session | Model | Min | cpWER | tcpWER | WER | del | ins | sub | WDER | DER c0.25 | Count err | "
-            "Gaps ≥ 2 s | Gaps ≥ 5 s | × real time |")
+            "Gaps ≥ 2 s | Gaps ≥ 5 s | × real time then |")
     for g in groups:
         rs = [x for x in rows if x[0].group == g]
         if not rs:
@@ -537,7 +556,7 @@ def cmd_baseline(a) -> None:
         pools.append(("all", rows))
     print("\n### Pooled\n")
     print("| Set | Model | Sessions | Min | cpWER | tcpWER | WER | del | ins | sub | WDER | DER c0.25 | "
-          "Sum of abs count err | Gaps ≥ 2 s | Gaps ≥ 5 s | × real time |")
+          "Sum of abs count err | Gaps ≥ 2 s | Gaps ≥ 5 s | × real time then |")
     print("|" + "---|" * 16)
     for name, prow in pools:
         for c in configs:
@@ -551,6 +570,7 @@ def cmd_baseline(a) -> None:
                 f"{q['w_del']} | {q['w_ins']} | {q['w_sub']} | {pc(q['wder'])} | {pc(q['der'])} | {q['abs_count']} | "
                 f"{q['gaps']} | {q['gaps_5s']} | {xrt} |"
             )
+    _made_with(configs, list(dict.fromkeys(s.id for s, *_ in rows)))
 
 
 GAP_GATE_GROUPS = ("tuning", "heldout", "control", "stress", "overlap")
@@ -637,7 +657,8 @@ def _gap_session(s, runs: Path, configs: list[str], levels_dir: Path) -> dict:
     import run as R
     from common import interpolate_words
 
-    metas = {c: json.loads((runs / c / s.id / "run.json").read_text(encoding="utf-8")) for c in configs}
+    dirs = {c: I.current(runs / c / s.id) for c in configs}
+    metas = {c: json.loads((d / "run.json").read_text(encoding="utf-8")) for c, d in dirs.items()}
     ref_segs, ref_rttm, _ = R.load_reference(s)
     meta0 = metas[configs[0]]
     duration = meta0.get("audio_s")
@@ -648,7 +669,7 @@ def _gap_session(s, runs: Path, configs: list[str], levels_dir: Path) -> dict:
     gaps: dict[str, list[dict]] = {}
     check: dict[str, bool] = {}
     for c in configs:
-        doc = json.loads((runs / c / s.id / "transcript.json").read_text(encoding="utf-8"))
+        doc = json.loads((dirs[c] / "transcript.json").read_text(encoding="utf-8"))
         _, words = M.hyp_from_export(doc, s.id)
         if region:
             lo, hi = region
@@ -657,7 +678,7 @@ def _gap_session(s, runs: Path, configs: list[str], levels_dir: Path) -> dict:
     t0, t1 = region or (0.0, duration or max([w.end for c in configs for w in hyp[c]] + [w.end for w in ref_w] + [0.0]))
     for c in configs:
         gaps[c] = M.word_gaps(ref_w, hyp[c], t0, t1)
-        mj = _load(runs / c / s.id / "metrics.json") or {}
+        mj = _load(dirs[c] / "metrics.json") or {}
         # None: a metrics.json from before metrics.py counted gaps (research/19
         # counted them with a scratch script), so there is nothing to compare.
         mine = (len(gaps[c]), sum(g["len"] >= M.GAP_LONG_S for g in gaps[c]))
@@ -757,7 +778,7 @@ def cmd_gaps_why(a) -> None:
     for sid, s in sessions.items():
         if groups and s.group not in groups:
             continue
-        if not all((runs / c / sid / "transcript.json").is_file() for c in configs):
+        if not all((I.current(runs / c / sid) / "transcript.json").is_file() for c in configs):
             continue
         recs.append(_gap_session(s, runs, configs, levels))
         print(f"[{sid}] done", file=sys.stderr)
@@ -779,6 +800,7 @@ def cmd_gaps_why(a) -> None:
         if g not in GAP_GATE_GROUPS:
             sets.append((g, [r for r in recs if r["group"] == g]))
     sets.append(("all", recs))
+    _made_with(configs, [sid for sid in sessions if any(r["session"] == sid for r in recs)], runs)
 
     def pct(n, d):
         return f"{100 * n / d:.0f}" if d else "–"
@@ -1325,7 +1347,7 @@ def _loops_eval(a) -> None:
         elif a.sessions.split(":")[0] == "present":
             prefix = a.sessions.partition(":")[2]
             sids = sorted(d.name for d in (runs / cfg).iterdir()
-                          if d.name.startswith(prefix) and (d / "engine.words.json").is_file()) \
+                          if d.name.startswith(prefix) and (I.current(d) / "engine.words.json").is_file()) \
                 if (runs / cfg).is_dir() else []
         else:
             sids = [x.strip() for x in a.sessions.split(",") if x.strip()]
@@ -1335,7 +1357,7 @@ def _loops_eval(a) -> None:
         total = LoopTally()
         groups: dict[str, LoopTally] = {}
         for sid in sids:
-            p = runs / cfg / sid / "engine.words.json"
+            p = I.current(runs / cfg / sid) / "engine.words.json"
             if not p.is_file():
                 continue
             words = engine_stream(p)

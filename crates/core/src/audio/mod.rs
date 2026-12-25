@@ -28,6 +28,7 @@ mod mf;
 pub mod mp4;
 pub mod peaks;
 pub mod pipeline;
+pub mod stall;
 pub mod wav;
 
 pub use decode::{

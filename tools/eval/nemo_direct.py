@@ -7,7 +7,9 @@ options that the app does not pass yet (`--pnc-model`, `--speech-context`, ...).
 
 Writes <out>/words.json (the runtime's JSON), <out>/stderr.txt and
 <out>/run.json (command line with paths reduced to placeholders, wall time,
-VRAM). --asr / --diar take a manifest name (manifests/models.json) or a GGUF
+VRAM, and the `identity` the run was made with: identity.py). Every call runs
+the runtime; nothing is reused. The device is the package's (cuda:0, vulkan:0
+or cpu). --asr / --diar take a manifest name (manifests/models.json) or a GGUF
 path. Engine and models folders: DIARIST_EVAL_ENGINE_DIR /
 DIARIST_EVAL_MODELS_DIR, as for run.py.
 """
@@ -15,6 +17,7 @@ DIARIST_EVAL_MODELS_DIR, as for run.py.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import os
 import re
@@ -26,6 +29,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import REPO  # noqa: E402
 import gpu  # noqa: E402
+import identity as I  # noqa: E402
 
 ENGINE_DIR = Path(
     os.environ.get(
@@ -67,11 +71,26 @@ def run(wav: Path, asr: str, out: Path, language: str | None, diarize: bool, dia
     cmd += ["--stream", "--endpointing"]
     if diarize:
         cmd += ["--diarize", "--diar-model", str(model_path(diar))]
-    cmd += ["--device", "cuda:0", "--json", "--output", str(out / "words.json"), "--force", *extra]
-    env = dict(os.environ)
-    sysroot = os.environ.get("SystemRoot", r"C:\Windows")
-    env["PATH"] = f"{ENGINE_DIR / 'bin'};{sysroot}\\System32;{sysroot}"
-    env["NEMO_SPEECH_MODEL_DIR"] = str(MODELS_DIR)
+    engines = json.loads((REPO / "manifests" / "engine.json").read_text(encoding="utf-8"))
+    runtime, device, unknown, info = I.runtime_identity(ENGINE_DIR, engines)
+    moved = I.flag_value(extra, "--device") or I.flag_value(extra, "--backend")
+    if moved:
+        device = {"device": moved, "adapter": None, "driver": None}
+        unknown["device.adapter"] = unknown["device.driver"] = "the device was set in the extra flags"
+    novram = I.vram_note(device, None if moved else runtime["backend"])
+    cmd += ["--device", device["device"], "--json", "--output", str(out / "words.json"), "--force", *extra]
+    env = I.runtime_env(ENGINE_DIR, MODELS_DIR)
+    identity = {
+        "version": I.VERSION,
+        "audio": {"sha256": I.audio_sha256(wav)},
+        "runtime": runtime,
+        "device": device,
+        "models": {role: {"name": name, "sha256": I.file_sha256(model_path(name))} if name else None
+                   for role, name in (("asr", asr), ("diarizer", diar if diarize else None))},
+        "settings": {"language": language, "engine_args": [I.with_content(a) for a in extra]},
+        "environment": I.environment(),
+        "unknown": unknown,
+    }
     gpu.wait_idle(idle_mib)
     t0 = time.perf_counter()
     with gpu.Sampler() as mon:
@@ -82,11 +101,17 @@ def run(wav: Path, asr: str, out: Path, language: str | None, diarize: bool, dia
         "cmd": "nemo-speech " + " ".join(placeholder(a) for a in cmd[1:]),
         "returncode": p.returncode,
         "wall_s": round(wall, 2),
-        "vram_base_mib": mon.base,
-        "vram_peak_delta_mib": mon.peak_delta(),
+        "vram_base_mib": None if novram else mon.base,
+        "vram_peak_delta_mib": None if novram else mon.peak_delta(),
+        "vram_not_measured": novram,
         "asr": asr,
         "language": language,
         "extra": extra,
+        "engine_version": info["version"],
+        "device": device["device"],
+        "identity": identity,
+        "identity_info": {"runtime": info},
+        "finished": dt.datetime.now().isoformat(timespec="seconds"),
     }
     if (out / "words.json").is_file() and p.returncode == 0:
         doc = json.loads((out / "words.json").read_text(encoding="utf-8"))

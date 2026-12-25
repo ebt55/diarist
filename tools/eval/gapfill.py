@@ -64,6 +64,11 @@ the loop collapse, punctuation and segmentation run as the app runs them;
 then `diarist-cli export --format json` and `--format rttm`, and a run.json
 with the sources' and the fused file's SHA-256. `run.py --metrics-only`
 scores it like any cached run (configs with `replay` never transcribe).
+A stored replay is used again only with the same `identity` (replay_identity:
+the fused words, the test binary, diarist-cli, the punctuation model, the
+settings); otherwise it is replayed again and the old one stays, as run.py's
+runs do. run.json names the runtime and device of the runs the words came from
+(`source_identity`, the primary's).
 
 Environment: DIARIST_EVAL_CLI (diarist-cli built from this tree),
 DIARIST_EVAL_MODELS_DIR (a models folder holding the punctuation entry),
@@ -75,6 +80,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import math
 import os
@@ -85,6 +91,7 @@ import tomllib
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import identity as I  # noqa: E402
 from common import EVAL_DIR, REPO, WORK, load_sessions, normalize_token, sha256_file  # noqa: E402
 
 SHRINK_S = 0.25
@@ -263,9 +270,11 @@ def fill(
 
 
 def _src(sources: dict[str, Path], name: str, sid: str) -> tuple[dict, dict, Path]:
-    d = sources[name] / sid
+    d = I.current(sources[name] / sid)
     words = d / "engine.words.json"
-    meta = json.loads((d / "run.json").read_text(encoding="utf-8"))
+    meta = I.read_run(d)
+    if meta is None:
+        raise SystemExit(f"{d} holds no finished run")
     return json.loads(words.read_text(encoding="utf-8")), meta, words
 
 
@@ -277,34 +286,59 @@ def oracle_reference(s, meta: dict) -> list[tuple[str, float]]:
     return [(w.word, (w.start + w.end) / 2) for w in interpolate_words(ref_segs, meta.get("language") or s.language)]
 
 
-def build(config: str, cfg: dict, s, sources: dict[str, Path]) -> tuple[Path, dict]:
-    """Writes runs/<config>/<session>/engine.words.json (the fused words, or
-    the primary's own words for a config without gap_fill) and returns its
-    path and the build record for run.json."""
-    import run as R
-
+def build(cfg: dict, s, sources: dict[str, Path]) -> tuple[bytes, dict]:
+    """The words JSON to replay (the fused words, or the primary's own words
+    for a config without gap_fill) and the build record for run.json."""
     prim_doc, prim_meta, prim_path = _src(sources, cfg["replay"], s.id)
     rec: dict = {"primary": {"model": cfg["replay"], "words": str(prim_path), "sha256": sha256_file(prim_path),
-                             "run_cli_sha256": prim_meta.get("cli_sha256"), "config": prim_meta.get("config")}}
+                             "run_cli_sha256": prim_meta.get("cli_sha256"), "config": prim_meta.get("config"),
+                             "runtime": I.runtime_label(prim_meta)}}
     gf = cfg.get("gap_fill")
     if gf:
         sec_doc, sec_meta, sec_path = _src(sources, gf["fill"], s.id)
         rec["fill"] = {"model": gf["fill"], "words": str(sec_path), "sha256": sha256_file(sec_path),
-                       "run_cli_sha256": sec_meta.get("cli_sha256"), "config": sec_meta.get("config")}
+                       "run_cli_sha256": sec_meta.get("cli_sha256"), "config": sec_meta.get("config"),
+                       "runtime": I.runtime_label(sec_meta)}
+        if how := I.mix([prim_meta, sec_meta]):
+            print(f"[{s.id}] warning: the runtimes or devices of the {cfg['replay']} and {gf['fill']} words are {how}: "
+                  f"{rec['primary']['runtime']}; {rec['fill']['runtime']}", file=sys.stderr)
         ref = oracle_reference(s, prim_meta) if gf.get("oracle") else None
         doc, report = fill(prim_doc, sec_doc, float(gf["g_s"]), oracle_ref=ref)
         rec["gap_fill_report"] = report
     else:
         doc = prim_doc
-    d = R.run_dir(config, s.id)
-    d.mkdir(parents=True, exist_ok=True)
-    out = d / "engine.words.json"
-    out.write_text(json.dumps(doc, ensure_ascii=False) + "\n", encoding="utf-8")
-    rec["words_sha256"] = sha256_file(out)
+    out = (json.dumps(doc, ensure_ascii=False) + "\n").encode()
+    rec["words_sha256"] = hashlib.sha256(out).hexdigest()
     rec["audio_s"] = prim_meta.get("audio_s")
     rec["source_meta"] = {k: prim_meta.get(k) for k in ("engine_version", "asr_file", "diarizer_file", "device",
-                                                         "right_context", "diar_preset", "language")}
+                                                         "right_context", "diar_preset", "language", "legacy")}
+    rec["source_identity"] = {"source_identity": prim_meta.get("identity"), "source_identity_info": prim_meta.get("identity_info"),
+                              "source_finished": prim_meta.get("source_finished") or prim_meta.get("finished")}
     return out, rec
+
+
+def replay_identity(config: str, cfg: dict, rec: dict, lang: str, binary: Path) -> dict:
+    """What decides a replay's stored transcript: the fused words and the build
+    that imports, punctuates and exports them. The runtimes the words came from
+    are in it too, so that a stored replay never names another one's."""
+    import run as R
+
+    punct, unknown = None, {}
+    if R.punctuation_of(cfg):
+        punct, unknown, _ = I.model_identity("punctuation", R.punctuation_model(cfg), R.MODELS_DIR, R.manifest("models"))
+    return {
+        "version": I.VERSION,
+        "words": {"sha256": rec["words_sha256"], **{k: rec[k]["runtime"] for k in ("primary", "fill") if k in rec}},
+        "test_bin": {"sha256": I.file_sha256(binary)},
+        "cli": {"sha256": I.file_sha256(R.CLI)},
+        "models": {"punctuation": punct},
+        "settings": {
+            "language": lang, "punctuation": R.punctuation_of(cfg), "collapse_loops": R.collapse_loops_of(cfg),
+            "replay": cfg["replay"], "gap_fill": cfg.get("gap_fill") or None,
+        },
+        "data_root": I.data_root_state(WORK / "data" / config),
+        "unknown": unknown,
+    }
 
 
 def test_binary() -> Path:
@@ -325,8 +359,7 @@ def prepare_root(config: str, cfg: dict) -> Path:
 
     data = WORK / "data" / config
     data.mkdir(parents=True, exist_ok=True)
-    if not (data / "diarist.db").is_file():
-        R.cli(data, "models", "scan")
+    R.cli(data, "models", "scan")  # every time, as run.py prepare_data_root
     if R.punctuation_of(cfg):
         R.cli(data, "models", "select", "punctuation", R.punctuation_model(cfg))
     R.set_setting(data, "transcript.punctuation", "auto" if R.punctuation_of(cfg) else "off")
@@ -348,12 +381,14 @@ def engine_info(data: Path, meeting_id: int) -> dict:
     return json.loads(row[0]) if row and row[0] else {}
 
 
-def replay(config: str, cfg: dict, s, words: Path, rec: dict, data: Path, binary: Path) -> dict:
+def replay(config: str, cfg: dict, s, doc: bytes, rec: dict, data: Path, binary: Path, identity: dict) -> dict:
     """Imports the words JSON through the file import (replay engine), exports
-    the meeting and writes run.json."""
+    the meeting into a new run folder and writes run.json there."""
     import run as R
 
-    d = R.run_dir(config, s.id)
+    d = I.new_run(R.session_dir(config, s.id))
+    words = d / "engine.words.json"
+    words.write_bytes(doc)
     env = {**os.environ, "DIARIST_PUNCT_CHECK_ROOT": str(data), "DIARIST_PUNCT_CHECK_WORDS": str(words)}
     p = subprocess.run(
         [str(binary), TEST_NAME, "--ignored", "--exact", "--nocapture", "--test-threads=1"],
@@ -394,14 +429,16 @@ def replay(config: str, cfg: dict, s, words: Path, rec: dict, data: Path, binary
         "words_sha256": rec["words_sha256"],
         "gap_fill_report": rec.get("gap_fill_report"),
         "test_bin": binary.name,
-        "test_bin_sha256": sha256_file(binary),
-        "cli_sha256": sha256_file(R.CLI),
+        "test_bin_sha256": identity["test_bin"]["sha256"],
+        "cli_sha256": identity["cli"]["sha256"],
+        "identity": identity,
+        **rec["source_identity"],
         "finished": dt.datetime.now().isoformat(timespec="seconds"),
         # No speed or VRAM: nothing was transcribed.
         "wall_s": None,
         "asr_wall_s": None,
     }
-    (d / "run.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    I.finish_run(d, meta)
     return meta
 
 
@@ -428,20 +465,21 @@ def cmd_run(a) -> None:
         lang = R.session_language(s, cfg)
         if not R.asr_covers(cfg, lang):
             continue
-        if not (sources[cfg["replay"]] / sid / "engine.words.json").is_file():
+        if not (I.current(sources[cfg["replay"]] / sid) / "engine.words.json").is_file():
             print(f"[{sid}] no cached words for {cfg['replay']}; skipped", file=sys.stderr)
             continue
-        words, rec = build(a.config, cfg, s, sources)
-        old = R.run_dir(a.config, sid) / "run.json"
-        if not a.force and old.is_file():
-            try:
-                prev = json.loads(old.read_text(encoding="utf-8"))
-            except ValueError:
-                prev = {}
-            if prev.get("status") == "ok" and prev.get("words_sha256") == rec["words_sha256"]:
-                print(f"[{sid}] {a.config}: replay cached", file=sys.stderr)
-                continue
-        meta = replay(a.config, cfg, s, words, rec, data, binary)
+        words, rec = build(cfg, s, sources)
+        identity = replay_identity(a.config, cfg, rec, rec["source_meta"].get("language") or cfg["language"], binary)
+        runs = [] if a.force else I.stored_runs(R.session_dir(a.config, sid))
+        differs = [I.diff(m.get("identity") or {}, identity) for m in runs]
+        if [] in differs:
+            I.select(runs[differs.index([])]["dir"])
+            print(f"[{sid}] {a.config}: replay cached", file=sys.stderr)
+            continue
+        if runs:
+            print(f"[{sid}] {a.config}: replaying again: " + (I.explain(differs[0]) if runs[0].get("identity") else
+                  "the stored replay does not record what it was made with"), file=sys.stderr)
+        meta = replay(a.config, cfg, s, words, rec, data, binary, identity)
         r = meta.get("gap_fill_report") or {}
         print(
             f"[{sid}] {a.config}: meeting {meta['meeting_id']}, {meta['stored_words']} words stored"
@@ -460,7 +498,7 @@ ENGLISH_PUBLIC = {"pub-meeting", "pub-far", "pub-phone"}
 
 def _metrics(config: str, sid: str) -> dict | None:
     try:
-        return json.loads((WORK / "runs" / config / sid / "metrics.json").read_text(encoding="utf-8"))
+        return json.loads((I.current(WORK / "runs" / config / sid) / "metrics.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
 
@@ -497,7 +535,8 @@ def _rows(config: str, sessions: dict, ids: list[str]) -> dict[str, dict]:
 
 def cmd_rule(a) -> None:
     """Prints the tables and the verdict of plan 18 section 3.3's rule. Reads
-    only metrics.json files; the bars are the plan's, quoted in the output."""
+    only metrics.json files, and run.json for the note on what the runs were
+    made with; the bars are the plan's, quoted in the output."""
     sessions = load_sessions(a.sessions_file)
     gate = [i for i, s in sessions.items() if s.group in GATE_GROUPS]
     allz = [i for i, s in sessions.items() if s.group in GATE_GROUPS | {"broad", "talks"}]
@@ -511,6 +550,12 @@ def cmd_rule(a) -> None:
         if missing:
             raise SystemExit(f"{config}: no metrics.json for {', '.join(missing)}")
         return rows
+
+    import run as R
+
+    runs = {f"{c}/{i}": I.read_run(R.run_dir(c, i)) for c in [base, *(x.partition("=")[0] for x in a.g_configs.split(","))]
+            for i in allz}
+    print(*I.stored_runs_note({k: m for k, m in runs.items() if m}), "", sep="\n")
 
     # Rule 1: G on the gate set only.
     b_gate = need(base, gate)

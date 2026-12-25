@@ -27,4 +27,17 @@ jumps: number,
 /**
  * Endpoint changes after the first open.
  */
-device_changes: number, };
+device_changes: number, 
+/**
+ * Stretches of speech-like sound that got little or no live text.
+ */
+stalled: number, 
+/**
+ * Channels whose session did not end cleanly at Stop: an error, no
+ * confirmed end, last words that were never final, or no open session.
+ */
+unfinished: number, 
+/**
+ * Times the store began to refuse a channel's live words.
+ */
+unsaved: number, };

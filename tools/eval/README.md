@@ -4,7 +4,8 @@ Dev-only evaluation harness (Phase 4, `docs/plans/05-phase4-eval-harness.md`). I
 
 | File | What it does |
 |---|---|
-| `run.py` | Converts audio, runs diarist-cli per session and config, caches the run, scores it, writes the report |
+| `run.py` | Converts audio, runs diarist-cli per session and config, stores the run with its identity, scores it, writes the report |
+| `identity.py` | What a run was made with (audio, runtime, diarist-cli, models, settings, environment, device), the comparison that decides whether a stored run may be used again, where runs are stored, and how reports describe them |
 | `metrics.py` | DER (collar 0.25 and 0), JER, speaker-count error, WDER (overall and near speaker changes), cpWER, tcpWER, DI-cpWER, ORC-WER. Definitions are in its docstring |
 | `zoom_vtt_to_ref.py` | Zoom `*.transcript.vtt` to reference SegLST (JSONL), RTTM and a label-to-speaker-id sidecar |
 | `ami_fetch.py` | AMI ES2002a WAV, RTTM and word-level manual annotation (downloads only what is missing) |
@@ -21,6 +22,7 @@ Dev-only evaluation harness (Phase 4, `docs/plans/05-phase4-eval-harness.md`). I
 | `sessions.example.toml` | Template for `sessions.toml` (gitignored, holds the private paths) |
 | `test_metrics.py` | Synthetic sanity checks for the metrics and for `levers.py loops` against the Rust rule (no GPU, no private data) |
 | `test_gapfill.py` | Synthetic checks of the gap fill (stretches, the 0.25 s margin, label mapping, the nearest-word fallback, the oracle) and of run.py's cache key for replayed configs |
+| `test_identity.py` | Synthetic checks of the stored runs with tiny fake packages, models and a stand-in for diarist-cli: every identity field, runs that were not what was asked for, interrupted and failed runs, runs from before identities, `--metrics-only`, and what the report says about speed and mixed runtimes (no GPU, no private data) |
 | `phase.py` | The phase control of docs/plans/18 section 3.5 from scored runs: deletions, gaps and AMI cpWER per offset against a base config, the band, and the new and gone gaps of 5 s or more |
 | `names.py` | Spike L (word boosting for names, docs/plans/18 section 3.6): `pick` ranks the owner's Zoom meetings by name errors of a cached run (counts only), `score` reads nemo_direct runs against the kill rule |
 
@@ -42,8 +44,8 @@ Dev-only evaluation harness (Phase 4, `docs/plans/05-phase4-eval-harness.md`). I
    mkdir -p tools/eval/.bin && cp target/release/diarist-cli.exe tools/eval/.bin/
    ```
 
-   The report records the binary's SHA-256.
-4. **Engine and models**: by default the repo's `engine\nemo-speech\nemo-speech-0.2.0-windows-x86_64-cuda` and `models\` (passed as `--engine-dir` / `--models-dir`). Override with `DIARIST_EVAL_ENGINE_DIR`, `DIARIST_EVAL_MODELS_DIR`, and `DIARIST_EVAL_CLI` for the binary.
+   Every run records the binary's SHA-256; a rebuilt binary makes the stored runs count as made by another build.
+4. **Engine and models**: by default the repo's `engine\nemo-speech\nemo-speech-0.2.0-windows-x86_64-cuda` and `models\` (passed as `--engine-dir` / `--models-dir`). Override with `DIARIST_EVAL_ENGINE_DIR`, `DIARIST_EVAL_MODELS_DIR`, and `DIARIST_EVAL_CLI` for the binary. `DIARIST_EVAL_ENGINE_DIR` names one runtime package (the folder with `bin\nemo-speech.exe`); its backend decides the device.
 5. **ffmpeg / ffprobe** on PATH (dev machine only; the app does not use them).
 6. `cp sessions.example.toml sessions.toml` and fill in the paths; then `uv run python -I ami_fetch.py`.
 
@@ -55,26 +57,57 @@ Run every script with `python -I` (isolated mode): they read downloaded data, an
 cd tools/eval
 uv run python -I run.py --config nemotron35 --sessions aug2,aug9,seplog,ami
 uv run python -I run.py --config nemotron35 --sessions all
-uv run python -I run.py --config nemotron35 --sessions all --metrics-only   # never touches the GPU
-uv run python -I run.py --config nemotron35 --sessions all --force          # re-transcribe
+uv run python -I run.py --config nemotron35 --sessions all --metrics-only   # never touches the GPU: rescores what is stored, labelled as such
+uv run python -I run.py --config nemotron35 --sessions all --force          # transcribe again; the stored runs are kept
 uv run python -I run.py --config nemotron35 --sessions all --no-diar-pass   # no standalone diarize pass: about half the GPU time
 uv run python -I fleurs_fetch.py                                            # FLEURS slices, once
 uv run python -I run.py --config nemotron35 --fleurs all                    # WER only, language tag given
 uv run python -I run.py --config nemotron35 --fleurs all --fleurs-language auto
 uv run python -I run.py --fleurs-report                                     # docs/eval/<date>-fleurs.md
 uv run python -I test_metrics.py
+uv run python -I test_identity.py
 ```
 
-Before each transcription run.py waits until the GPU holds no more than the idle desktop (`DIARIST_EVAL_GPU_IDLE_MIB`, default 1600 MiB), then samples `nvidia-smi` during the run: `run.json` records the peak VRAM delta of the transcribe step and of the standalone diarize pass, and the wall time of the transcribe step alone (`asr_wall_s`, from engine.log creation to the runtime's words JSON).
+Before each transcription run.py waits until the GPU holds no more than the idle desktop (`DIARIST_EVAL_GPU_IDLE_MIB`, default 1600 MiB), then samples `nvidia-smi` during the run: `run.json` records the peak VRAM delta of the transcribe step and of the standalone diarize pass, and the wall time of the transcribe step alone (`asr_wall_s`, from engine.log creation to the runtime's words JSON). nvidia-smi samples the first NVIDIA GPU; for a CPU run, or a Vulkan run on another adapter, the VRAM fields are null and `vram_not_measured` says why. Only the GPU is waited for: measure speed on a PC that is otherwise idle.
 
 Per session and config, run.py:
 
-1. converts the audio once to 16 kHz mono PCM WAV with ffmpeg (`.work/wav/<session>.wav`; a WAV that already is 16 kHz mono is used as is);
+1. converts the audio once to 16 kHz mono PCM WAV with ffmpeg (`.work/wav/<session>-<start of the source's SHA-256>.wav`; a WAV that already is 16 kHz mono is used as is);
 2. selects the config's ASR and diarizer in its own scratch data root (`.work/data/<config>`, SQLite DB plus audio) and runs `diarist-cli transcribe <wav> --language <lang> --rttm --format json --out ... [--engine-arg=<flag> ...]`;
-3. exports the transcript RTTM (`diarist-cli export --format rttm`) and copies the standalone diarizer RTTM that `--rttm` keeps and the runtime's own words JSON (`engine.words.json`), all under `.work/runs/<config>/<session>/` with a `run.json` (wall times, the transcribe step's alone as `asr_wall_s`, VRAM, engine version, engine args, binary hash, the `right_context`, `diar_preset` and `device` the CLI passed, `punctuation` and `collapse_loops` as the data root ran, the run's `loops` counts from `engine_info.loops`, and `diar_pass`, false with `--no-diar-pass`);
+3. exports the transcript RTTM (`diarist-cli export --format rttm`) and copies the standalone diarizer RTTM that `--rttm` keeps and the runtime's own words JSON (`engine.words.json`), all under `.work/runs/<config>/<session>/<run>/` with a `run.json` (wall times, the transcribe step's alone as `asr_wall_s`, VRAM, engine version, engine args, binary hash, the `identity` below, the `right_context`, `diar_preset` and `device` the CLI passed, `punctuation` and `collapse_loops` as the data root ran, the run's `loops` counts from `engine_info.loops`, and `diar_pass`, false with `--no-diar-pass`);
 4. scores against the reference and writes `metrics.json` there, then the report.
 
-A finished run is cached by (session, config) and is redone when the config's ASR, diarizer, language, engine args, `punctuation` or `collapse_loops` change (a run cached before the loop collapse existed counts as `collapse_loops = false`, so the shipped configs transcribe again once), so re-running only recomputes the metrics. `--no-diar-pass` does not enter the key: a run without the standalone pass is reused, and its report has no standalone-diarizer rows. Delete `.work/runs/<config>/<session>` (or pass `--force`) to transcribe again.
+### Stored runs
+
+A finished run is stored with its `identity`: what it was made with. A plain run uses a stored one again only when a transcription now would have the same identity; then only the metrics are recomputed. The identity holds:
+
+| Field | What it is |
+|---|---|
+| `audio` | SHA-256 of the samples of the 16 kHz WAV that is transcribed, the shift and the peak |
+| `runtime` | One SHA-256 over the .exe and .dll files in the package's `bin`, and its backend. The folder name, version and per-file hashes are in `identity_info`, which is not compared: a copy of the package elsewhere is the same runtime |
+| `cli` | SHA-256 of diarist-cli.exe. `manifests/models.json`, `engine.json` and `languages.json` are compiled into it |
+| `models` | SHA-256 of the ASR, diarizer and (when on) punctuation files, of a `.meet.json` beside them, and for punctuation of the tokenizer and the ONNX Runtime DLL |
+| `settings` | language, `engine_args`, `punctuation`, `collapse_loops`, diarization, the standalone diarize pass (a run that has it also serves `--no-diar-pass`) |
+| `data_root` | What someone changed in the config's scratch data root: engine settings in its database, copies of the manifests, `models.user.json`, `languages.user.json` |
+| `environment` | The `NEMO_SPEECH_*`, `GGML_*`, `CUDA_*`, `VK_*` and similar variables the runtime inherits (`NEMO_SPEECH_<CONFIG_KEY>` overrides any runtime setting) |
+| `device` | The `--device` the package's backend implies, the adapter behind it as the package's own `nemo-speech --json doctor` names it, and the driver version (from nvidia-smi, or from Windows for an adapter that is not NVIDIA's) |
+
+An `engine_args` item or variable that names a file or folder (`path` or `--flag=path`) is compared with that content too, but not with files named inside it. The log names every field that differs, for example `runtime.sha256: 1f0c... -> 9b2e...; device.device: cuda:0 -> vulkan:0`. After a run, run.py checks the command lines in engine.log and the device diarist-cli reports against the identity it started with. If another package, model or device ran, or a file changed meanwhile, it stops and stores nothing.
+
+A plain run stops before any transcription, with the reason, in two cases:
+
+- A field cannot be read now, for example because nvidia-smi or the doctor failed. Nothing can be compared then. Try again, or use `--force`; a run made without knowing a field is stored but never used again.
+- All it could compare with is a run from before run.json had an `identity`. It says how many sessions and minutes a transcription would take. `--metrics-only` scores the old runs, `--force` transcribes.
+
+Even a plain run that finds every session stored starts the package's doctor once, which initialises the backend for a second or two. So it touches the GPU: do not start it during a speed measurement. `--metrics-only` does not.
+
+Each run has its own folder and stays there; nothing is replaced or moved. It counts as finished when its `run.json` is there, which is written last; a folder without one is a failed or interrupted run, kept for a look. A session that fails is logged, the others go on, and the exit code is 1. After a failed or interrupted `--force`, run.py prints the command that does only the missing sessions.
+
+`levers.py`, `phase.py`, `gapfill.py` and `--metrics-only` read a session's current run: the one last made, or last reused by a plain run. Its name is in the session folder's `current.txt`; without that file it is the newest by the finish time in run.json. When a newer run is stored, a note says so. `--metrics-only --before 2026-12-24` scores the newest run finished before that date, for that command only. Runs from before identities are files directly in `.work/runs/<config>/<session>/`, the only place older checkouts of run.py read and write. Delete run folders by hand when the disk is needed; `.work/wav/<session>.wav` files without a hash in the name are from older checkouts and can be deleted too.
+
+`--metrics-only` takes whatever is stored and needs neither runtime, models nor audio; the report says that nothing was compared and which settings are not the config's any more.
+
+**Speed.** A report shows speed only for sessions transcribed for that report, by the same command (scoring after `--transcribe-only` finds stored runs). What a stored run took is in its run.json; `levers.py` and `--fleurs-report` show such times under a heading with "then". To measure speed, use `--force` on an idle PC. To compare two runtimes or backends, give each its own config (same settings, another name), so that `levers.py` can put them side by side. A report's Engine line comes from the runs. It says MIXED when two runs recorded different values, and "not all recorded, possibly different" when that cannot be told.
 
 Report naming: sessions appear under their `label` (docs/05 shorthand such as "Aug 2", "Sep 5"); tables hold numbers only.
 
@@ -96,7 +129,7 @@ Report naming: sessions appear under their `label` (docs/05 shorthand such as "A
 | `shipped_en_peak3` | nemotron-en | the input scaled to a peak of -3 dBFS (`audio_peak_dbfs`), loop collapse off; report only (the same note) |
 | `shipped_en_punct` | nemotron-en | `shipped_en` with `punctuation = true`: the data root runs with `transcript.punctuation = auto` and the manifest's punctuation model selected. Words, times and speakers are unchanged, so cpWER, tcpWER and WDER equal `shipped_en`'s; DER, JER and ORC-WER move because segments end at sentence ends (docs/eval/2026-10-26-punctuation.md section 12) |
 
-To add a config, add a table to `configs.toml` with `asr`, `diarizer` (manifest names from `manifests/models.json`), `language`, a `description` and optionally `engine_args`: a list of flags for `nemo-speech transcribe`, one item per argument (`["--asr.streaming.rnnt_right_context", "13"]`). They reach the transcribe step only, not the standalone diarize pass. Two more optional keys prepare the audio: `audio_shift_ms` (positive: that much leading digital silence; negative: that much trimmed from the start; the hypothesis times are moved back before scoring) and `audio_peak_dbfs` (one gain, so the file's largest sample sits at that level). The prepared WAV goes to `.work/wav/<session>.<variant>.wav`; both keys are in the cache key and `run.json` records them with the gain and both WAVs' SHA-256.
+To add a config, add a table to `configs.toml` with `asr`, `diarizer` (manifest names from `manifests/models.json`), `language`, a `description` and optionally `engine_args`: a list of flags for `nemo-speech transcribe`, one item per argument (`["--asr.streaming.rnnt_right_context", "13"]`). They reach the transcribe step only, not the standalone diarize pass. Two more optional keys prepare the audio: `audio_shift_ms` (positive: that much leading digital silence; negative: that much trimmed from the start; the hypothesis times are moved back before scoring) and `audio_peak_dbfs` (one gain, so the file's largest sample sits at that level). The prepared WAV goes to `.work/wav/<session>-<hash of the samples>.<variant>.wav`; both keys are in the identity and `run.json` records them with the gain and both WAVs' SHA-256.
 
 Punctuation is off in every config's data root (run.py writes `transcript.punctuation = off`), so the tables measure the speech model and the diarizer. `punctuation = true` turns it on for one config (`auto`, with the manifest's required punctuation model, or the one named by `punctuation_model`); the model must be in the models folder, else `models select punctuation` fails and the run stops. The beta.5 release check (docs/eval/2026-10-27-beta5-release.md) ran copies of `shipped_en` and `shipped_n35` with `punctuation = true`, the app's own default.
 
@@ -104,7 +137,7 @@ The repeated-token loop collapse (docs/plans/16 section 12.3) runs at the app's 
 
 ## Replayed configs (gap fill, no GPU)
 
-Configs with a `replay` key (`en_replay`, `n35_replay`, `en_fill_n35_g10`, `_g15`, `_g20`, `n35_fill_en_g*`, `en_fill_oracle_g*`; docs/plans/18 section 3.3) are never transcribed. `gapfill.py run` builds each session's words JSON from the cached runtime words of other configs: the `replay` model's own words, plus, with `gap_fill`, the second model's words in the first model's stretches of at least `g_s` seconds without a word. It then imports that JSON through the app's file import, with the loop collapse and punctuation at the app's defaults, into `.work/data/<config>`, exports it, and writes run.json with every input's SHA-256. `run.py --metrics-only` scores it like any cached run; without `--metrics-only` run.py refuses a replay config. `gapfill.py rule` applies the plan's decision rule to the scored configs. The import runs in the ignored test `punct::onnx::tests::cli_check_root` of diarist-core, so it needs that test binary (`cargo test --release --locked -p diarist-core --lib --no-run`) and a diarist-cli from the same tree. The punctuation entry's files must sit in `DIARIST_EVAL_MODELS_DIR`.
+Configs with a `replay` key (`en_replay`, `n35_replay`, `en_fill_n35_g10`, `_g15`, `_g20`, `n35_fill_en_g*`, `en_fill_oracle_g*`; docs/plans/18 section 3.3) are never transcribed. `gapfill.py run` builds each session's words JSON from the cached runtime words of other configs: the `replay` model's own words, plus, with `gap_fill`, the second model's words in the first model's stretches of at least `g_s` seconds without a word. It then imports that JSON through the app's file import, with the loop collapse and punctuation at the app's defaults, into `.work/data/<config>`, exports it, and writes run.json with every input's SHA-256. A stored replay is used again only when the words, the test binary, diarist-cli, the punctuation model and the settings are the same. `run.py --metrics-only` scores it like any cached run; without `--metrics-only` run.py refuses a replay config. `gapfill.py rule` applies the plan's decision rule to the scored configs. The import runs in the ignored test `punct::onnx::tests::cli_check_root` of diarist-core, so it needs that test binary (`cargo test --release --locked -p diarist-core --lib --no-run`) and a diarist-cli from the same tree. The punctuation entry's files must sit in `DIARIST_EVAL_MODELS_DIR`.
 
 ```sh
 uv run python -I gapfill.py --sessions-file <sessions.toml> run --config en_fill_n35_g20 --sessions all     --source en=<runs>/rs_en_shipped --source n35=<runs>/rs_n35_shipped

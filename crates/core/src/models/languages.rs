@@ -431,6 +431,13 @@ pub fn unknown_token_output<'a>(words: impl IntoIterator<Item = &'a str>) -> boo
     unknown > other
 }
 
+/// Whether `word` says something: more than punctuation and not mostly
+/// unknown-token markers.
+pub fn is_text(word: &str) -> bool {
+    let (unknown, other) = token_counts(word);
+    other > unknown
+}
+
 /// The job language that asks the model to detect the language (costs
 /// about a second of the first utterance, docs/04 section 6). Never the
 /// default.
@@ -859,6 +866,11 @@ mod tests {
         assert!(!unknown_token_output(["<unk>", "Guten", "Morgen,"]));
         assert!(!unknown_token_output(["unknown", "unkempt", "chunk"]));
         assert!(!unknown_token_output(["नमस्ते", "दोस्तों", "<unk>"]));
+        // One word at a time.
+        assert!(is_text("hello") && is_text("Morgen,") && is_text("नमस्ते") && is_text("7"));
+        for not in ["", " ", "...", "<unk>", "unk", "<unk><unk>e<unk>"] {
+            assert!(!is_text(not), "{not:?}");
+        }
         assert!(!unknown_token_output(Vec::<&str>::new()));
         assert!(UNKNOWN_TOKENS_NOTICE.starts_with("The model could not transcribe this language"));
     }

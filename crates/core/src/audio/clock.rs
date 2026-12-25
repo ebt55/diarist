@@ -86,7 +86,7 @@ impl ClockMap {
             sxy += x * y;
         }
         let den = n * sxx - sx * sx;
-        (den.abs() > f64::EPSILON).then(|| (n * sxy - sx * sy) / den)
+        (den.abs() > f64::EPSILON).then_some((n * sxy - sx * sy) / den)
     }
 
     /// Clock drift of the channel against QPC in parts per million

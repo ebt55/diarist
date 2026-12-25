@@ -98,7 +98,7 @@ The setup screen detects your GPU and preselects the package; you can change it.
 | Your GPU | Package | Status |
 |---|---|---|
 | NVIDIA with a driver new enough for CUDA 13 (R580 or newer is the estimate; 610.88 *measured* working) | CUDA | *Measured* on an RTX 3080 10 GB; kernels for Turing, Ampere, Ada and Blackwell |
-| AMD or Intel, or an older NVIDIA driver | Vulkan (19 MB) | *Measured* on an RTX 3080 only (AMD and Intel untested): 25 to 28 times real time for files; live works |
+| AMD or Intel, or an older NVIDIA driver | Vulkan (19 MB) | *Measured* on an RTX 3080 only (AMD and Intel untested): 25 to 28 times real time for files. Live text works with microphone and system audio together only after 0.1.0-beta.7 ([known issue](docs/KNOWN-ISSUES.md)) |
 | No usable GPU | CPU (6 MB) | *Measured* 5 times real time on a 12-core Ryzen 9 5900X (an hour in about 12 minutes); live not recommended |
 
 ### How much GPU memory
