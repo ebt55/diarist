@@ -448,7 +448,7 @@ diarist-cli record --seconds 60 --mic "CABLE Output" --loopback "Speakers (Hyper
   the recorder's current gate decisions (`Recorder::echo_hidden`), so a
   reloaded view shows what `live:words` showed.
 - The meeting details read the current run's `engine_info.echo`: "Echo
-  detected (coupling 0.72, 3 ms): N far-end words removed from "me"" with
+  detected (coupling 0.72, 3 ms): N echoed words removed from "me"" with
   Restore, and "Echo cancellation on" when `aec` is set.
   `restore_echo_dropped(run_id)` (the meeting's current run) builds a new
   run of the same kind from the run's words plus its `echo_dropped` as
