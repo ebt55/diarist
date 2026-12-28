@@ -154,6 +154,9 @@ impl SqliteStore {
             None => None,
         };
         migrate(&mut conn)?;
+        // A transaction that reads first and then writes would not wait for
+        // another program that writes, but fail at once.
+        conn.set_transaction_behavior(TransactionBehavior::Immediate);
         Ok(Self {
             conn: Mutex::new(conn),
             path,
@@ -1743,6 +1746,50 @@ mod tests {
     use crate::store::corrections::{check_accounts, EditRow};
     use crate::store::{NewSegment, NewSpeaker, NewWord, NotShown, Operation};
     use crate::types::{AudioFormat, EditState, ReassignTarget, Source, TrackChannel};
+
+    /// Another program writes at the same moment: every write waits for it.
+    #[test]
+    fn a_write_waits_for_another_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("diarist.db");
+        let s = SqliteStore::open(&path).unwrap();
+        let m = meeting(&s, "Waits").id;
+        let live = s.create_run(m, RunKind::Live, serde_json::json!({}));
+        let live = live.unwrap().id;
+        let file = s.create_run(m, RunKind::File, serde_json::json!({}));
+        let file = file.unwrap().id;
+        let opts = SegmentOptions::default();
+        let writes: [(&str, &dyn Fn() -> StoreResult<()>); 9] = [
+            ("a speaker", &|| {
+                s.live_speaker(live, Channel::Mic, "me").map(drop)
+            }),
+            ("the live run", &|| s.materialise_live_run(live, &opts)),
+            ("a transcript", &|| {
+                s.insert_transcript(file, &transcript(&["one two"]))
+            }),
+            ("anchors", &|| s.add_clock_anchors(&[])),
+            ("models", &|| s.sync_model_files(&[], 0).map(drop)),
+            ("a switch", &|| s.set_current_run(m, file)),
+            ("a new meeting", &|| {
+                meeting(&s, "Other");
+                Ok(())
+            }),
+            ("no run", &|| s.delete_run(live)),
+            ("no meeting", &|| s.delete_meeting(m)),
+        ];
+        for (what, write) in writes {
+            let other = Connection::open(&path).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let done = std::thread::scope(|t| {
+                t.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(150));
+                    other.execute_batch("ROLLBACK").unwrap();
+                });
+                write()
+            });
+            assert_eq!(done, Ok(()), "{what}");
+        }
+    }
 
     fn meeting(store: &SqliteStore, title: &str) -> Meeting {
         store

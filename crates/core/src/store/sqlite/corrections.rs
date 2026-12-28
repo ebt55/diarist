@@ -73,7 +73,7 @@ impl SqliteStore {
         f: impl FnOnce(&mut dyn CorrectionBackend) -> StoreResult<T>,
     ) -> StoreResult<T> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         f(&mut TxBackend(&tx))
     }
 }
