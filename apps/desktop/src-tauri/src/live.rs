@@ -349,7 +349,7 @@ impl LiveState {
         lock(&self.post_passes)
             .values()
             .any(|p| p.meeting_id == Some(meeting))
-            .then_some("A post-pass for this meeting is already queued.")
+            .then_some("This meeting is already being finalized.")
     }
 
     /// Stops the live server (before a data-folder move; it starts again
@@ -2174,7 +2174,7 @@ mod tests {
         assert_eq!(live.rerun_blocker(MeetingId(7)), None);
         live.register_post_pass(&JobId("post-pass".into()), Some(MeetingId(7)), "");
         let why = live.rerun_blocker(MeetingId(7)).unwrap();
-        assert!(why.contains("already queued"), "{why}");
+        assert!(why.contains("already being finalized"), "{why}");
     }
 
     #[test]

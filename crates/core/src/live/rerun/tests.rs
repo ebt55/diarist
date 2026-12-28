@@ -1405,7 +1405,7 @@ fn a_run_again_needs_the_live_run_and_the_audio() {
         .set_meeting_status(f.meeting, MeetingStatus::Processing)
         .unwrap();
     let check = rerun_check(&*f.store, &f.root, f.meeting).unwrap();
-    assert!(check.blocked.unwrap().contains("already queued"));
+    assert!(check.blocked.unwrap().contains("already being finalized"));
     let import = f
         .store
         .create_meeting(NewMeeting {

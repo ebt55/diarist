@@ -72,8 +72,8 @@ use crate::types::{
 use crate::views::MeetingSummary;
 
 /// The note a promoted live run gets in its `engine_info` (key `recovery`).
-pub const PROMOTED_NOTE: &str = "The post-pass was interrupted and the recorded audio is gone, \
-     so the live transcript is the final one.";
+pub const PROMOTED_NOTE: &str = "Processing after Stop was interrupted and the recorded audio is \
+     gone, so the live transcript is the final one.";
 
 /// What [`recover`] did with one meeting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -597,7 +597,7 @@ fn beside_flac(
                     "playback.flac is not in the meeting's folder ({}) or not registered, and an \
                      interrupted Process again left the files it decoded from it there. Nothing \
                      was deleted. Put playback.flac back and restart Diarist; if it is lost, \
-                     Retry runs the post-pass from the two WAVs (copies of it, once both are \
+                     Retry makes the final transcript from the two WAVs (copies of it, once both are \
                      there) and stores them again.",
                     folder.display()
                 ),
@@ -701,7 +701,7 @@ fn finish_beside_flac(
     let mut copies = vec![mic.clone(), lb.clone()];
     if wavs != [None, None] {
         if let Err(e) = store.flush() {
-            stuck.push(format!("the WAVs ({e})"));
+            stuck.push(format!("mic.wav and loopback.wav ({e})"));
             copies.clear();
         }
     }

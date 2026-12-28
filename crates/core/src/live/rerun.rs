@@ -61,13 +61,13 @@ pub const NO_LIVE_RUN: &str = "This meeting has no live transcript to replace. P
 
 /// Why a meeting without audio cannot run again.
 pub const AUDIO_GONE: &str = "The recorded audio is gone (neither the two recorded channels nor \
-     playback.flac are in the meeting's folder), so the post-pass cannot run again. The \
+     playback.flac are in the meeting's folder), so this meeting cannot be processed again. The \
      transcript stays as it is.";
 
 /// Why a run from the FLAC does not start while files of an earlier one
 /// are beside it (followed by their names).
 pub const LEFTOVERS: &str = "Audio files are already beside this meeting's recording; finish or \
-     clear them first. Restarting Diarist finishes an interrupted post-pass and deletes them \
+     clear them first. Restarting Diarist finishes what was interrupted and deletes them \
      once they are copies of playback.flac; it leaves any it cannot match, for you to move out \
      of the meeting's folder. The transcript stays as it is.";
 
@@ -324,7 +324,7 @@ fn ready(
 ) -> std::result::Result<(RunId, RerunAudio), StoreError> {
     if m.source != Source::Live {
         return Err(StoreError::Invalid(
-            "Only live recordings have a post-pass.".into(),
+            "Only live recordings can be processed again.".into(),
         ));
     }
     match m.status {
@@ -335,7 +335,7 @@ fn ready(
         }
         MeetingStatus::Processing => {
             return Err(StoreError::Conflict(
-                "A post-pass for this meeting is already queued or running.".into(),
+                "This meeting is already being finalized.".into(),
             ))
         }
         MeetingStatus::Done | MeetingStatus::Failed => {}
@@ -502,8 +502,8 @@ pub(super) fn decode_wavs(
     let (flac, mic, lb) = (job.flac(), job.mic_wav(), job.loopback_wav());
     let track = playback_flac(store, &job.data_root, job.meeting, &flac)?.ok_or_else(|| {
         StoreError::Invalid(
-            "The stored audio (playback.flac) is not there any more, so the post-pass cannot \
-             run again. The transcript stays as it is."
+            "The stored audio (playback.flac) is not there any more, so this meeting cannot be \
+             processed again. The transcript stays as it is."
                 .into(),
         )
     })?;

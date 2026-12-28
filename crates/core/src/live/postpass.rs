@@ -1680,7 +1680,7 @@ pub fn run_post_pass(
             );
             left.push(format!(
                 "The transcript is final, but its audio could not be stored as playback.flac \
-                 ({e}). The recorded WAVs are kept and can be played; the next start tries again."
+                 ({e}). The recorded audio is kept and can be played; the next start tries again."
             ));
             (0, 0)
         }
