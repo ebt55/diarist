@@ -179,7 +179,7 @@ Each person of a meeting has one `speaker_identities` row. `speakers` rows in di
 | Place here | for `unplaced` only. The same is done at the chosen place as by hand, as the newest correction, and the old one is closed as `placed`. A text goes over the selected words, or between two words if none is selected, and grows over typed words as typing does. A move takes the chosen line. A split stands before the chosen word; at the start of a line only its move is made. A join takes the chosen line and the next one. The new correction knows the readings and the persons the old one knew. Splits that wait inside the words are made again before the same word, with their moves, each with its own `rev`; joins there are closed. Refused, and nothing changes: a deletion that would leave the line blank, a split at the start of a line without a move, a join without a next line |
 | Discard | for `unplaced` only. The whole passage or action is closed, after a confirmation |
 
-Closing a passage also closes the older passages it covers. Moves, splits and joins stay. Only splits and joins that wait inside the closed words, not on screen, go with them, with their whole action; the confirmation names them.
+Closing a passage also closes the older passages it covers. Moves, splits and joins stay, with two exceptions, each closed with its whole action: splits and joins that wait inside the closed words, not on screen, and moves of typed words only, once none of these words is left. The confirmation names them.
 
 Leaving an item is always possible; it stays listed after a restart and is mentioned when exporting. Exports show what the screen shows. The JSON export marks typed words and adds the model's reading.
 
