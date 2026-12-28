@@ -563,7 +563,8 @@ impl<'a> Screen<'a> {
     pub fn restore(&self, line: usize) -> Result<Effects, Refused> {
         let at = self.view.shown.get(line);
         let tops = at.into_iter().flat_map(|&at| self.view.passages_in(at));
-        self.close(self.with_passages(tops.collect()), ClosedBy::Restore)
+        let rows = self.with_moves(self.with_passages(tops.collect()));
+        self.close(rows, ClosedBy::Restore)
     }
 
     /// Every row of these passages, and of the older passages they cover, or
@@ -594,6 +595,28 @@ impl<'a> Screen<'a> {
             && r.made
                 .cut()
                 .is_some_and(|p| of_it(p.before) || of_it(p.word))
+    }
+
+    /// These rows, and the moves of typed words only that have none left once
+    /// they are closed. Nothing can bring the words back, so such a move would
+    /// wait for good. All that was done with it in one command goes with it.
+    fn with_moves(&self, mut rows: BTreeSet<RowId>) -> BTreeSet<RowId> {
+        let active = |id: &RowId| self.rows.get(id).is_some_and(|r| r.closed.is_none());
+        rows.retain(active);
+        let goes = |r: &&Row| {
+            let (Change::Move(m), Place::Move(made)) = (&r.change, &r.made) else {
+                return false;
+            };
+            let mut typed = m.typed.iter().filter_map(|n| n.row());
+            made.lo == made.hi
+                && typed.clone().any(|id| rows.contains(&id))
+                && typed.all(|id| rows.contains(&id) || !active(&id))
+        };
+        let moves = self.rows.values().filter(goes);
+        let actions: BTreeSet<RowId> = moves.map(|r| r.action).collect();
+        let with = self.rows.values().filter(|r| actions.contains(&r.action));
+        rows.extend(with.map(|r| r.id));
+        rows
     }
 
     fn close(&self, rows: BTreeSet<RowId>, why: ClosedBy) -> Result<Effects, Refused> {
@@ -710,7 +733,7 @@ impl<'a> Screen<'a> {
     /// Closes the whole passage or action.
     fn drop_row(&self, r: &Row, why: ClosedBy) -> Result<Effects, Refused> {
         let rows = if r.text().is_some() {
-            self.with_passages(BTreeSet::from([r.id]))
+            self.with_moves(self.with_passages(BTreeSet::from([r.id])))
         } else {
             let rows = self.rows.values().filter(|x| x.action == r.action);
             rows.map(|x| x.id).collect()

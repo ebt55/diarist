@@ -2195,6 +2195,56 @@ fn review_says_what_a_decision_closes_with_it() {
     });
 }
 
+/// Nothing brings its words back, so it would stay in Review for good.
+#[test]
+fn a_move_of_typed_words_only_goes_with_them() {
+    both(|mut d| {
+        let before = d.screen.plain();
+        for in_one in [true, false] {
+            let to = MoveTarget::Speaker(d.speaker("spk_0"));
+            d.apply(d.edit("juliet", "hotel india oh so there"));
+            if in_one {
+                d.apply(d.split("so", Some(to)));
+            } else {
+                d.apply(d.split("so", None));
+                d.apply(d.give("so", to));
+            }
+            assert_eq!(d.texts()[3], "Speaker 1: so there");
+            assert_eq!(d.apply(d.restore("so")).review, 0);
+            assert_eq!(d.review(), []);
+            assert_eq!(d.screen.plain(), before);
+        }
+    });
+}
+
+/// It holds a word of the model as well.
+#[test]
+fn a_move_that_has_a_word_left_stays() {
+    both(|mut d| {
+        let to = MoveTarget::Speaker(d.speaker("spk_0"));
+        d.apply(d.edit("juliet", "hotel india so kilo"));
+        d.apply(d.split("so", Some(to)));
+        assert_eq!(d.texts()[3], "Speaker 1: so kilo");
+        assert_eq!(d.apply(d.restore("so")).review, 0);
+        let lines = ["Speaker 2: hotel india", "Speaker 1: juliet kilo"];
+        assert_eq!(d.texts()[2..4], lines);
+    });
+}
+
+#[test]
+fn a_discarded_text_takes_the_move_of_its_words_along() {
+    both(|mut d| {
+        let to = MoveTarget::Speaker(d.speaker("spk_0"));
+        d.apply(d.edit("juliet", "hotel india oh so there"));
+        d.apply(d.split("so", None));
+        d.apply(d.give("so", to));
+        d.hear(&NOTHING_LIKE_IT);
+        let edit = d.review()[0].edit;
+        assert_eq!(d.apply(Correction::Discard { edit }).review, 0);
+        assert_eq!(d.review(), []);
+    });
+}
+
 // ---- the lines in the stores -----------------------------------------------------
 
 /// The ranges are those before the call: no line is moved twice, whichever is
