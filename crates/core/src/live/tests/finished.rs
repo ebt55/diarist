@@ -670,6 +670,14 @@ fn a_transcript_that_still_cannot_be_shown_is_left_alone() {
             assert_eq!(db.pending_run(m.m).unwrap(), new);
             assert_eq!((m.shown(), m.status()), (m.live, MeetingStatus::Done));
         }
+        // The same if the meeting could not be marked as done either.
+        db.set_meeting_status(m.m, MeetingStatus::Processing)
+            .unwrap();
+        let done = recover(&m.ctx(Arc::clone(&refusing))).unwrap();
+        let note = done[0].note.as_deref();
+        assert!(note.unwrap().contains("could not be shown"));
+        assert_eq!(db.pending_run(m.m).unwrap(), new);
+        assert_eq!((m.shown(), m.status()), (m.live, MeetingStatus::Done));
         assert!(finish_waiting(&m.ctx(refusing), m.m).unwrap().is_none());
         assert_eq!(m.says.jobs(), 2);
         m.start();

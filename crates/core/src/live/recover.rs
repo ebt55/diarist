@@ -39,9 +39,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::postpass::{
-    finished_run, is_finished, is_shown, live_run_is_spent, show_finished, NOT_SHOWN,
-};
+use super::postpass::{finished_run, is_shown, live_run_is_spent, show_finished, NOT_SHOWN};
 use super::rerun::{
     discard_unfinished_post_passes, flac_holds, playback_flac, read_marker, NotHeld, RerunMarker,
     RERUN_MARKER,
@@ -59,7 +57,7 @@ use crate::settings;
 use crate::store::{RunStore, StoreError};
 use crate::transcript::SegmentOptions;
 use crate::types::{
-    AudioTrack, JobId, Meeting, MeetingId, MeetingStatus, RunId, RunStatus, Source,
+    AudioTrack, JobId, Meeting, MeetingId, MeetingStatus, RunId, RunStatus, Source, TranscriptRun,
 };
 use crate::views::MeetingSummary;
 
@@ -195,15 +193,8 @@ const WAVS: [&str; 2] = ["mic.wav", "loopback.wav"];
 /// Whether `meeting` has a transcription that waits to be shown, or one that
 /// could not even be marked as done.
 fn waits(store: &dyn RunStore, meeting: MeetingId) -> Result<bool> {
-    if store.pending_run(meeting)?.is_some() {
-        return Ok(true);
-    }
-    for run in store.list_runs(meeting)? {
-        if run.status == RunStatus::Running && is_finished(store, &run)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let is_open = |run: TranscriptRun| run.status == RunStatus::Running;
+    Ok(store.pending_run(meeting)?.is_some() || finished_run(store, meeting)?.is_some_and(is_open))
 }
 
 /// Finishes every live meeting a crash left in `recording` or `processing`,
@@ -639,9 +630,10 @@ fn finish_beside_flac(
             store.delete_audio_track(t.id)?;
         }
     }
-    if let Some(run) = finished_run(store, id)? {
-        show_finished(store, id, &run)?;
-    }
+    let waits = match finished_run(store, id)? {
+        Some(run) => !show_finished(store, id, &run)?,
+        None => false,
+    };
     let is_shown = store.get_meeting(id)?.current_run.is_some();
     // Any that was cut short, that of the run from the FLAC among them.
     let live = live_run_of(&store.list_runs(id)?).map(|r| r.id);
@@ -659,12 +651,17 @@ fn finish_beside_flac(
         (MeetingStatus::Failed, RecoveryAction::Failed)
     };
     store.set_meeting_status(id, status)?;
-    let note = (!stuck.is_empty()).then(|| {
-        format!(
+    let mut notes = Vec::new();
+    if waits {
+        notes.push(NOT_SHOWN.to_owned());
+    }
+    if !stuck.is_empty() {
+        notes.push(format!(
             "Could not delete {}; the next start tries again.",
             stuck.join(", ")
-        )
-    });
+        ));
+    }
+    let note = (!notes.is_empty()).then(|| notes.join(" "));
     log::info!(
         "recovery: meeting {id} keeps its playback.flac and its current run; the files beside it went{}",
         note.as_deref().map(|n| format!(" ({n})")).unwrap_or_default()
