@@ -21,6 +21,7 @@ import {
 import { Queue } from "./corrector";
 import type { MeetingId } from "./generated/MeetingId";
 import { unsavedDrafts, type Draft, type Drafts } from "./lineDraft";
+import { live } from "./live.svelte";
 import { app } from "./state.svelte";
 
 const NONE: Drafts = [];
@@ -173,7 +174,9 @@ class DraftState {
     await Promise.race([saves, new Promise((done) => setTimeout(done, 2_000))]);
     const texts = this.#texts();
     if (texts.length === 0) return true;
-    const closes = await app.confirm({ ...closeDialog(this.#said(texts)), danger: true, cancelFirst: true });
+    // Quit in the tray ends it without a word otherwise.
+    const recording = live.active && live.meetingId !== null ? this.#title(live.meetingId) : null;
+    const closes = await app.confirm({ ...closeDialog(this.#said(texts), recording), danger: true, cancelFirst: true });
     // Then Enter saves, as the question says: first in the meeting on screen.
     const here = texts.filter((d) => d.meetingId === app.openId);
     const first = here.find((d) => d.open) ?? here[0] ?? texts[0]!;

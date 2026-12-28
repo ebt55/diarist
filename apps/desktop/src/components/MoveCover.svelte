@@ -8,6 +8,9 @@
   import { formatBytes } from "../lib/format";
   import { app } from "../lib/state.svelte";
 
+  /** A moment to read that everything is copied. */
+  const RESTART_AFTER = 900;
+
   let dialog: HTMLDialogElement | undefined = $state();
   const copied = $derived(app.moving === "done" ? null : app.moving);
   const percent = $derived(copied?.total_bytes ? Math.floor((copied.done_bytes / copied.total_bytes) * 100) : 0);
@@ -19,8 +22,18 @@
     return () => void tick().then(() => from?.focus());
   });
   $effect(() => {
-    if (!copied) dialog?.querySelector("button")?.focus();
+    if (copied) return;
+    dialog?.querySelector("button")?.focus();
+    const timer = setTimeout(restart, RESTART_AFTER);
+    return () => clearTimeout(timer);
   });
+
+  /** Why it did not restart. Said here: a message would be behind this, out of reach. */
+  let failed = $state<string | null>(null);
+  async function restart() {
+    failed = null;
+    await api.restartApp().catch((e: unknown) => (failed = errorText(e)));
+  }
 
   function onkeydowncapture(e: KeyboardEvent) {
     // The question about a text that is not saved is on top of this.
@@ -52,15 +65,15 @@
     <p class="count">{formatBytes(copied.done_bytes)} of {formatBytes(copied.total_bytes)}</p>
   {:else}
     <h2 id="move-title">Everything is in the new folder</h2>
-    <p id="move-text">Diarist restarts now and goes on from there.</p>
+    <p id="move-text" class:error={failed !== null} aria-live="assertive">
+      {#if failed === null}
+        Diarist restarts now and goes on from there.
+      {:else}
+        Could not restart ({failed}). Choose Quit on Diarist's icon in the notification area, then start it again.
+      {/if}
+    </p>
     <div class="buttons">
-      <button
-        type="button"
-        class="btn btn-primary"
-        onclick={() =>
-          api.restartApp().catch((e) => app.error(`Could not restart (${errorText(e)}); quit Diarist and start it again`))}
-        >Restart now</button
-      >
+      <button type="button" class="btn btn-primary" onclick={restart}>Restart now</button>
     </div>
   {/if}
 </dialog>
@@ -85,6 +98,9 @@
   p {
     margin: 0 0 14px;
     color: var(--fg-muted);
+  }
+  p.error {
+    color: var(--danger);
   }
   .bar {
     height: 6px;

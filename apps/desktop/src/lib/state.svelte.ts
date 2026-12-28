@@ -17,7 +17,7 @@ import type { PostPassView } from "./generated/PostPassView";
 import type { RerunAudio } from "./generated/RerunAudio";
 import { inMeeting } from "./correctionText";
 import { notShownText } from "./notShown";
-import { againEndText } from "./processAgain";
+import { againEndText, shownWord } from "./processAgain";
 import { gaveUpText, notYetText } from "./unfinished";
 import type { SegmentId } from "./generated/SegmentId";
 import type { Settings } from "./generated/Settings";
@@ -446,11 +446,7 @@ class AppState {
     if (this.#endedJobs.has(jobId)) return;
     if (again) this.#againJobs.set(jobId, again);
     this.#upsertJob(jobId, { kind: "postpass", meetingId, name: title || "Recording" });
-    if (this.postPassErrors.has(meetingId)) {
-      const next = new Map(this.postPassErrors);
-      next.delete(meetingId);
-      this.postPassErrors = next;
-    }
+    this.#noteFailure(meetingId, null);
   }
 
   // ---- Import jobs ---------------------------------------------------------
@@ -577,10 +573,11 @@ class AppState {
     return (await api.pendingRun(id).catch(() => null)) !== null;
   }
 
-  /** Keeps why a job for meeting `id` failed, for the meeting's banner (this session). */
-  #noteFailure(id: MeetingId, message: string): void {
+  /** Keeps why a job for meeting `id` failed, for the meeting's banner (this session). Null: the last one did not fail. */
+  #noteFailure(id: MeetingId, message: string | null): void {
     const next = new Map(this.postPassErrors);
-    next.set(id, message);
+    if (message === null) next.delete(id);
+    else next.set(id, message);
     this.postPassErrors = next;
   }
 
@@ -593,7 +590,7 @@ class AppState {
   async #postPassEnded(e: JobEvent, meetingId: MeetingId | null, title: string, again: RerunAudio | null = null): Promise<void> {
     const refreshed = this.refreshMeetings();
     const id = e.type === "done" ? e.meeting_id : (meetingId ?? ("meeting_id" in e ? e.meeting_id : null));
-    if (e.type === "error" && id !== null) this.#noteFailure(id, e.message);
+    if (id !== null) this.#noteFailure(id, e.type === "error" ? e.message : null);
     const open = id !== null && this.openId === id && this.route === "library";
     const openAction = !open && id !== null ? { label: "Open", run: () => this.open(id), meetingId: id } : undefined;
     if (e.type === "done" && e.note) {
@@ -623,22 +620,27 @@ class AppState {
       if (!open && id !== null) {
         this.toast("success", `"${title}" is final`, { label: "Open", run: () => this.open(id), meetingId: id });
       }
-    } else if (e.type === "cancelled") {
-      this.toast("info", `Post-pass of "${title}" cancelled; the live transcript stays`);
+      return;
+    }
+    if (e.type === "progress") return;
+    const shown = id === null ? null : await api.getMeeting(id).catch(() => null);
+    const stays = `the ${shownWord(shown?.current_run?.kind)} transcript stays`;
+    if (e.type === "cancelled") {
+      this.toast("info", `Finalizing "${title}" was cancelled; ${stays}`);
     } else if (e.type === "error" && e.message === UNKNOWN_TOKENS_NOTICE) {
       // The meeting's banner says it too, with Retry (the WAVs stay).
       void api.log("warn", `post-pass of ${title}: ${e.message}`);
       if (!open) {
-        this.toast("error", `"${title}": ${e.message} The live transcript stays.`, {
+        this.toast("error", `"${title}": ${e.message} T${stays.slice(1)}.`, {
           label: id !== null ? "Open" : "Show log",
           run: () => (id !== null ? this.open(id) : (this.route = "diagnostics")),
           meetingId: id ?? undefined,
         });
       }
-    } else if (e.type === "error") {
+    } else {
       void api.log("error", `post-pass of ${title} failed: ${e.message}`);
       if (!open) {
-        this.toast("error", `Finalizing "${title}" failed; the live transcript stays`, {
+        this.toast("error", `Finalizing "${title}" failed; ${stays}`, {
           label: id !== null ? "Open" : "Show log",
           run: () => (id !== null ? this.open(id) : (this.route = "diagnostics")),
           meetingId: id ?? undefined,

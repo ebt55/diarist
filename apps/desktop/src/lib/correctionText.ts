@@ -228,17 +228,22 @@ export function unsavedText(texts: readonly UnsavedText[], then: "update" | "mov
   return `${what} you typed in ${placesOf(texts)} ${are} not saved yet. ${how}. ${next}`;
 }
 
-/** The question before Diarist closes with these texts unsaved, at least one. */
-export function closeDialog(texts: readonly UnsavedText[]): { title: string; message: string; confirmLabel: string } {
+/** The question before Diarist closes with these texts unsaved, at least one. `recording`: the title of the one that runs. */
+export function closeDialog(
+  texts: readonly UnsavedText[],
+  recording: string | null = null,
+): { title: string; message: string; confirmLabel: string } {
   const what = texts.length === 1 ? "The text you typed in" : "The texts you typed in";
   const lost = texts.length === 1 ? "is not saved yet and will be lost" : "are not saved yet and will be lost";
   const orphans = texts.filter((t) => !t.hasLine).length;
   let how = "To save, choose Cancel, then press Enter in the line.";
   if (orphans === texts.length) how = `To keep ${orphans === 1 ? "it" : "them"}, choose Cancel, then copy the text.`;
   else if (orphans > 0) how += " Where the line is gone, copy the text.";
+  const ends =
+    recording === null ? "" : `The recording "${titleOf(recording)}" ends, too; Diarist finishes it at its next start. `;
   return {
     title: "Close without saving?",
-    message: `${what} ${placesOf(texts)} ${lost}. ${how}`,
+    message: `${what} ${placesOf(texts)} ${lost}. ${ends}${how}`,
     confirmLabel: "Close Diarist",
   };
 }

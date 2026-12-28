@@ -214,7 +214,7 @@
         {#each st.recovered as r (r.meeting_id)}
           <li>
             <button type="button" class="link" onclick={() => app.open(r.meeting_id)}>{r.title || "Untitled meeting"}</button>
-            (interrupted {r.was}): {r.action}
+            (interrupted while {r.was === "recording" ? "recording" : "finalizing"}): {r.action}
           </li>
         {/each}
         {#if st.recovery_error}<li class="error">Crash recovery could not run: {st.recovery_error}</li>{/if}

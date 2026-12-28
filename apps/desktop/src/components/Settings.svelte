@@ -352,7 +352,6 @@
       const r = await api.moveDataRoot(picked);
       app.moving = "done";
       app.toast("success", `Copied ${plural(Number(r.files), "file")} (${formatBytes(Number(r.bytes))}). Restarting…`);
-      setTimeout(() => void api.restartApp(), 900);
     } catch (e) {
       app.moving = null;
       app.error(`The data folder was not moved (${errorText(e)}). Nothing changed, so you can try again`);
@@ -366,7 +365,7 @@
       title: "Delete old audio now?",
       message:
         `The audio of ${plural(plan.meetings.length, "meeting")} older than ${plural(plan.days, "day")} ` +
-        `(${formatBytes(plan.bytes)}) is deleted. Transcripts stay. These meetings can no longer be played or re-run.`,
+        `(${formatBytes(plan.bytes)}) is deleted. Transcripts stay. These meetings can no longer be played or processed again.`,
       confirmLabel: "Delete audio",
       danger: true,
     });
@@ -634,10 +633,10 @@
         <span>days</span>
       </div>
       <p class="help">
-        0 keeps audio forever, the default. With a limit, a meeting's recording (FLAC and WAV files) is deleted after
-        that many days. Its transcript stays. Diarist asks before the first deletion, and the library warns
-        {plural(retention?.heads_up_days ?? 3, "day")} before each one. Pinned meetings keep their audio. Re-running
-        the post-pass or the speaker detection needs the audio.
+        0 keeps audio forever, the default. With a limit, a meeting's audio is deleted after that many days. Its
+        transcript stays. Diarist asks before the first deletion, and the library warns
+        {plural(retention?.heads_up_days ?? 3, "day")} before each one. Pinned meetings keep their audio. Process again
+        needs the audio.
       </p>
       {#if reclaim && reclaim.files > 0}
         <p class="help row">
@@ -793,7 +792,7 @@
       <span><strong>The mic hears a room with several people</strong>: find speakers on the mic channel too (the default in the start sheet)</span>
     </label>
     <fieldset class="field">
-      <legend class="label">Post-pass after a live recording</legend>
+      <legend class="label">Final transcript after a recording</legend>
       <label class="radio block">
         <input
           type="radio"
@@ -801,7 +800,7 @@
           checked={(app.settings.post_pass_mode ?? SETTING_DEFAULTS.post_pass_mode) === "always"}
           onchange={() => app.setSetting("post_pass_mode", "always")}
         />
-        <span><strong>Always</strong> re-run the models over the recorded channels when you stop (default)</span>
+        <span><strong>Always</strong> transcribe the recorded audio again when you stop (default)</span>
       </label>
       <label class="radio block">
         <input
@@ -816,8 +815,8 @@
         >
       </label>
       <p class="help">
-        Only on issues keeps the live transcript, which uses the lower-latency setting; Always re-transcribes with the
-        file settings.
+        Only on issues keeps the live transcript, which was made with a shorter delay; Always transcribes with the
+        settings for files.
       </p>
     </fieldset>
     <label class="radio block">
@@ -826,7 +825,7 @@
         checked={boolSetting("keep_live_runs")}
         onchange={(e) => app.setSetting("keep_live_runs", (e.currentTarget as HTMLInputElement).checked ? "true" : "false")}
       />
-      <span><strong>Keep the live transcript</strong> next to the final one after the post-pass (for comparison)</span>
+      <span><strong>Keep the live transcript</strong> next to the final one (to compare them, and for Process again)</span>
     </label>
     {#each CAPTURE_TOGGLES as t (t.key)}
       <label class="radio block">
@@ -875,7 +874,7 @@
       </details>
     </fieldset>
     <p class="help">
-      Recordings are kept as lossless FLAC (about 90 MB per hour). Keep audio for, above, sets how long. Transcripts
+      Recordings are kept as lossless audio (about 90 MB per hour). Keep audio for, above, sets how long. Transcripts
       always stay. Capture changes apply to the next recording.
     </p>
   </section>

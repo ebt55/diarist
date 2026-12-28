@@ -112,6 +112,15 @@ describe("what is said about corrections", () => {
     expect(ends(one!, orphan!)).toContain("press Enter in the line. Where the line is gone, copy the text.");
   });
 
+  test("closing while recording: the recording ends as well", () => {
+    const one = { title: "Weekly sync", startMs: 0, hasLine: true };
+    expect(closeDialog([one], "Standup").message).toContain(
+      `will be lost. The recording "Standup" ends, too; Diarist finishes it at its next start. To save, choose`,
+    );
+    expect(closeDialog([one], "").message).toContain(`The recording "Untitled meeting" ends, too`);
+    expect(closeDialog([one], null).message).not.toContain("recording");
+  });
+
   test("an update or a move that waits for a text names the meeting and what to do", () => {
     const one = { title: "Weekly sync", startMs: 62_000, hasLine: true };
     expect(unsavedText([one], "update")).toBe(

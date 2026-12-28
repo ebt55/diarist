@@ -20,7 +20,7 @@ interface MockSpeaker {
 interface MockMeeting {
   id: number; title: string; source: "live" | "file"; status: string; run: number | null; pending: number | null; rev: number;
   lines: MockLine[]; speakers: MockSpeaker[]; undo: { lines: MockLine[]; label: string; rev: number } | null; review: Args[]; names: Args[];
-  unwritten?: boolean;
+  unwritten?: boolean; kind?: "live";
 }
 
 const COLORS = ["#2f6fb7", "#c2571a", "#2e8540", "#8a3fa0", "#b0317a"];
@@ -390,7 +390,7 @@ function renew(m: MockMeeting, run: number, isGuess = false) {
   m.lines = m.lines.map(again);
   if (m.undo) m.undo = { ...m.undo, lines: m.undo.lines.map(again) };
   m.review = m.review.map((x) => ({ ...x, line: known.get(x.line) ?? null }));
-  Object.assign(m, { run, rev: m.rev + 1, status: "done", pending: null });
+  Object.assign(m, { run, rev: m.rev + 1, status: "done", pending: null, kind: undefined });
 }
 
 // ---- commands --------------------------------------------------------------------------
@@ -420,7 +420,7 @@ const COMMANDS: Record<string, (a: Args) => unknown> = {
   list_meetings: () => meetings.map(summary),
   get_meeting: ({ id }) => {
     const m = find(id);
-    const run = { id: m.run, meeting_id: id, kind: "post_pass", engine_info: {}, started_at: DAY, finished_at: DAY, status: "done" };
+    const run = { id: m.run, meeting_id: id, kind: m.kind ?? "post_pass", engine_info: {}, started_at: DAY, finished_at: DAY, status: "done" };
     const more = { language: "en", retention: null, updated_at: DAY };
     return { meeting: { ...summary(m), ...more }, current_run: m.run === null ? null : run, speakers: speakerViews(m) };
   },
@@ -518,8 +518,9 @@ for (const cmd of ["crash_notice", "recommended_downloads_notice", "ui_log", "re
 
 const REPORT = { recovered: [], recovery_done: true, recovery_error: null, moved_from: null, move_kept: [], legacy_root: null, autostart: false };
 
-/** Settings asks for these, whenever it opens. It says that they fail, and nothing here needs them. */
-const OF_SETTINGS = ["recommended_downloads", "list_audio_devices", "engine_status", "punctuation_status", "get_autostart"];
+/** Settings and Diagnostics ask for these, whenever they open. They say that they fail, and nothing here needs them. */
+const NOT_NEEDED = ["recommended_downloads", "list_audio_devices", "engine_status", "punctuation_status", "get_autostart",
+  "health_check", "last_engine_stderr", "read_log_tail", "crash_reports"];
 
 export const mock = {
   id: (title: string) => meetings.find((m) => m.title === title)!.id,
@@ -556,6 +557,15 @@ export const mock = {
     if (live.post_passes.length > 0) await setLive({ post_passes: [] });
     await emit("job:done", { type: "done", job_id: "job", meeting_id: id, note });
   },
+  /** It is cancelled, or fails with `message`: the transcript that is shown stays. */
+  async jobEnds(title: string, message: string | null = null) {
+    const m = find(mock.id(title));
+    m.status = "failed";
+    await setLive({ post_passes: [] });
+    const end = { job_id: "job", meeting_id: m.id };
+    if (message === null) await emit("job:cancelled", { type: "cancelled", ...end });
+    else await emit("job:error", { type: "error", ...end, message });
+  },
   /** What it made cannot be stored. Diarist tries again (`left_unfinished`), which is told before this end, or after it. */
   async jobFails(title: string, message: string, { isLate = false, retrying = true } = {}) {
     const error = { type: "error", job_id: "job", meeting_id: mock.id(title), message };
@@ -581,10 +591,10 @@ export const mock = {
     await setLive({ phase: "idle", unfinished: [left] });
   },
   /** The recovery at launch is over (`finish_recovery`). Those that failed are only in the live state. */
-  launched: (recovered: string[]) =>
+  launched: (recovered: string[], was: "recording" | "post-pass" = "recording") =>
     emit("app:startup", {
       ...REPORT,
-      recovered: recovered.map((title) => ({ meeting_id: mock.id(title), title, was: "recording", action: "", error: null })),
+      recovered: recovered.map((title) => ({ meeting_id: mock.id(title), title, was, action: "The transcript is being finalized.", error: null })),
     }),
   /** A later try works: the lines are there, and the post-pass is queued (`recover_recording`). */
   async finished(title: string) {
@@ -593,6 +603,8 @@ export const mock = {
     live.unfinished = [];
     await queue(m);
   },
+  /** Its live transcript is shown. */
+  live: (title: string) => void (find(mock.id(title)).kind = "live"),
   /** Its lines are not written yet. */
   unwritten: (title: string) => void (find(mock.id(title)).unwritten = true),
   emit,
@@ -606,7 +618,7 @@ export async function answer(cmd: string, args: Args): Promise<unknown> {
   if (mock.fail[name]) throw mock.fail[name];
   const run = COMMANDS[cmd];
   if (!run) {
-    if (!OF_SETTINGS.includes(cmd)) mock.unknown.push(cmd);
+    if (!NOT_NEEDED.includes(cmd)) mock.unknown.push(cmd);
     throw `not in the invented backend: ${cmd}`;
   }
   // As over IPC: the page never gets the backend's own objects.

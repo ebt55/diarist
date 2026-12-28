@@ -5,6 +5,12 @@
 // even with the meeting open; from the WAVs a failed job marks the meeting
 // failed and its banner says it.
 import type { RerunAudio } from "./generated/RerunAudio";
+import type { RunKind } from "./generated/RunKind";
+
+/** For "the ... transcript stays": what is on screen when a job fails or is cancelled. */
+export function shownWord(run: RunKind | undefined): "live" | "current" {
+  return run === "live" ? "live" : "current";
+}
 
 export type AgainEnd = { kind: "success" | "info" | "error"; text: string };
 

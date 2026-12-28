@@ -264,7 +264,7 @@
         >
           <span class="ts mono">{formatClock(row.start_ms)}</span>
           <div class="body">
-            <span class="chip spk" class:provisional={!final} title={final ? "Label from the live diarizer (checked again when you stop)" : "Provisional label"}>{sp.name}</span>
+            <span class="chip spk" class:provisional={!final} title={final ? "Speaker found while recording (checked again when you stop)" : "Provisional label"}>{sp.name}</span>
             <span class="text" class:tentative={!final}>{row.text}</span>
           </div>
         </div>

@@ -30,6 +30,8 @@
   import type { MeetingId } from "../lib/generated/MeetingId";
   import type { ModelFile } from "../lib/generated/ModelFile";
   import type { RerunAudio } from "../lib/generated/RerunAudio";
+  import type { RunKind } from "../lib/generated/RunKind";
+  import { shownWord } from "../lib/processAgain";
   import type { RerunCheck } from "../lib/generated/RerunCheck";
   import type { SegmentId } from "../lib/generated/SegmentId";
   import type { SpeakerId } from "../lib/generated/SpeakerId";
@@ -168,9 +170,18 @@
   const finalizing = $derived(!isLive && (unfinished !== null || postPass !== null || meeting?.status === "processing"));
   const postPassError = $derived(
     !isLive && !postPass && meeting?.source === "live" && meeting.status === "failed"
-      ? (app.postPassErrors.get(meetingId) ?? "The post-pass did not finish.")
+      ? (app.postPassErrors.get(meetingId) ?? "The final transcript was not made.")
       : null,
   );
+  /** What made the transcript on screen; an import says so already. */
+  const RUN_NAME: Record<RunKind, string | null> = {
+    live: "Live transcript",
+    post_pass: "Final transcript",
+    file: null,
+    rediarize: "Speakers found again",
+    refuse: "Speakers found again",
+  };
+  const runName = $derived(detail?.current_run ? RUN_NAME[detail.current_run.kind] : null);
   /** The echo line of the details (plan 15): what the echo handling did to "me", with Restore. */
   const echoData = $derived(isLive || finalizing ? null : echoInfo(detail?.current_run?.engine_info));
   const echo = $derived(echoLine(echoData));
@@ -188,7 +199,7 @@
     try {
       if (line.action === "restore") {
         await corrector.names(() => api.restoreEchoDropped(run.id));
-        say("success", `${n} far-end word${n === 1 ? " is" : "s are"} back in "me". Remove echo words again switches back.`);
+        say("success", `${n} echoed word${n === 1 ? " is" : "s are"} back in "me". Remove echo words again switches back.`);
       } else {
         await corrector.names(() => api.removeRestoredEcho(run.id));
         say("info", `The echo words are out of "me" again; Restore echo words puts them back.`);
@@ -266,7 +277,7 @@
     if (typeof l !== "object" || l === null || Array.isArray(l)) return null;
     const { runs, words_removed: words } = l as Record<string, unknown>;
     if (typeof runs !== "number" || typeof words !== "number" || runs < 1) return null;
-    return `${runs} repeated-token loop${runs === 1 ? "" : "s"} collapsed (${words} word${words === 1 ? "" : "s"})`;
+    return `Repeated words removed in ${runs} place${runs === 1 ? "" : "s"} (${words} word${words === 1 ? "" : "s"})`;
   });
 
   /** Why an imported file failed (this session): unknown tokens, an engine error. */
@@ -401,7 +412,7 @@
             "info",
             `meeting ${meetingId}: post-pass run shown ${Math.round(performance.now() - t0)} ms after job:done`,
           );
-          if (active) app.toast("success", "Final transcript ready: the post-pass replaced the live one.");
+          if (active) app.toast("success", "The new transcript is ready.");
         });
       } else if ((e.type === "error" || e.type === "cancelled") && e.meeting_id === meetingId) {
         void refreshAll(transcript?.anchorMs() ?? null);
@@ -1168,7 +1179,7 @@
     const ok = await app.confirm({
       title: "Process again?",
       message:
-        `The post-pass runs again over this meeting's stored audio (${minutes} min) with today's models and ` +
+        `Diarist transcribes this meeting's stored audio (${minutes} min) again with today's models and ` +
         `settings, on the GPU, after any job already queued. ${after} Names, merged speakers and your corrections ` +
         `carry over. What finds no place waits in Review.`,
       confirmLabel: "Process again",
@@ -1224,7 +1235,7 @@
           {#if !isLive}<span>{formatDuration(meeting.duration_ms)}</span>{/if}
           <span>{meeting.source === "live" ? "Recorded live" : "Imported file"}</span>
           <span>{isAuto(meeting.language) ? "Language detected automatically" : languageLabel(meeting.language)}</span>
-          {#if detail?.current_run}<span>{detail.current_run.kind.replace("_", "-")} run</span>{/if}
+          {#if runName}<span>{runName}</span>{/if}
           {#if isLive}
             <span class="chip status-recording">recording</span>
           {:else if unfinished}
@@ -1235,7 +1246,7 @@
             <span class="chip status-{meeting.status}">{meeting.status}</span>
           {/if}
           {#if (meeting.duration_ms ?? 0) > 3 * 3_600_000}
-            <span class="chip warn" title="The diarizer keeps at most 8 labels per recording; past that, labels are reused">Over 3 h</span>
+            <span class="chip warn" title="Diarist tells at most 8 speakers apart in a recording; past that, labels are used again">Over 3 h</span>
           {/if}
           {#if labelsFull}<span class="chip warn">All 8 speaker labels in use</span>{/if}
         </div>
@@ -1337,7 +1348,7 @@
             class="link"
             disabled={againBusy}
             onclick={startAgain}
-            title="Run the post-pass again over the stored audio; this transcript stays as an earlier run"
+            title="Transcribe the stored audio again with today's models and settings"
           >
             {againBusy ? "Queuing…" : "Process again"}
           </button>
@@ -1376,9 +1387,10 @@
           <div class="b-main">
             <strong>Finalizing.</strong>
             <span>
-              {job ? STAGE_TEXT[job.stage] : "Waiting for the post-pass"}{pct !== null ? ` · ${pct}%` : ""}.
-              {detail?.current_run?.kind === "live" ? "This is the live transcript" : "This is the transcript from before"};
-              the post-pass replaces it when it finishes.
+              {job ? STAGE_TEXT[job.stage] : "Waiting to start"}{pct !== null ? ` · ${pct}%` : ""}.
+              {detail?.current_run?.kind === "live"
+                ? "This is the live transcript; the final one"
+                : "This is the transcript from before; the new one"} replaces it when it is ready.
             </span>
             <div class="bar" role="progressbar" aria-label="Finalizing" aria-valuenow={pct ?? undefined} aria-valuemin={0} aria-valuemax={100}>
               <div class="bar-fill" class:indeterminate={pct === null} style="width: {pct ?? 30}%"></div>
@@ -1386,14 +1398,14 @@
           </div>
           {#if job}<span class="mono elapsed">{formatClock(now - job.startedAt)}</span>{/if}
           {#if postPass}
-            <button type="button" class="link" onclick={() => app.cancelJob(postPass.job_id)} title={detail?.current_run?.kind === "live" ? "Keep the live transcript" : "Keep the current transcript"}>Cancel</button>
+            <button type="button" class="link" onclick={() => app.cancelJob(postPass.job_id)} title="Keep the {shownWord(detail?.current_run?.kind)} transcript">Cancel</button>
           {/if}
         </div>
       {:else if postPassError}
         <div class="banner error" role="alert">
           <div class="b-main">
             <strong>Finalizing failed.</strong>
-            <span>{postPassError} {detail?.current_run?.kind === "live" ? "The live transcript stays." : "The current transcript stays."}</span>
+            <span>{postPassError} The {shownWord(detail?.current_run?.kind)} transcript stays.</span>
           </div>
           <button type="button" class="btn" disabled={retrying} onclick={retryPostPass}>{retrying ? "Queuing…" : "Retry"}</button>
         </div>

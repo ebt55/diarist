@@ -22,7 +22,7 @@ describe("meeting details echo line", () => {
   test("removed words: the counts and Restore echo words", () => {
     const l = echoLine(echoInfo(run({ coupled: true, coupling: 0.7213, lag_ms: 3.25, dropped: 1234, aec: false })));
     expect(l).toEqual({
-      text: `Echo detected (coupling 0.72, 3 ms): 1,234 far-end words removed from "me".`,
+      text: `Echo detected (coupling 0.72, 3 ms): 1,234 echoed words removed from "me".`,
       action: "restore",
       actionLabel: "Restore echo words",
       aec: false,
@@ -31,7 +31,7 @@ describe("meeting details echo line", () => {
 
   test("one word, echo cancellation on", () => {
     const l = echoLine(echoInfo(run({ coupled: true, coupling: 0.5, lag_ms: 12.6, dropped: 1, aec: true })))!;
-    expect(l.text).toBe(`Echo detected (coupling 0.50, 13 ms): 1 far-end word removed from "me".`);
+    expect(l.text).toBe(`Echo detected (coupling 0.50, 13 ms): 1 echoed word removed from "me".`);
     expect(l.aec).toBe(true);
   });
 
@@ -39,7 +39,7 @@ describe("meeting details echo line", () => {
     const l = echoLine(
       echoInfo(run({ coupled: true, coupling: 0.72, lag_ms: 3, dropped: 0, restored: true, restored_words: 312 })),
     )!;
-    expect(l.text).toBe(`Echo detected (coupling 0.72, 3 ms): the 312 far-end words removed from "me" are back in this transcript.`);
+    expect(l.text).toBe(`Echo detected (coupling 0.72, 3 ms): the 312 echoed words removed from "me" are back in this transcript.`);
     expect([l.action, l.actionLabel]).toEqual(["remove", "Remove echo words again"]);
   });
 
@@ -48,7 +48,7 @@ describe("meeting details echo line", () => {
       echoInfo(run({ coupled: true, coupling: 0.72, lag_ms: 3, dropped: 0, restored: true, restored_words: 5, restored_merged: 3 })),
     )!;
     expect(l.text).toBe(
-      `Echo detected (coupling 0.72, 3 ms): the 5 far-end words removed from "me" are back in this transcript, 3 of them merged into repeated-token loops.`,
+      `Echo detected (coupling 0.72, 3 ms): the 5 echoed words removed from "me" are back in this transcript, 3 of them merged with repeated words.`,
     );
     expect(l.action).toBe("remove");
   });

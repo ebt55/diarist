@@ -55,7 +55,7 @@ export function echoInfo(engineInfo: unknown): EchoInfo | null {
   };
 }
 
-const words = (n: number) => `${n.toLocaleString("en-US")} far-end word${n === 1 ? "" : "s"}`;
+const words = (n: number) => `${n.toLocaleString("en-US")} echoed word${n === 1 ? "" : "s"}`;
 
 /** "Echo detected (coupling 0.72, 3 ms)". */
 function detected(e: EchoInfo): string {
@@ -89,7 +89,7 @@ export function echoLine(e: EchoInfo | null): EchoLine | null {
     return {
       text:
         e.restoredMerged > 0
-          ? `${detected(e)}: the ${words(e.restoredWords)} removed from "me" are back in this transcript, ${e.restoredMerged.toLocaleString("en-US")} of them merged into repeated-token loops.`
+          ? `${detected(e)}: the ${words(e.restoredWords)} removed from "me" are back in this transcript, ${e.restoredMerged.toLocaleString("en-US")} of them merged with repeated words.`
           : `${detected(e)}: the ${words(e.restoredWords)} removed from "me" are back in this transcript.`,
       action: "remove",
       actionLabel: "Remove echo words again",

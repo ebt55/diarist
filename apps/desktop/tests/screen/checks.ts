@@ -943,7 +943,7 @@ check("Finish now: the list has the focus, and the meeting goes on as after any 
   await s.js(`document.querySelector(".banner .btn").focus()`);
   await s.key("Enter");
   await s.sees(text(s, ".banner .btn"), "Finishing…");
-  await s.sees(text(s, ".banner"), /^Finalizing\. .* This is the transcript from before; the post-pass replaces it when it finishes\./);
+  await s.sees(text(s, ".banner"), /^Finalizing\. .* This is the transcript from before; the new one replaces it when it is ready\./);
   await s.sees(focus(s), "transcript");
   await s.js(`mock.job("Exhibition stands")`);
   await s.sees(text(s, ".banner"), null);
@@ -1213,6 +1213,89 @@ check("Process again: what carries over is said before, and a transcript that wa
   await s.sees(cursor(s), "Tom: Fine with me. Yes");
 });
 
+check("a new transcript is called that, after Process again as after Stop", async (s) => {
+  const READY = "The new transcript is ready.";
+  await s.js(`void (mock.audio = "flac")`);
+  await open(s, "Exhibition stands");
+  await s.click(".echo-line .link", "Process again");
+  await s.sees(dialog(s), /every earlier transcript, the live one too, stay/);
+  await s.key("Enter");
+  await s.sees(text(s, ".banner"), /^Finalizing\./);
+  await s.js(`mock.job("Exhibition stands")`);
+  await s.sees(said(s), READY);
+  await s.click(".toast .x");
+  await s.js(`mock.live("Exhibition stands")`);
+  await open(s, "Supplier call");
+  await open(s, "Exhibition stands");
+  await s.js(`mock.finished("Exhibition stands")`);
+  await s.sees(text(s, ".banner"), /^Finalizing\. .* This is the live transcript; the final one replaces it when it is ready\./);
+  await s.js(`mock.job("Exhibition stands")`);
+  await s.sees(said(s), READY);
+});
+
+check("a job that is cancelled or fails: which transcript stays, open or not", async (s) => {
+  const title = "Exhibition stands";
+  const ends: [end: string, says: string, isError: boolean][] = [
+    [`"${title}"`, `Finalizing "${title}" was cancelled; the ONE transcript stays`, false],
+    [`"${title}", "disk full"`, `Finalizing "${title}" failed; the ONE transcript stays`, true],
+  ];
+  for (const kind of ["current", "live"]) {
+    for (const [end, says, isError] of ends) {
+      const said1 = says.replace("ONE", kind);
+      const begin = async (shown: string) => {
+        if (kind === "live") await s.js(`mock.live("${title}")`);
+        await open(s, shown);
+        await s.js(`mock.finished("${title}")`);
+        await s.sees(() => s.js(`document.querySelectorAll(".jobs .job").length`), 1);
+        await s.js(`mock.jobEnds(${end})`);
+      };
+      await begin("Supplier call");
+      await s.sees(said(s), said1);
+      await s.click(".toast .x");
+      await begin(title);
+      if (isError) await s.sees(text(s, ".banner"), `Finalizing failed. disk full The ${kind} transcript stays. Retry`);
+      else {
+        await s.sees(said(s), said1);
+        await s.click(".toast .x");
+        await s.sees(text(s, ".banner"), `Finalizing failed. The final transcript was not made. The ${kind} transcript stays. Retry`);
+      }
+    }
+  }
+});
+
+check("no word of ours is on screen: not in Settings, and not in a meeting that is finalized, fails or is processed again", async (s) => {
+  const OURS = /.{0,40}(post-?pass|live run|\bruns? again\b|\banchors?\b|promoted|\bWAVs?\b|\bFLAC\b|repeated-token|far-end|\bdiarizer\b|\brun$).{0,40}/i;
+  const words = () =>
+    s.js<string[]>(`[...document.querySelectorAll("body *")].flatMap((e) => [e.title, e.ariaLabel,
+      ...[...e.childNodes].filter((n) => n.nodeType === 3).map((n) => n.data.replace(/\\s+/g, " ").trim())]).filter((t) => t)`);
+  const none = async () => deepStrictEqual((await words()).map((t) => OURS.exec(t)?.[0]).filter((t) => t), []);
+  await openSettings(s);
+  await none();
+  await s.js(`void (mock.audio = "flac")`);
+  await s.js(`mock.live("Exhibition stands")`);
+  await open(s, "Exhibition stands");
+  ok((await text(s, ".meta")()).includes("Live transcript"));
+  await none();
+  await s.click(".echo-line .link", "Process again");
+  await s.sees(dialog(s), /^Process again\?/);
+  await none();
+  await s.key("Escape");
+  await s.js(`mock.finished("Exhibition stands")`);
+  await s.sees(text(s, ".banner"), /^Finalizing\./);
+  await none();
+  await s.js(`mock.jobEnds("Exhibition stands")`);
+  await s.sees(text(s, ".banner"), /^Finalizing failed\./);
+  await none();
+  await s.js(`mock.finished("Exhibition stands")`);
+  await s.js(`mock.job("Exhibition stands")`);
+  await s.sees(async () => (await text(s, ".meta")()).includes("Final transcript"), true);
+  await none();
+  await s.js(`mock.launched(["Exhibition stands"], "post-pass")`);
+  await s.click(".toast .link", "Details");
+  await s.sees(text(s, ".recovered li"), "Exhibition stands (interrupted while finalizing): The transcript is being finalized.");
+  await none();
+});
+
 check("Process again from the recorded files does not promise to keep the live transcript", async (s) => {
   await s.js(`void (mock.audio = "wavs")`);
   await open(s, "Exhibition stands");
@@ -1463,6 +1546,37 @@ check("Stop recording can still be asked after the question about closing took i
   await s.sees(dialog(s), null);
   await s.key("Ctrl+.");
   await s.sees(dialog(s), /^Stop recording\?/);
+});
+
+check("closing with a text while recording: the question names the recording that ends, too", async (s) => {
+  await open(s, "Exhibition stands");
+  await edit(s, "Fine with me.", " Yes");
+  await s.js(`mock.record(mock.id("Supplier call"))`);
+  await s.sees(() => s.js(`!!document.querySelector(".rec-dot.live")`), true);
+  await s.js(`mock.emit("app:closing")`);
+  await s.sees(dialog(s), /"Exhibition stands" at 0:47 is not saved yet and will be lost\. The recording "Supplier call" ends, too; Diarist finishes it at its next start\. To save, choose Cancel/);
+  await s.key("Escape");
+  await s.js("mock.record(null)");
+  await s.js(`mock.emit("app:closing")`);
+  await s.sees(dialog(s), /will be lost\. To save, choose Cancel/);
+});
+
+check("a restart that does not work after a move is said where the user can read it, with what to do", async (s) => {
+  await openSettings(s);
+  await fail(s, "restart_app", "no window");
+  await s.click("button", "Move…");
+  await s.click("dialog .confirm");
+  const why = "Could not restart (no window). Choose Quit on Diarist's icon in the notification area, then start it again.";
+  // Diarist tries it by itself first.
+  await s.sees(text(s, "dialog[open] #move-text"), why);
+  await s.sees(count(s, "restart_app"), 1);
+  await s.click("dialog .btn", "Restart now");
+  await s.sees(count(s, "restart_app"), 2);
+  await s.sees(text(s, "dialog[open] #move-text"), why);
+  ok(!(await said(s)()).includes("Could not restart"));
+  await fail(s, "restart_app", null);
+  await s.click("dialog .btn", "Restart now");
+  await s.sees(text(s, "dialog[open] #move-text"), "Diarist restarts now and goes on from there.");
 });
 
 check("while the data folder is moved nothing else can be done", async (s) => {
