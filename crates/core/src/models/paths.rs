@@ -283,14 +283,16 @@ pub fn set_registry_root(root: Option<&Path>) -> Result<()> {
 }
 
 /// Sets the `DataRoot` value under `HKCU\<key_path>`, or removes it (and
-/// the key when that leaves it empty) for `None`.
+/// the key when that leaves it empty) for `None`. It is on the disk then: the
+/// next launch deletes the folder it named before. After an error it is what it
+/// was.
 #[cfg(windows)]
 pub(super) fn write_registry_path(key_path: &str, root: Option<&Path>) -> Result<()> {
     use windows::core::HSTRING;
     use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, WIN32_ERROR};
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyW, RegDeleteKeyW, RegDeleteValueW, RegSetValueExW, HKEY,
-        HKEY_CURRENT_USER, REG_SZ,
+        RegCloseKey, RegCreateKeyW, RegDeleteKeyW, RegDeleteValueW, RegFlushKey, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, REG_SZ,
     };
 
     let key_name = HSTRING::from(key_path);
@@ -306,7 +308,7 @@ pub(super) fn write_registry_path(key_path: &str, root: Option<&Path>) -> Result
     if rc.is_err() {
         return Err(fail("open", rc));
     }
-    let rc = match root {
+    let set = |root: Option<&Path>| match root {
         Some(p) => {
             let wide: Vec<u16> = p
                 .as_os_str()
@@ -322,6 +324,14 @@ pub(super) fn write_registry_path(key_path: &str, root: Option<&Path>) -> Result
             rc => rc,
         },
     };
+    let before = read_registry_path(key_path);
+    let mut rc = set(root);
+    if rc.is_ok() {
+        rc = unsafe { RegFlushKey(key) };
+        if rc.is_err() {
+            let _ = set(before.as_deref());
+        }
+    }
     unsafe {
         let _ = RegCloseKey(key);
     }
@@ -379,6 +389,20 @@ fn free_bytes_impl(_path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// In a key of its own, which goes again.
+    #[cfg(windows)]
+    #[test]
+    fn the_registry_keeps_one_root_and_forgets_it() {
+        let key = format!(r"Software\Diarist-test-{}", std::process::id());
+        write_registry_path(&key, None).unwrap();
+        for root in [r"D:\data", r"E:\Täglich\data"] {
+            write_registry_path(&key, Some(Path::new(root))).unwrap();
+            assert_eq!(read_registry_path(&key), Some(PathBuf::from(root)));
+        }
+        write_registry_path(&key, None).unwrap();
+        assert_eq!(read_registry_path(&key), None);
+    }
 
     #[test]
     fn children_and_relative_paths() {

@@ -1522,8 +1522,16 @@ async fn copy_data_root(
             d.to_string_lossy()
                 .eq_ignore_ascii_case(&to.to_string_lossy())
         });
-        models::paths::set_registry_root(if is_default { None } else { Some(&to) })
-            .map_err(|e| e.to_string())?;
+        let root = (!is_default).then_some(to.as_path());
+        models::paths::set_registry_root(root).map_err(|e| {
+            relocate::forget_move(&to);
+            log::error!("moving the data folder failed at the end: {e}");
+            format!(
+                "{e}. The data folder is still {}; the copy in {} can be deleted.",
+                from.display(),
+                to.display()
+            )
+        })?;
         log::info!(
             "data folder copied to {} ({} files, {} MB, {} links); restart to use it",
             to.display(),
