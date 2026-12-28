@@ -443,10 +443,23 @@ pub async fn delete_meeting(
     if punct_job_of(&app, id) {
         return Err(PUNCT_DELETE_BLOCKER.into());
     }
-    with_store(&store, move |s| s.delete_meeting(id)).await?;
-    log::info!("deleted meeting {id}");
-    crate::live::forget(&app, id);
-    Ok(())
+    with_store(&store, move |s| {
+        delete(s, id, || {
+            log::info!("deleted meeting {id}");
+            crate::live::forget(&app, id);
+        })
+    })
+    .await
+}
+
+/// Deletes a meeting. `gone` is called when it is, also if one of its files
+/// was in use and stays: that is the error then.
+fn delete(store: &dyn RunStore, id: MeetingId, gone: impl FnOnce()) -> Result<(), StoreError> {
+    let deleted = store.delete_meeting(id);
+    if matches!(store.get_meeting(id), Err(StoreError::NotFound { .. })) {
+        gone();
+    }
+    deleted
 }
 
 // ---- Echo (plan 15) ----------------------------------------------------------------
@@ -2809,10 +2822,38 @@ pub async fn recommended_downloads_notice(
 
 #[cfg(test)]
 mod tests {
-    use diarist_core::store::MemoryStore;
+    use diarist_core::store::{MemoryStore, NewMeeting, SqliteStore};
     use diarist_core::types::RunKind;
 
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_meeting_is_gone_even_if_one_of_its_files_is_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(dir.path().join("diarist.db")).unwrap();
+        let new = NewMeeting {
+            title: "Standup".into(),
+            source: Source::Live,
+            source_path: None,
+            language: "en".into(),
+            diarize_mic: false,
+            started_at: 0,
+            status: MeetingStatus::Recording,
+        };
+        let m = store.create_meeting(new).unwrap();
+        let folder = dir.path().join("audio").join(&m.uid);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("mic.wav"), "sound").unwrap();
+        let mut options = std::fs::OpenOptions::new();
+        let held = options.read(true).share_mode(0);
+        let held = held.open(folder.join("mic.wav")).unwrap();
+        let mut is_gone = false;
+        let deleted = delete(&store, m.id, || is_gone = true);
+        assert!(deleted.is_err() && is_gone);
+        drop(held);
+    }
 
     #[test]
     fn update_waits_for_the_queue_and_names_what_runs() {
