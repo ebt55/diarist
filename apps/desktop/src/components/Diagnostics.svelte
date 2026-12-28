@@ -221,7 +221,7 @@
         {#if st.moved_from}
           <li>
             The data folder was moved; the old copy in <code>{st.moved_from}</code>
-            {st.move_kept.length === 0 ? "was removed." : `was partly kept: ${st.move_kept.join("; ")}`}
+            {st.move_kept.length === 0 ? "was removed." : `was not removed completely: ${st.move_kept.join("; ")}.`}
           </li>
         {/if}
       </ul>

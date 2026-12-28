@@ -646,7 +646,8 @@ pub fn finish_pending_move(root: &Path) -> Option<CleanupReport> {
     let old_db = marker.db_file.as_deref().unwrap_or(DB_FILE);
     if went_on(&old.join(old_db), marker.at_ms) {
         report.kept.push(format!(
-            "{old_db} was written after the move; nothing deleted"
+            "{old_db} was used after the move, so nothing was deleted. That folder may hold \
+             newer meetings. If you do not need it, you can delete it yourself"
         ));
         let _ = fs::remove_file(&marker_path);
         return Some(report);
@@ -902,6 +903,9 @@ mod tests {
             assert_eq!(all_files(&old) == before, stays, "{about}");
             assert_eq!(r.removed.is_empty(), stays, "{about}");
             assert_eq!(r.kept.len(), usize::from(stays), "{about}");
+            // The user reads that it was left, and that it can have more.
+            let said = r.kept.iter().all(|k| k.contains("may hold newer meetings"));
+            assert!(said, "{about}");
             // Decided once and for all.
             assert!(finish_pending_move(&new).is_none(), "{about}");
         }

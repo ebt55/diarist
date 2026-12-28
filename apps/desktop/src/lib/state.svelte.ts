@@ -231,7 +231,7 @@ class AppState {
         "success",
         r.move_kept.length === 0
           ? `Data folder moved. The old copy in ${r.moved_from} was removed.`
-          : `Data folder moved. Some items stayed in ${r.moved_from}.`,
+          : `Data folder moved. The old one in ${r.moved_from} was not removed completely.`,
         details,
       );
     }
