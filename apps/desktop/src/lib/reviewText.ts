@@ -114,16 +114,16 @@ const COUNTED: Record<EditKind, [one: string, more: string]> = {
   reassign: ["a move", "moves"],
 };
 
-/** What is closed with it (`ReviewItem.closes`); null: nothing. */
-function alsoText(closes: readonly EditKind[]): string | null {
+/** What is closed with it (`ReviewItem.closes`); null: nothing. `waits`: it waits, and so do they. */
+function alsoText(closes: readonly EditKind[], waits: boolean): string | null {
   const kinds = [...new Set(closes)].map((kind) => {
     const n = closes.filter((k) => k === kind).length;
     return n === 1 ? COUNTED[kind][0] : `${n} ${COUNTED[kind][1]}`;
   });
   if (kinds.length === 0) return null;
   const all = kinds.join(" and ");
-  const waits = closes.length === 1 ? "waits inside it and goes with it" : "wait inside it and go with it";
-  return `${all.charAt(0).toUpperCase()}${all.slice(1)} of yours ${waits}.`;
+  const [wait, go] = closes.length === 1 ? ["waits", "goes"] : ["wait", "go"];
+  return `${all.charAt(0).toUpperCase()}${all.slice(1)} of yours ${waits ? `${wait} inside it and ` : ""}${go} with it.`;
 }
 
 interface Question {
@@ -137,7 +137,7 @@ const clip = (text: string) => (text.length > 80 ? `${text.slice(0, 80).trimEnd(
 
 /** The question before a decision; null: it is made at once. */
 export function decisionDialog(decision: Decision, item: ReviewItem): Question | null {
-  const also = alsoText(item.closes);
+  const also = alsoText(item.closes, decision === "discard");
   if (decision === "discard") {
     const what = item.mine ? `Your text “${clip(item.mine)}”` : "Your correction";
     const left = `${what} at ${formatClock(item.start_ms)} is not used, and Diarist does not ask about it again.`;

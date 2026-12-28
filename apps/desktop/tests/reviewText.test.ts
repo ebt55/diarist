@@ -92,6 +92,7 @@ describe("the buttons", () => {
     expect(ask([])).toBe("Your text “the carpets” at 1:02 is not used, and Diarist does not ask about it again.");
     expect(ask(["split"])).toEndWith("again. A split of yours waits inside it and goes with it.");
     expect(ask(["split", "join", "split"])).toEndWith("again. 2 splits and a join of yours wait inside it and go with it.");
+    expect(ask(["reassign"])).toEndWith("again. A move of yours waits inside it and goes with it.");
     expect(decisionDialog("discard", reviewItem({ mine: null, kind: "join" }))!.message).toStartWith("Your correction at 1:02");
     const long = decisionDialog("discard", reviewItem({ mine: "many words ".repeat(40) }))!.message;
     expect(long.length).toBeLessThan(180);
@@ -100,9 +101,12 @@ describe("the buttons", () => {
   test("the others are made at once, unless something goes with them", () => {
     expect(decisionDialog("keep_mine", reviewItem({ state: "check", closes: ["split"] }))).toBeNull();
     expect(decisionDialog("use_model", reviewItem({ state: "check" }))).toBeNull();
-    const ask = decisionDialog("use_model", reviewItem({ state: "check", closes: ["split"] }))!;
-    expect([ask.title, ask.confirmLabel]).toEqual(["Use the new text?", "Use the new text"]);
-    expect(ask.message).toEndWith("A split of yours waits inside it and goes with it.");
+    const ask = (...closes: EditKind[]) => decisionDialog("use_model", reviewItem({ state: "check", closes }))!;
+    expect([ask("split").title, ask("split").confirmLabel]).toEqual(["Use the new text?", "Use the new text"]);
+    // They are on screen: nothing waits.
+    expect(ask("reassign").message).toBe("Your text at 1:02 is taken out of the line. A move of yours goes with it.");
+    expect(ask("reassign", "reassign").message).toEndWith("the line. 2 moves of yours go with it.");
+    expect(ask("split", "reassign").message).toEndWith("the line. A split and a move of yours go with it.");
   });
 });
 

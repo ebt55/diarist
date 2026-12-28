@@ -471,7 +471,8 @@ pub struct ReviewItem {
     /// The model's words there now; `None` for one that waits.
     pub new: Option<String>,
     /// Other corrections that a discard, or taking the model's words, closes
-    /// with it: splits and joins that wait inside its words.
+    /// with it: splits and joins that wait inside its words, and moves of typed
+    /// words only.
     pub closes: Vec<EditKind>,
 }
 

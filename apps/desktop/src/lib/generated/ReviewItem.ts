@@ -60,6 +60,7 @@ mine: string | null,
 new: string | null, 
 /**
  * Other corrections that a discard, or taking the model's words, closes
- * with it: splits and joins that wait inside its words.
+ * with it: splits and joins that wait inside its words, and moves of typed
+ * words only.
  */
 closes: Array<EditKind>, };
