@@ -56,8 +56,9 @@
   {#if copied}
     <h2 id="move-title">Moving the data folder</h2>
     <p id="move-text">
-      Diarist copies everything, checks the copy and then restarts by itself. Until then nothing can be recorded or
-      changed, because it would be missing in the new folder. Keep Diarist open.
+      Diarist copies everything, waits until it is on the disk, checks the copy and then restarts by itself. During a
+      large file the bar can stand still for a while. Until then nothing can be recorded or changed, because it would be
+      missing in the new folder. Keep Diarist open.
     </p>
     <div class="bar" role="progressbar" aria-label="Copying" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
       <div class="fill" style="width: {percent}%"></div>

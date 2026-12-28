@@ -179,7 +179,9 @@ click the mark if it is right as it is, or rename the speaker.
 
 **Move data folder** (Settings, Storage) copies everything to an empty folder,
 checks every file, restarts Diarist from there and then deletes the old
-copy.
+copy. If the PC goes off while it copies, the old folder stays in use and
+nothing is missing; the new folder then holds a part of the copy that nobody
+needs, and you can delete it.
 
 Recordings are kept as lossless FLAC, forever by default (Settings, "Keep
 audio for" is 0 since 0.1.0-beta.7). If you set a day limit, Diarist checks

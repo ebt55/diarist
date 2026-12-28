@@ -702,8 +702,10 @@ through `HKCU\Software\Diarist\DataRoot` (and removed afterwards).
   messages. Rust's own file calls handle long paths themselves.
 - Move data folder: `move_data_root` copies (database through the backup
   API, then audio, engine, models, manifests; logs, window state and the
-  pre-upgrade `diarist.db.bak-*` as they are), verifies sizes, writes the registry key (cleared when the target is
-  the default root) and leaves `moved-from.json`; the UI restarts the app and
+  pre-upgrade `diarist.db.bak-*` as they are), verifies sizes and flushes
+  every file (a folder that refuses a flush is refused), then leaves
+  `moved-from.json`, then writes the registry key (cleared when the target is
+  the default root), each flushed before the next; the UI restarts the app and
   the next launch deletes the copied items from the old root, retrying for up
   to 10 s while the exiting instance still holds files.
 - Rename migration (`models::legacy`): when the data root has no

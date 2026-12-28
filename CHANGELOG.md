@@ -62,6 +62,9 @@ NeMo-Speech.cpp 0.2.0.
 - Fixed: a power cut while a recording is being finished costs neither the
   transcript nor the audio. A recording file that another program holds, a
   backup for example, is waited for and no longer taken for gone.
+- Fixed: moving the data folder waits until every copied file is on the disk
+  before the old folder is deleted. A power cut right after a move could cost
+  recordings before.
 - Changed: plain words in the app. The "post-pass" is the final transcript now,
   and its setting is called "Final transcript after a recording".
 - Fixed: after a crash, each meeting is transcribed again with a model for its
