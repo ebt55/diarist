@@ -117,8 +117,12 @@ fn open_store(
     if legacy.is_some() {
         return Ok(Arc::new(MemoryStore::new()));
     }
-    let store = SqliteStore::open(paths.db())
-        .map_err(|e| format!("cannot open {}: {e}", paths.db().display()))?
+    let db = paths.db();
+    let store = SqliteStore::open(&db)
+        .map_err(|e| {
+            log::error!("cannot open {}: {e}", db.display());
+            SqliteStore::why_not_opened(&db, &e)
+        })?
         .with_audio_root(paths.audio());
     if let Some(backup) = store.migration_backup() {
         log::info!(
@@ -339,7 +343,8 @@ pub fn run() {
             commands::recommended_downloads_notice,
         ])
         .setup(move |app| {
-            let store = open_store(&paths, demo, legacy.as_ref())?;
+            let store =
+                open_store(&paths, demo, legacy.as_ref()).unwrap_or_else(|why| fatal(&why));
             // Playback reads stored audio through the asset protocol; the
             // scope starts at the data root (imports add their file on demand).
             app.asset_protocol_scope()
