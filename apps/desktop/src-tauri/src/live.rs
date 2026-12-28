@@ -1082,6 +1082,12 @@ pub(crate) fn stop(app: &AppHandle) -> CmdResult<StopSummary> {
     out
 }
 
+/// What a Windows notification says when the shortcut or the tray could not start
+/// a recording: nothing with the window on screen, which says it itself.
+fn start_notice(on_screen: bool, why: &str) -> Option<String> {
+    (!on_screen).then(|| format!("Diarist could not start recording: {why}"))
+}
+
 /// What a Windows notification says after Stop, however it was asked for:
 /// nothing with the window on screen, which says it itself.
 fn stop_notice(on_screen: bool, out: &CmdResult<StopSummary>) -> Option<&str> {
@@ -1284,12 +1290,17 @@ pub(crate) fn toggle(app: &AppHandle, via: ToggleVia) {
                             meeting_id: v.meeting_id,
                             message: None,
                         },
-                        Err(e) => Toggled {
-                            action: ToggleAction::Failed,
-                            via,
-                            meeting_id: None,
-                            message: Some(e),
-                        },
+                        Err(e) => {
+                            if let Some(text) = start_notice(window_on_screen(&app), &e) {
+                                notify(&app, &text);
+                            }
+                            Toggled {
+                                action: ToggleAction::Failed,
+                                via,
+                                meeting_id: None,
+                                message: Some(e),
+                            }
+                        }
                     }
                 }
                 Phase::Recording => match confirm_stop(&app, via) {
@@ -1881,6 +1892,16 @@ mod tests {
         assert!(live.rerun_blocker(MeetingId(7)).is_some());
         assert!(live.post_pass_ended(&long));
         assert_eq!(live.rerun_blocker(MeetingId(7)), None);
+    }
+
+    #[test]
+    fn a_hidden_window_leaves_a_failed_start_to_a_notification() {
+        let why = "No microphone is connected.";
+        assert_eq!(
+            start_notice(false, why).as_deref(),
+            Some("Diarist could not start recording: No microphone is connected.")
+        );
+        assert_eq!(start_notice(true, why), None);
     }
 
     #[test]
