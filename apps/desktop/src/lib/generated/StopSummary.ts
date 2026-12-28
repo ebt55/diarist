@@ -15,4 +15,8 @@ job_id: JobId,
 /**
  * False when `post_pass_mode = on_issues` kept the live run.
  */
-transcribe: boolean, issues: LiveIssues, };
+transcribe: boolean, issues: LiveIssues, 
+/**
+ * What to tell the user ([`super::StopOutcome::message`]).
+ */
+message: string, };

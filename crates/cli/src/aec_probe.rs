@@ -1488,7 +1488,7 @@ fn burst_contrast(
                 cnt += 1;
             }
         }
-        (cnt > 0).then(|| sum / cnt as f64)
+        (cnt > 0).then_some(sum / cnt as f64)
     };
     let mut best: Option<(f64, f64)> = None;
     let step = (RATE / 200) as isize;

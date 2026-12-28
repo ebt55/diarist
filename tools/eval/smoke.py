@@ -28,6 +28,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import identity as I  # noqa: E402
 import metrics as M  # noqa: E402
 import nemo_direct  # noqa: E402
 from common import EVAL_DIR, WORK, RttmRow, lang_base, load_sessions, read_rttm, read_seglst, write_jsonl, write_rttm  # noqa: E402
@@ -103,14 +104,24 @@ def main() -> None:
         if meta["returncode"] != 0:
             print((out / "stderr.txt").read_text(encoding="utf-8")[-3000:], file=sys.stderr)
             raise SystemExit(meta["returncode"])
+        meta["clip"] = {"start": a.start, "dur": a.dur}
+        (out / "run.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     else:
         meta = json.loads((out / "run.json").read_text(encoding="utf-8"))
+        if meta.get("returncode") != 0:
+            raise SystemExit(f"{out}: the stored run failed; run it again")
+        if meta.get("clip") not in (None, {"start": a.start, "dur": a.dur}):
+            raise SystemExit(f"{out}: the stored run is of clip {meta['clip']}; pass that --start and --dur, or run again")
+        if meta.get("clip") is None:
+            print("note: the stored run does not say which clip it is of", file=sys.stderr)
+        asr, tag = meta.get("asr", asr), meta.get("language")
     doc = json.loads((out / "words.json").read_text(encoding="utf-8"))
     segs, words, hyp_rttm = hyp_from_words(doc.get("words", []), a.session)
     write_jsonl(out / "hyp.seglst.jsonl", segs)
     write_rttm(out / "hyp.rttm", hyp_rttm)
     res = M.meeting_metrics(ref, turns, segs, words, hyp_rttm, a.dur, a.session, None, lang)
     res.update(session=a.session, start=a.start, dur=a.dur, asr=asr, language_tag=tag, detected=doc.get("languages"),
+               inference_finished=meta.get("finished"),
                wall_s=meta.get("wall_s"), vram_peak_delta_mib=meta.get("vram_peak_delta_mib"), cmd=meta.get("cmd"))
     (out / "metrics.json").write_text(json.dumps(res, indent=2, default=str, ensure_ascii=False) + "\n", encoding="utf-8")
     pc = lambda x: "-" if x is None else f"{100 * x:.1f}"  # noqa: E731
@@ -118,7 +129,8 @@ def main() -> None:
         f"{a.session} [{a.start:.0f}+{a.dur:.0f} s] {asr} lang {tag or '-'}: ref {res['ref_words']} words "
         f"{res['ref_speakers']} spk | hyp {res['hyp_words']} words {res['hyp_speakers']} spk | "
         f"DER25 {pc(res.get('der_c025'))} WDER {pc(res.get('wder'))} cpWER {pc(res.get('cpwer'))} "
-        f"tcpWER {pc(res.get('tcpwer'))} ORC {pc(res.get('orcwer'))} | wall {meta.get('wall_s')} s"
+        f"tcpWER {pc(res.get('tcpwer'))} ORC {pc(res.get('orcwer'))} | {I.runtime_label(meta)} | "
+        + (f"stored run of {I.made_on(meta)}, not timed now" if a.score_only else f"wall {meta.get('wall_s')} s")
     )
 
 

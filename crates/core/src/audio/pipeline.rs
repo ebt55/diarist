@@ -844,6 +844,17 @@ pub struct PipelineResult {
 
 /// Anchors written per store batch.
 const ANCHOR_BATCH: usize = 10;
+/// Anchors (seconds) more before a refused batch is tried again. A write to a
+/// locked database waits 5 s, and nothing takes the capture's packets
+/// meanwhile.
+const ANCHOR_RETRY: usize = 30;
+
+/// Anchors the store does not have yet.
+struct PendingAnchors {
+    anchors: Vec<ClockAnchor>,
+    /// They are written once there are so many.
+    due: usize,
+}
 
 /// Starts the pipeline thread for one channel.
 pub fn spawn_pipeline(
@@ -862,7 +873,10 @@ pub fn spawn_pipeline(
             let mut cfg = cfg;
             let mut p = ChannelPipeline::new(cfg.channel, cfg.origin_qpc).with_agc(cfg.agc);
             let mut out = Outputs::default();
-            let mut pending: Vec<ClockAnchor> = Vec::new();
+            let mut pending = PendingAnchors {
+                anchors: Vec::new(),
+                due: ANCHOR_BATCH,
+            };
             let mut stop_at: Option<i64> = None;
             loop {
                 match commands.try_recv() {
@@ -926,7 +940,7 @@ fn deliver(
     wav: &mut WavSink,
     gains: &mut Option<GainTrackWriter>,
     out: &mut Outputs,
-    pending: &mut Vec<ClockAnchor>,
+    pending: &mut PendingAnchors,
 ) {
     if !out.samples.is_empty() {
         if let Err(e) = wav.write(&out.samples) {
@@ -945,7 +959,7 @@ fn deliver(
         let mut clock = cfg.clock.lock().unwrap_or_else(|e| e.into_inner());
         for &(s, q) in &out.anchors {
             clock.push(s as i64, q);
-            pending.push(ClockAnchor {
+            pending.anchors.push(ClockAnchor {
                 meeting_id: cfg.meeting,
                 channel: cfg.channel,
                 sample_index: s as i64,
@@ -979,12 +993,13 @@ fn deliver(
     write_anchors(cfg, pending, false);
 }
 
-fn write_anchors(cfg: &PipelineThreadConfig, pending: &mut Vec<ClockAnchor>, force: bool) {
-    if pending.is_empty() || (!force && pending.len() < ANCHOR_BATCH) {
+fn write_anchors(cfg: &PipelineThreadConfig, pending: &mut PendingAnchors, force: bool) {
+    if pending.anchors.is_empty() || (!force && pending.anchors.len() < pending.due) {
         return;
     }
     if let Some(store) = &cfg.store {
-        if let Err(e) = store.add_clock_anchors(pending) {
+        if let Err(e) = store.add_clock_anchors(&pending.anchors) {
+            pending.due = pending.anchors.len() + ANCHOR_RETRY;
             (cfg.notify)(
                 cfg.channel,
                 PipelineNotice::Error(format!("clock anchors: {e}")),
@@ -992,7 +1007,8 @@ fn write_anchors(cfg: &PipelineThreadConfig, pending: &mut Vec<ClockAnchor>, for
             return;
         }
     }
-    pending.clear();
+    pending.anchors.clear();
+    pending.due = ANCHOR_BATCH;
 }
 
 #[cfg(test)]
@@ -1347,6 +1363,46 @@ mod tests {
             !dir.path().join("mic.gain").exists(),
             "no AGC, no gain track"
         );
+    }
+
+    #[test]
+    fn refused_anchors_are_not_tried_again_with_every_packet() {
+        let dir = tempfile::tempdir().unwrap();
+        let refused = Arc::new(AtomicU64::new(0));
+        let r = Arc::clone(&refused);
+        let cfg = PipelineThreadConfig {
+            channel: Channel::Mic,
+            origin_qpc: ORIGIN,
+            wav_path: dir.path().join("mic.wav"),
+            feed: None,
+            // It has no such meeting and takes none of its anchors.
+            store: Some(Arc::new(
+                crate::store::SqliteStore::open_in_memory().unwrap(),
+            )),
+            meeting: MeetingId(1),
+            clock: Arc::new(Mutex::new(ClockMap::new(ORIGIN))),
+            agc: None,
+            gain_path: None,
+            tap: None,
+            notify: Arc::new(move |_, n| {
+                if let PipelineNotice::Error(e) = n {
+                    assert!(e.contains("clock anchors"), "{e}");
+                    r.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+        };
+        let (mut prod, cons) = rtrb::RingBuffer::new(8_192);
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let handle = spawn_pipeline(cfg, cons, cmd_rx).unwrap();
+        for i in 0..4_500i64 {
+            prod.push(pcm(ORIGIN + i * 100_000, 160, 1)).unwrap();
+        }
+        let at_qpc = ORIGIN + 4_500 * 100_000;
+        cmd_tx.send(PipelineCommand::Stop { at_qpc }).unwrap();
+        let res = handle.join().unwrap().unwrap();
+        assert_eq!(res.wav.finalize().unwrap(), 45 * 16_000);
+        // After 10 s, 30 s later and at the end.
+        assert_eq!(refused.load(Ordering::SeqCst), 3);
     }
 
     /// 10 ms packets: a -70 dBFS tone, 300 ms without packets, then a
