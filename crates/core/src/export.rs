@@ -569,19 +569,20 @@ pub fn to_json(doc: &ExportDoc) -> String {
 /// touch have no time of their own.
 const SHORT_CUE_MS: i64 = 500;
 
-/// The lines, and from when to when each is shown. The lines come in the order
-/// of their starts, but nothing here promises it. The cues must: whoever sorts
-/// them by time would turn them round.
+/// The lines in the order of their starts, and from when to when each is
+/// shown. On screen the second half of an old split follows the first, also if
+/// somebody on the other channel began before it. VTT allows no step back in
+/// time, and most programs sort the cues anyway.
 fn cues(doc: &ExportDoc) -> impl Iterator<Item = (&SegmentView, i64, i64)> {
-    let mut from = 0;
-    doc.segments.iter().map(move |s| {
-        from = s.start_ms.max(from);
-        let to = if s.end_ms > from {
+    let mut lines: Vec<&SegmentView> = doc.segments.iter().collect();
+    lines.sort_by_key(|s| s.start_ms);
+    lines.into_iter().map(|s| {
+        let to = if s.end_ms > s.start_ms {
             s.end_ms
         } else {
-            from + SHORT_CUE_MS
+            s.start_ms + SHORT_CUE_MS
         };
-        (s, from, to)
+        (s, s.start_ms, to)
     })
 }
 

@@ -39,6 +39,43 @@ struct Desk {
     m: MeetingId,
 }
 
+fn transcript(said: &[Said]) -> NewTranscript {
+    let mut t = NewTranscript::default();
+    for (channel, label, start, text) in said {
+        let is_them = |s: &NewSpeaker| (s.channel, &*s.engine_label) == (*channel, *label);
+        let speaker = t.speakers.iter().position(is_them).unwrap_or_else(|| {
+            t.speakers.push(NewSpeaker {
+                channel: *channel,
+                engine_label: (*label).into(),
+                display_name: None,
+                color: None,
+                needs_review: false,
+            });
+            t.speakers.len() - 1
+        });
+        let words = text.split(' ').zip(0..).map(|(text, k)| NewWord {
+            segment: t.segments.len(),
+            start_ms: start + 300 * k,
+            end_ms: start + 300 * k + 300,
+            text: text.into(),
+            confidence: None,
+            raw_label: Some((*label).into()),
+            margin: None,
+            overlap: false,
+            raw_text: text.strip_suffix('.').map(str::to_owned),
+        });
+        t.words.extend(words);
+        t.segments.push(NewSegment {
+            speaker,
+            channel: None,
+            start_ms: *start,
+            end_ms: start + 300 * text.split(' ').count() as i64,
+            text: (*text).into(),
+        });
+    }
+    t
+}
+
 /// Runs `case` on a meeting with these lines in each kind of store.
 fn both(said: &[Said], case: impl Fn(Desk)) {
     let stores: [(&str, Box<dyn RunStore>); 2] = [
@@ -67,42 +104,13 @@ fn both(said: &[Said], case: impl Fn(Desk)) {
 
 impl Desk {
     fn add_run(&self, said: &[Said]) -> RunId {
-        let mut t = NewTranscript::default();
-        for (channel, label, start, text) in said {
-            let is_them = |s: &NewSpeaker| (s.channel, &*s.engine_label) == (*channel, *label);
-            let speaker = t.speakers.iter().position(is_them).unwrap_or_else(|| {
-                t.speakers.push(NewSpeaker {
-                    channel: *channel,
-                    engine_label: (*label).into(),
-                    display_name: None,
-                    color: None,
-                    needs_review: false,
-                });
-                t.speakers.len() - 1
-            });
-            let words = text.split(' ').zip(0..).map(|(text, k)| NewWord {
-                segment: t.segments.len(),
-                start_ms: start + 300 * k,
-                end_ms: start + 300 * k + 300,
-                text: text.into(),
-                confidence: None,
-                raw_label: Some((*label).into()),
-                margin: None,
-                overlap: false,
-                raw_text: text.strip_suffix('.').map(str::to_owned),
-            });
-            t.words.extend(words);
-            t.segments.push(NewSegment {
-                speaker,
-                channel: None,
-                start_ms: *start,
-                end_ms: start + 300 * text.split(' ').count() as i64,
-                text: (*text).into(),
-            });
-        }
+        self.add(&transcript(said))
+    }
+
+    fn add(&self, t: &NewTranscript) -> RunId {
         let info = serde_json::json!({});
         let run = self.store.create_run(self.m, RunKind::File, info).unwrap();
-        self.store.insert_transcript(run.id, &t).unwrap();
+        self.store.insert_transcript(run.id, t).unwrap();
         self.store.finish_run(run.id, RunStatus::Done).unwrap();
         run.id
     }
@@ -487,16 +495,22 @@ fn check_originals(d: &Desk) -> Value {
     json
 }
 
-/// The cues are the lines, in their order, and none starts before the one
-/// above it: VTT allows no step back, and converters sort by time.
+/// The cues are the lines in the order of their starts, each at its own time:
+/// VTT allows no step back, and converters sort by time.
 fn check_cues(doc: &ExportDoc) {
+    let mut lines: Vec<&SegmentView> = doc.segments.iter().collect();
+    lines.sort_by_key(|s| s.start_ms);
     for format in [ExportFormat::Srt, ExportFormat::Vtt] {
         let cues = cues(&render(doc, format));
-        assert_eq!(cues.len(), doc.segments.len());
-        let shown = |(c, s): (&(i64, i64, String), &SegmentView)| c.2.ends_with(&s.text);
-        assert!(cues.iter().zip(&doc.segments).all(shown), "{cues:?}");
-        assert!(cues.iter().all(|c| c.0 < c.1), "{cues:?}");
-        assert!(cues.windows(2).all(|c| c[0].0 <= c[1].0), "{cues:?}");
+        assert_eq!(cues.len(), lines.len());
+        for ((from, to, text), s) in cues.iter().zip(&lines) {
+            assert!(text.ends_with(&s.text), "{cues:?}");
+            assert_eq!(*from, s.start_ms, "{cues:?}");
+            assert!(
+                from < to && (*to == s.end_ms || s.end_ms <= *from),
+                "{cues:?}"
+            );
+        }
     }
 }
 
@@ -725,8 +739,8 @@ fn equal_start_times_change_no_order() {
     });
 }
 
-/// A line keeps the time it was split at while the typed words before it get
-/// others, so the next one can start earlier.
+/// Typed words can be later than the line they are in ends. A split before
+/// one stays inside the line, so the next line does not start before it.
 #[test]
 fn a_cue_never_starts_before_the_one_above_it() {
     both(&[(Loopback, "spk_0", 0, "alpha bravo charlie")], |d| {
@@ -745,14 +759,6 @@ fn a_cue_never_starts_before_the_one_above_it() {
         assert_eq!(times, [(from, cut), (cut, cut), (cut, to)]);
         assert!(from < cut && cut < to);
         check_cues(&d.doc());
-
-        // The file keeps the order also where the lines would not.
-        let mut doc = d.doc();
-        doc.segments[1].start_ms = cut + 100;
-        doc.segments[1].end_ms = cut + 100;
-        check_cues(&doc);
-        doc.segments[2].end_ms = cut + 50;
-        check_cues(&doc);
     });
     // Words typed close together, and cut anywhere.
     for seed in 0..60 {
@@ -767,6 +773,67 @@ fn a_cue_never_starts_before_the_one_above_it() {
             }
         });
     }
+}
+
+/// Earlier versions put the second half of a split right behind the first,
+/// also when somebody on the other channel had begun before it. The lines stay
+/// in that order. The file is in order of time, and no cue is moved for it.
+#[test]
+fn the_cues_of_an_old_split_keep_their_times() {
+    let mut old = transcript(&[
+        (Mic, "me", 0, "alpha bravo"),
+        (Mic, "me", 0, "charlie delta"),
+        (Loopback, "spk_0", 0, "echo foxtrot"),
+        (Mic, "me", 0, "golf hotel"),
+        (Loopback, "spk_0", 0, "india juliet"),
+    ]);
+    let times = [
+        (461_658, 466_538),
+        (466_538, 475_017),
+        (461_680, 474_960),
+        // These begin together and stay as they are.
+        (480_000, 481_000),
+        (480_000, 480_600),
+    ];
+    for (n, (from, to)) in times.into_iter().enumerate() {
+        (old.segments[n].start_ms, old.segments[n].end_ms) = (from, to);
+        let middle = (from + to) / 2;
+        let words = &mut old.words[2 * n..2 * n + 2];
+        (words[0].start_ms, words[0].end_ms) = (from, middle);
+        (words[1].start_ms, words[1].end_ms) = (middle, to);
+    }
+    both(&SAID, |d| {
+        let run = d.add(&old);
+        d.store.set_current_run(d.m, run).unwrap();
+        let lines = d.lines();
+        let stored: Vec<_> = lines.iter().map(|l| (l.start_ms, l.end_ms)).collect();
+        assert_eq!(stored, times);
+        for (format, dot) in [(ExportFormat::Srt, ','), (ExportFormat::Vtt, '.')] {
+            let file = d.render(format);
+            let want = [
+                (461_658, 466_538, "alpha bravo"),
+                (461_680, 474_960, "echo foxtrot"),
+                (466_538, 475_017, "charlie delta"),
+                (480_000, 481_000, "golf hotel"),
+                (480_000, 480_600, "india juliet"),
+            ];
+            let cues = cues(&file);
+            assert_eq!(cues.len(), want.len());
+            for ((from, to, text), want) in cues.iter().zip(want) {
+                assert_eq!((*from, *to), (want.0, want.1), "{file}");
+                assert!(text.ends_with(want.2), "{file}");
+            }
+            // The numbers go up with them.
+            let second = format!("\n\n2\n00:07:41{dot}680 --> 00:07:54{dot}960\n");
+            assert!(file.contains(&second), "{file}");
+        }
+        check_cues(&d.doc());
+
+        // The same with a correction in front of it.
+        d.split(0, 1);
+        assert_eq!(d.lines().len(), times.len() + 1);
+        check_cues(&d.doc());
+    });
 }
 
 /// A line of typed words between two that touch has no time of its own: a cue
