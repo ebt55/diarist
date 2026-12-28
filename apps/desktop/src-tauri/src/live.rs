@@ -27,6 +27,7 @@
 //! queued meanwhile wait until Stop.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -77,6 +78,10 @@ const RETRY_STOP_AFTER: [Duration; 6] = [
     Duration::from_secs(120),
     Duration::from_secs(300),
 ];
+/// Why what restarts Diarist or moves its files has to wait
+/// ([`LiveState::is_finishing`]).
+pub(crate) const FINISHING: &str =
+    "Diarist is still finishing a recording. Try again when it is done.";
 /// Warnings kept for `live:state` (the newest ones).
 const MAX_WARNINGS: usize = 20;
 
@@ -205,10 +210,41 @@ impl LiveState {
         )
     }
 
-    /// A failed Stop is being finished, or will be tried again by itself:
-    /// its files and rows change without the user doing anything.
+    /// The recovery at launch is not over, or a failed Stop is being finished
+    /// or will be tried again by itself: files and rows change without the
+    /// user doing anything.
     pub(crate) fn is_finishing(&self) -> bool {
-        self.failed_stops.active()
+        !*lock(&self.recovered) || self.failed_stops.active()
+    }
+
+    /// Takes the slot for a new recording. The data folder may be moved since
+    /// the user asked for it: a move looks for a recording after it has begun,
+    /// and this for a move after the slot is taken, so one of them sees the
+    /// other.
+    fn begin(&self, is_moving: impl FnOnce() -> bool) -> CmdResult<()> {
+        {
+            let mut slot = lock(&self.slot);
+            if slot.phase != Phase::Idle {
+                return Err("A recording is already running.".into());
+            }
+            slot.phase = Phase::Starting;
+            slot.error = None;
+        }
+        if is_moving() {
+            lock(&self.slot).phase = Phase::Idle;
+            return Err(
+                "The data folder is being moved. Start the recording when that is done.".into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Runs the recovery at launch. It is over then whatever happened in it,
+    /// or no recording could ever start.
+    fn recover<T>(&self, recovery: impl FnOnce() -> CmdResult<T>) -> CmdResult<T> {
+        let ended = catch_unwind(AssertUnwindSafe(recovery));
+        self.set_recovered();
+        ended.unwrap_or_else(|_| Err("it ended unexpectedly (the log says more)".into()))
     }
 
     pub(crate) fn set_shortcut_error(&self, e: Option<String>) {
@@ -883,14 +919,7 @@ pub(crate) fn start(app: &AppHandle, req: StartRequest, strict: bool) -> CmdResu
     if !live.wait_recovered(Duration::from_secs(60)) {
         return Err("Still recovering an interrupted recording; try again in a moment.".into());
     }
-    {
-        let mut slot = lock(&live.slot);
-        if slot.phase != Phase::Idle {
-            return Err("A recording is already running.".into());
-        }
-        slot.phase = Phase::Starting;
-        slot.error = None;
-    }
+    live.begin(|| crate::commands::is_moving(app))?;
     emit_state(app);
     let meeting_slot: Arc<Mutex<Option<(MeetingId, String)>>> = Arc::new(Mutex::new(None));
     let notes = Arc::new(Mutex::new(Notes::default()));
@@ -1360,14 +1389,13 @@ pub(crate) fn startup(app: &AppHandle) {
         .name("live-startup".into())
         .spawn(move || {
             let live = handle(&app);
-            let (items, error) = match recover_meetings(&app) {
+            let (items, error) = match live.recover(|| recover_meetings(&app)) {
                 Ok(items) => (items, None),
                 Err(e) => {
                     log::error!("crash recovery failed: {e}");
                     (Vec::new(), Some(e))
                 }
             };
-            live.set_recovered();
             crate::maintenance::finish_recovery(&app, items, error);
             let (.., demo) = app_parts(&app);
             if demo {
@@ -2086,6 +2114,7 @@ mod tests {
         let _ = store.delete_meeting(m);
 
         let live = LiveState::new();
+        live.set_recovered();
         lock(&live.slot).phase = Phase::Stopping;
         let (out, left) = live.settle(rec.stop(), "Standup");
         assert_eq!(left, Some(m));
@@ -2104,6 +2133,39 @@ mod tests {
         assert!(live.failed_stops.forget(m) && !live.failed_stops.forget(m));
         assert!(!live.is_finishing() && live.view(false).unfinished.is_empty());
         assert_eq!(live.rerun_blocker(m), None);
+    }
+
+    #[test]
+    fn a_recovery_is_over_whatever_happens_in_it() {
+        let live = LiveState::new();
+        // Its files must not be moved meanwhile, nor the program restarted.
+        assert_eq!(live.recover(|| Ok(live.is_finishing())), Ok(true));
+        assert!(!live.is_finishing());
+
+        let live = LiveState::new();
+        let why = live.recover::<()>(|| panic!("on purpose")).unwrap_err();
+        assert!(why.contains("ended unexpectedly"), "{why}");
+        // A recording can start.
+        assert!(live.wait_recovered(Duration::ZERO));
+        assert!(!live.is_finishing());
+    }
+
+    #[test]
+    fn no_recording_starts_in_a_data_folder_that_is_moved() {
+        let live = LiveState::new();
+        // The move began after the user pressed Record.
+        let why = live.begin(|| true).unwrap_err();
+        assert!(why.contains("being moved"), "{why}");
+        assert_eq!(live.phase(), Phase::Idle);
+        // The other way round the move sees the recording.
+        let sees = || {
+            assert!(live.is_recording());
+            false
+        };
+        assert_eq!(live.begin(sees), Ok(()));
+        let why = live.begin(|| false).unwrap_err();
+        assert!(why.contains("already running"), "{why}");
+        assert_eq!(live.phase(), Phase::Starting);
     }
 
     #[test]

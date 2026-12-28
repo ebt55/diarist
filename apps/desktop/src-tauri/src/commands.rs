@@ -1466,7 +1466,7 @@ async fn copy_data_root(
         return Err("Stop the recording first.".into());
     }
     if crate::live::handle(&app).is_finishing() {
-        return Err("Diarist is still finishing a recording. Try again in a few minutes.".into());
+        return Err(crate::live::FINISHING.into());
     }
     if jobs.0.running().is_some() || !jobs.0.queued().is_empty() {
         return Err("Wait until the queued transcriptions have finished.".into());
@@ -1774,11 +1774,16 @@ fn update_busy_message(running: Option<&str>, queued: usize) -> Option<String> {
     }
 }
 
-/// Why an update cannot start now: a recording, or an import or post-pass
-/// queued or running (the restart would end it).
+/// Why an update cannot start now: a recording that runs or is still being
+/// finished, or an import or post-pass queued or running (the restart would
+/// end it).
 fn update_blocker(app: &AppHandle) -> Option<String> {
-    if crate::live::handle(app).is_recording() {
+    let live = crate::live::handle(app);
+    if live.is_recording() {
         return Some("Stop the recording before updating.".into());
+    }
+    if live.is_finishing() {
+        return Some(crate::live::FINISHING.into());
     }
     if closing::has_unsaved_text(app) {
         return Some(closing::REFUSED.into());
