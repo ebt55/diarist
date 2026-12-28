@@ -1630,13 +1630,9 @@ impl EventLoop {
                 self.anchors_due = total + ANCHOR_BATCH;
             }
             Err(e) => {
+                // Nothing is lost, and there is nothing the user could do.
                 self.anchors_due = total + ANCHOR_RETRY;
-                for channel in [Channel::Mic, Channel::Loopback] {
-                    self.sink.warning(&LiveWarning::Capture {
-                        channel,
-                        message: format!("clock anchors: {e}"),
-                    });
-                }
+                log::warn!("live meeting {}: clock anchors: {e}", self.meeting);
             }
         }
     }

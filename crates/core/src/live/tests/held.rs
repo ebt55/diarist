@@ -56,8 +56,8 @@ fn a_database_held_for_half_a_minute_costs_no_sound() {
     // Both channels play the same.
     store.set_setting(settings::ECHO_MODE, "off").unwrap();
     noise(&mut ctx);
-    let sink = Arc::new(Sink::default());
-    let rec = Recorder::start(ctx.clone(), StartOptions::default(), sink).unwrap();
+    let sink = Arc::new(WarnSink::default());
+    let rec = Recorder::start(ctx.clone(), StartOptions::default(), sink.clone()).unwrap();
     let (m, folder) = (rec.meeting_id(), rec.folder().to_path_buf());
     let wait = Duration::from_secs(10);
     wait_until(wait, || rec.status().revisions.len() == 2);
@@ -82,6 +82,9 @@ fn a_database_held_for_half_a_minute_costs_no_sound() {
     let i = &out.issues;
     assert_eq!((i.gaps, i.gap_ms, i.jumps), (0, 0, 0));
     assert!(i.unsaved > 0, "words were refused: they are made again");
+    // The clock is a matter for the log.
+    let warnings = format!("{:?}", sink.warnings.lock().unwrap());
+    assert!(!warnings.contains("clock"), "{warnings}");
     let report = out.post_pass.wait(Duration::from_secs(60)).unwrap();
     let report = report.unwrap();
 
