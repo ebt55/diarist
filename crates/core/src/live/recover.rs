@@ -36,6 +36,7 @@
 //! row) does not hold up the others: [`Recovery::failed`] has it.
 
 use std::io::ErrorKind;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -51,7 +52,7 @@ use super::{
 use crate::audio::flac::part_path;
 use crate::audio::wav::repair_header;
 use crate::engine::Engine;
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::pipeline::NOT_SHOWN;
 use crate::punct::rebuild::descends_from;
 use crate::settings;
@@ -230,12 +231,20 @@ pub fn recover_with(
             MeetingStatus::Done | MeetingStatus::Failed => recover_finished(&ctx, m.id),
         }
     };
+    // A panic ends only the meeting it happens in.
+    let tried = |m: &MeetingSummary| {
+        let recovered = || match needs_recovery(store, &ctx.data_root, m) {
+            true => one(m),
+            false => Ok(None),
+        };
+        catch_unwind(AssertUnwindSafe(recovered)).unwrap_or_else(|_| {
+            let why = "recovering it ended unexpectedly (the log says more)";
+            Err(CoreError::Engine(why.into()))
+        })
+    };
     let mut out = Recovery::default();
     for m in store.list_meetings()? {
-        if !needs_recovery(store, &ctx.data_root, &m) {
-            continue;
-        }
-        match one(&m) {
+        match tried(&m) {
             Ok(done) => out.done.extend(done),
             Err(e) => {
                 log::error!("meeting {} ({}) is not recovered: {e}", m.id, m.status);

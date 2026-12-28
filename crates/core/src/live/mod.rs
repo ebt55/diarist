@@ -100,6 +100,7 @@ pub use views::{
 };
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -1341,7 +1342,21 @@ pub(crate) fn submit_post_pass(ctx: &LiveContext, job: PostPassJob, front: bool)
                 f(e);
             }
         };
-        let result = run_post_pass(&*store, &*engine, &job, token, &emit);
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            run_post_pass(&*store, &*engine, &job, token, &emit)
+        }));
+        let Ok(result) = ended else {
+            // How far it got is for [`recover_stopped`] to see: the meeting
+            // stays `processing`.
+            let why = "making the final transcript ended unexpectedly (the log says more)";
+            emit(JobEvent::Error {
+                job_id: job.job_id.clone(),
+                meeting_id: Some(job.meeting),
+                message: why.into(),
+            });
+            let _ = tx.send(Err(why.into()));
+            return;
+        };
         match &result {
             Ok(report) => emit(JobEvent::Done {
                 job_id: job.job_id.clone(),

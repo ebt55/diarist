@@ -512,9 +512,10 @@ fn store_transcript(
         insist(|| store.set_echo_dropped(run.id, dropped))?;
     }
     insist(|| store.insert_transcript(run.id, transcript))?;
-    let shown = mark_and_show(store, m, run.id);
     // One without words that is not marked cannot be told from half a run.
-    new.is_stored = shown.is_ok() || !transcript.words.is_empty();
+    new.is_stored = !transcript.words.is_empty();
+    let shown = mark_and_show(store, m, run.id);
+    new.is_stored |= shown.is_ok();
     let switch = match shown {
         Err(e) if new.is_stored => {
             log::error!("meeting {m}: run {} is stored but not marked: {e}", run.id);

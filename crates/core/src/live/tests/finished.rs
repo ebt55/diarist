@@ -97,6 +97,17 @@ fn dies_at(db: &Shared, write: &'static str) -> Shared {
     })
 }
 
+/// `write` panics once, as a fault in the program would.
+fn panics_at(db: &Shared, write: &'static str) -> Shared {
+    let is_over = AtomicBool::new(false);
+    watched(db, move |name| {
+        if name == write && !is_over.swap(true, Ordering::SeqCst) {
+            panic!("on purpose");
+        }
+        Ok(())
+    })
+}
+
 /// The post-pass engine: a word a second, of two speakers one after the other
 /// when it diarizes.
 #[derive(Default)]
@@ -496,6 +507,35 @@ fn no_failed_write_of_a_run_again_costs_anything() {
                 }
             }
         });
+    }
+}
+
+/// A meeting is not lost for the rest of the run, nor its transcript for good.
+#[test]
+fn a_panic_in_a_post_pass_is_a_failure_like_any_other() {
+    for write in [
+        "set_run_origin",
+        "insert_transcript",
+        "complete_run",
+        "add_audio_track",
+        "set_meeting_status",
+    ] {
+        for now in [true, false] {
+            both(|db| {
+                let m = meet(&db);
+                let ctx = m.ctx(panics_at(&db, write));
+                let handle = submit_post_pass(&ctx, m.job(true), true);
+                let ended = handle.wait(Duration::from_secs(60)).expect("an answer");
+                let why = ended.unwrap_err();
+                assert!(why.contains("ended unexpectedly"), "{write}: {why}");
+                assert!(matches!(m.ended(), JobEvent::Error { .. }), "{write}");
+                m.go_on(now, write);
+                m.is_final(write);
+                // What was transcribed is kept.
+                let was_stored = !["set_run_origin", "insert_transcript"].contains(&write);
+                assert_eq!(m.says.jobs(), if was_stored { 2 } else { 4 }, "{write}");
+            });
+        }
     }
 }
 
@@ -1002,6 +1042,26 @@ fn one_meeting_that_cannot_be_recovered_does_not_hold_up_the_next() {
 }
 
 #[test]
+fn a_panic_in_the_recovery_of_one_meeting_ends_only_that_one() {
+    both(|db| {
+        let all = meetings(&db, 3);
+        let ctx = all[0].ctx(panics_at(&db, "set_current_run"));
+        let engine = Arc::clone(&ctx.file_engine);
+        let mut got = recover_with(&ctx, &|_| Arc::clone(&engine)).unwrap();
+        wait_for(&got.done);
+        assert_eq!((got.done.len(), got.failed.len()), (2, 1));
+        let failed = got.failed.remove(0);
+        assert!(failed.to_string().contains("ended unexpectedly"));
+        let done = recover_stopped(&all[0].next(), failed).unwrap().unwrap();
+        wait_for(&[done]);
+        for m in &all {
+            assert_eq!(m.status(), MeetingStatus::Done);
+            assert_eq!(db.get_run(m.shown()).unwrap().kind, RunKind::PostPass);
+        }
+    });
+}
+
+#[test]
 fn a_meeting_with_a_damaged_row_fails_alone_at_every_start() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("diarist.db");
@@ -1104,3 +1164,5 @@ fn the_live_run_goes_once_nobody_needs_it() {
         }
     });
 }
+
+// ---- the power goes ------------------------------------------------------------------
