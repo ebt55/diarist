@@ -2,7 +2,7 @@
 
 All notable changes to Diarist. Versions follow semantic versioning.
 
-## [0.1.0-beta.8] - 2026-12-28
+## [0.1.0-beta.8] - 2026-12-29
 
 The eighth beta pre-release. You can now correct a transcript: fix the
 words, move a line to another speaker, split it or join it with the next.

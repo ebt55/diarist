@@ -207,7 +207,8 @@ changed, for example because the disk is full or another program is using the
 file, a message says why and what to do, and Diarist closes. Your recordings
 and transcripts stay as they were. A message also comes if the data folder is
 on a drive that is not connected, and if the database is damaged: then it
-names the newest copy that can still be read, and says how to go back to it.
+names the newest copy that can still be read, if there is one, and says what
+to do.
 
 **Going back to 0.1.0-beta.7.** It cannot open the changed database, and does
 not start with it. The copy brings back everything as it was before the update.

@@ -158,17 +158,18 @@ fn newer(db: &Path) -> String {
     }
 }
 
+/// Whether a database can be read to its end.
+pub(super) fn is_whole(db: &Path) -> bool {
+    let check =
+        |conn: Connection| conn.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0));
+    let checked = Connection::open(sqlite_path(db)).and_then(check);
+    checked.is_ok_and(|answer| answer == "ok")
+}
+
 /// What to do with a database that cannot be read any more.
 fn damaged(db: &Path) -> String {
-    let is_whole = |copy: &String| {
-        let whole = |conn: Connection| {
-            conn.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))
-        };
-        let checked = Connection::open(sqlite_path(&db.with_file_name(copy))).and_then(whole);
-        checked.is_ok_and(|answer| answer == "ok")
-    };
     // An upgrade can be the first to meet the damage, and its copy has it, too.
-    match copies(db).find(is_whole) {
+    match copies(db).find(|copy| is_whole(&db.with_file_name(copy))) {
         Some(copy) => format!(
             "Go back to the copy that Diarist made before an update. What you recorded or \
              corrected since is missing then:\n{}",
@@ -364,6 +365,35 @@ mod tests {
             &["may not write to its file", "Allow your Windows"],
         );
         assert_eq!(why(&db), None);
+    }
+
+    /// The upgrade is the first to meet the damage: its own copy has it, too,
+    /// so the older one stays.
+    #[test]
+    fn the_last_good_copy_of_a_damaged_database_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("diarist.db.bak-3");
+        std::fs::rename(at_version(dir.path(), 3), &good).unwrap();
+        let before = std::fs::read(&good).unwrap();
+        let db = at_version(dir.path(), 5);
+        let page: u32 = Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT rootpage FROM sqlite_master WHERE name = 'speakers'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut bytes = std::fs::read(&db).unwrap();
+        let end = page as usize * 4_096;
+        bytes[end - 4_096..end].fill(0x5a);
+        std::fs::write(&db, bytes).unwrap();
+        // Twice: nobody has done anything about it yet.
+        for _ in 0..2 {
+            let text = why(&db).expect("it opens");
+            has(&text, &["is damaged", "Copy diarist.db.bak-3 and name"]);
+            assert_eq!(std::fs::read(&good).unwrap(), before);
+        }
     }
 
     #[cfg(windows)]

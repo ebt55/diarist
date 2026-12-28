@@ -593,9 +593,9 @@ pub const RELEASED_SCHEMA: u32 = 6;
 
 /// Before pending migrations run on an existing database (schema version
 /// 1 or later), copies it with the backup API to `<db>.bak-<version>` next to
-/// it and deletes older copies, except the one of [`RELEASED_SCHEMA`]. A
-/// copy that cannot be made stops the open: the migration does not run
-/// without one.
+/// it and, if that copy is whole, deletes older ones, except the one of
+/// [`RELEASED_SCHEMA`]. A copy that cannot be made stops the open: the
+/// migration does not run without one.
 fn backup_before_migration(conn: &Connection, db: &Path) -> StoreResult<Option<PathBuf>> {
     loop {
         let current = user_version(conn)?;
@@ -631,12 +631,20 @@ fn copy_at_version(conn: &Connection, db: &Path, version: u32) -> StoreResult<Op
         .map_err(|e| StoreError::Backend(format!("rename backup to {}: {e}", dest.display())))?;
     // The copy the last release can open stays, whatever came after it.
     let released = format!("{prefix}{RELEASED_SCHEMA}");
+    let mut older = Vec::new();
     if let Some(dir) = db.parent().and_then(|d| std::fs::read_dir(d).ok()) {
         for entry in dir.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with(&prefix) && entry.path() != dest && name != released {
-                let _ = std::fs::remove_file(entry.path());
+                older.push(entry.path());
             }
+        }
+    }
+    // The copy of a damaged database is damaged: an older one may be the last
+    // that is good.
+    if !older.is_empty() && opening::is_whole(&dest) {
+        for copy in older {
+            let _ = std::fs::remove_file(copy);
         }
     }
     Ok(Some(dest))
