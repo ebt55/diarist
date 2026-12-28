@@ -8,7 +8,9 @@ pooled deletions per offset, the band (the largest magnitude), and the gaps of
 
 Every config must have been scored (`run.py --metrics-only`), so that
 metrics.json exists; the gap lists are recomputed from transcript.json with the
-run's audio_shift_ms moved back, exactly as run.py's score() reads it.
+run's audio_shift_ms moved back, exactly as run.py's score() reads it. The
+first lines say when and on which runtime and device the runs were made: the
+band means nothing when they differ.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import EVAL_DIR, interpolate_words, load_sessions  # noqa: E402
+import identity as I  # noqa: E402
 import metrics as M  # noqa: E402
 import run as R  # noqa: E402
 
@@ -68,6 +71,8 @@ def main() -> None:
             rows[c][sid] = {k: m[k] for k in ("w_del", "w_ins", "w_sub", "wer", "cpwer", "gaps", "gaps_5s", "ref_words")}
     gaps = {c: {sid: long_gaps(sessions[sid], c) for sid in ids} for c in configs}
     out = {"base": a.base, "sessions": ids, "configs": {}}
+    print(*I.stored_runs_note({f"{c}/{sid}": m for c in configs for sid in ids if (m := I.read_run(R.run_dir(c, sid)))}),
+          "", sep="\n")
     print("| Session | " + " | ".join(configs) + " |")
     print("|---|" + "---|" * len(configs))
     for sid in ids:

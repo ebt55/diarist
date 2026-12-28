@@ -8,6 +8,7 @@ inflates the number; wait_idle() refuses to start while another GPU job runs.
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import threading
@@ -34,6 +35,37 @@ def used_mib() -> int | None:
         return None
     vals = [int(x) for x in out.split() if x.strip().isdigit()]
     return vals[0] if vals else None
+
+
+def nvidia_adapters() -> list[dict]:
+    """{name, driver} per NVIDIA GPU, in nvidia-smi's order ([] without it).
+    used_mib() and Sampler read the first one."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=30,
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    rows = [[x.strip() for x in ln.rsplit(",", 1)] for ln in out.splitlines() if "," in ln]
+    return [{"name": name, "driver": driver} for name, driver in rows]
+
+
+def windows_adapters() -> list[dict]:
+    """{name, driver, vendor} per display adapter as Windows lists them ([] on
+    other systems)."""
+    query = "Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion,AdapterCompatibility | ConvertTo-Json -Compress"
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", query],
+            capture_output=True, text=True, timeout=60,
+        ).stdout
+        rows = json.loads(out or "[]")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+    rows = rows if isinstance(rows, list) else [rows]
+    return [{"name": str(r.get("Name") or "").strip(), "driver": r.get("DriverVersion"), "vendor": r.get("AdapterCompatibility")}
+            for r in rows]
 
 
 def utilisation_median(samples: int = 10, interval_s: float = 0.5) -> int | None:

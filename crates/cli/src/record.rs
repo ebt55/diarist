@@ -6,11 +6,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use diarist_core::audio::capture::{self, find_device, DeviceFlow};
-use diarist_core::engine::{NemoWsLiveEngine, ServeConfig, ServeSupervisor};
+use diarist_core::engine::{
+    batching_json, batching_text, NemoWsLiveEngine, ServeConfig, ServeSupervisor,
+};
 use diarist_core::gpu;
 use diarist_core::live::{
-    DegradedUpdate, DeviceChange, DeviceSelection, LevelsUpdate, LiveContext, LiveSink,
-    LiveWarning, Recorder, StartOptions, WordsUpdate, MIN_FREE_BYTES, MIN_FREE_VRAM_MB,
+    DegradedCause, DegradedUpdate, DeviceChange, DeviceSelection, LevelsUpdate, LiveContext,
+    LiveSink, LiveWarning, Recorder, StartOptions, WordsUpdate, MIN_FREE_BYTES, MIN_FREE_VRAM_MB,
 };
 use diarist_core::models;
 use diarist_core::pipeline::JobQueue;
@@ -121,10 +123,19 @@ impl LiveSink for CliSink {
     }
 
     fn degraded(&self, u: &DegradedUpdate) {
-        if u.degraded {
-            eprintln!("!! {}: {}", u.channel, u.reason);
-        } else {
-            eprintln!("!! {}: live transcription resumed", u.channel);
+        match (u.degraded, u.cause) {
+            (true, DegradedCause::NoTextAlone) => eprintln!(
+                "-- {}: {}. Normal for {}. Speech will be in the transcript after Stop",
+                u.channel,
+                u.reason,
+                if u.channel == Channel::Mic {
+                    "typing or noise"
+                } else {
+                    "music"
+                }
+            ),
+            (true, _) => eprintln!("!! {}: {}", u.channel, u.reason),
+            (false, cause) => eprintln!("-- {}: {}", u.channel, cause.over()),
         }
     }
 
@@ -241,9 +252,11 @@ pub fn record(ctx: &Ctx, args: RecordArgs) -> CliResult {
         eprintln!("warning: live lookahead: {why}");
     }
     cfg.right_context = lookahead.right_context;
+    let batching = cfg.batching();
     eprintln!(
-        "live lookahead {}",
-        diarist_core::protocol::lookahead_text(cfg.right_context.map(i64::from))
+        "live lookahead {} | ASR batching {}",
+        diarist_core::protocol::lookahead_text(cfg.right_context.map(i64::from)),
+        batching_text(batching)
     );
     cfg.idle_timeout = None;
     cfg.log_path = Some(ctx.paths.logs().join("serve.log"));
@@ -274,6 +287,7 @@ pub fn record(ctx: &Ctx, args: RecordArgs) -> CliResult {
             "adapter": "nemo-ws",
             "models": {"asr": sel.asr_file.display_name, "diarizer": sel.diarizer_file.display_name},
             "device": device,
+            "live_batching": batching_json(batching),
         }),
         live_right_context: supervisor.config().right_context,
         on_job_event: Some(Arc::new(|e| {
@@ -363,15 +377,7 @@ pub fn record(ctx: &Ctx, args: RecordArgs) -> CliResult {
         out.issues,
         out.feed_dropped
     );
-    eprintln!(
-        "post-pass {} (job {})",
-        if out.post_pass.transcribe {
-            "running"
-        } else {
-            "skipped (post_pass_mode = on_issues, clean recording)"
-        },
-        out.post_pass.job_id
-    );
+    eprintln!("{} (post-pass job {})", out.message, out.post_pass.job_id);
     let result = out
         .post_pass
         .wait(Duration::from_secs(3_600))

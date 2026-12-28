@@ -403,12 +403,15 @@ class AppState {
 
   /** Process-again jobs (plan 16 section 12.5 J) and the audio each reads, until they end. */
   #againJobs = new Map<string, RerunAudio>();
+  /** Jobs that ended: the command that queued one can answer after its last event. */
+  #endedJobs = new Set<string>();
 
   /**
    * Registers a post-pass the app just queued (Stop, Retry; `again`: "Process again" from that
    * audio, whose end is told in its own words, once, open meeting or not).
    */
   trackPostPass(jobId: string, meetingId: MeetingId, title: string, again?: RerunAudio): void {
+    if (this.#endedJobs.has(jobId)) return;
     if (again) this.#againJobs.set(jobId, again);
     this.#upsertJob(jobId, { kind: "postpass", meetingId, name: title || "Recording" });
     if (this.postPassErrors.has(meetingId)) {
@@ -494,6 +497,7 @@ class AppState {
       if (first) void this.refreshMeetings();
       return;
     }
+    this.#endedJobs.add(e.job_id);
     this.jobs = this.jobs.filter((j) => j.id !== e.job_id);
     const pp = this.postPasses.find((p) => p.job_id === e.job_id);
     const again = this.#againJobs.get(e.job_id) ?? null;

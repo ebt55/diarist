@@ -44,6 +44,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import EVAL_DIR, WORK, interpolate_words, load_sessions, normalize_token, read_seglst  # noqa: E402
+import identity as I  # noqa: E402
 import metrics as M  # noqa: E402
 
 
@@ -153,7 +154,7 @@ def cmd_pick(a) -> None:
             zoom_vtt_to_ref.convert(s.vtt, sid, WORK / "refs")
         labels = list(json.loads(meta_p.read_text(encoding="utf-8"))["labels"])
         names = name_tokens(labels)
-        tr = Path(a.runs_dir) / a.config / sid / "transcript.json"
+        tr = I.current(Path(a.runs_dir) / a.config / sid) / "transcript.json"
         if not tr.is_file():
             print(f"| {s.label} | no cached run |")
             continue

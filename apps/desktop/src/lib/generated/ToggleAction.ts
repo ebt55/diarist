@@ -3,4 +3,4 @@
 /**
  * What the global shortcut or the tray did.
  */
-export type ToggleAction = "started" | "stopped" | "failed" | "confirm_stop" | "stop_armed";
+export type ToggleAction = "started" | "stopped" | "failed" | "stop_failed" | "confirm_stop" | "stop_armed";
