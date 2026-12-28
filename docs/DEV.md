@@ -563,6 +563,14 @@ meetings a crash left behind:
   since those words exist only in the live run). Without such a `post_pass`
   run the live run becomes current with `engine_info.recovery` explaining
   why. The meeting is done.
+- WAVs that are gone while `playback.flac` is there and the database does not
+  know it (a power cut: the database can be older than the files, docs/02,
+  "Power cuts"): both WAVs are decoded from the FLAC first, if it is whole.
+- A WAV that another program holds is not gone. The meeting stays unfinished,
+  says which file is in use, and waits for the next try.
+
+A meeting that cannot be recovered, a panic included, does not hold up the
+next one; it is listed as unfinished (below).
 
 Before the first import can be queued, every launch also marks imports
 left in `processing` as failed and deletes the runs an interrupted
@@ -595,9 +603,10 @@ finished like a failed Stop.
 
 Only a recorder that is gone, a post-pass that is over or a recovery that
 failed leaves a `StopFailed`, and a try takes it, so no try can reach a
-meeting that is being recorded, nor one that another try has. Meanwhile the
-data folder cannot be moved. With the window hidden a Windows notification
-says that Stop failed, and later how it went.
+meeting that is being recorded, nor one that another try has. Meanwhile, and
+until the recovery at launch is over, the data folder cannot be moved and no
+update can be installed. With the window hidden a Windows notification says
+that Stop failed, and later how it went.
 
 To try it with a scratch data root (`DIARIST_DATA_DIR`), hold the lock
 during a recording with `sqlite3 "<data folder>\diarist.db"` and `BEGIN
