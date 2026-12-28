@@ -526,6 +526,96 @@ fn a_stall_whose_post_pass_fails_keeps_the_audio_for_a_retry() {
     drop(r.ctx);
 }
 
+/// Hears on both channels what [`HEALTHY`] says, but fails at first.
+#[derive(Default)]
+struct SecondTime(AtomicBool);
+
+impl Engine for SecondTime {
+    fn transcribe_file(&self, job: FileJob) -> crate::error::Result<Receiver<EngineEvent>> {
+        if !self.0.swap(true, Ordering::SeqCst) {
+            return Err(CoreError::Engine("fake crash".into()));
+        }
+        let secs = hound::WavReader::open(&job.wav_path).unwrap().duration() / 16_000;
+        let word = |s: u64| EngineWord {
+            t0_us: s * 1_000_000,
+            t1_us: s * 1_000_000 + 900_000,
+            text: format!("word{s}"),
+            conf: None,
+            spk: job.diarize.then(|| "spk_0".to_owned()),
+        };
+        let (tx, rx) = channel();
+        let _ = tx.send(EngineEvent::Utterance {
+            job_id: job.job_id.clone(),
+            channel: Channel::Source,
+            utt: 0,
+            rev: 0,
+            words: (0..u64::from(secs)).map(word).collect(),
+        });
+        let _ = tx.send(EngineEvent::Done {
+            job_id: job.job_id,
+            stats: JobStats::default(),
+        });
+        Ok(rx)
+    }
+    fn cancel(&self, _: JobId) {}
+    fn info(&self) -> EngineInfo {
+        EngineInfo::default()
+    }
+}
+
+#[test]
+fn what_the_user_did_is_still_there_when_the_missing_text_comes() {
+    let r = start_with(DEAD, HEALTHY, "on_issues", short(), |ctx| {
+        ctx.store.set_setting(settings::ECHO_MODE, "off").unwrap();
+        ctx.file_engine = Arc::new(SecondTime::default());
+    });
+    let m = r.rec.meeting_id();
+    let live = r.store.get_meeting(m).unwrap().current_run.unwrap().id;
+    std::thread::sleep(Duration::from_millis(4_300));
+    let speakers = r.store.run_speakers(live).unwrap();
+    // On one of their lines, as the live view does it.
+    let them = speakers.iter().find(|s| s.channel == Channel::Loopback);
+    r.store
+        .rename_speaker_at(them.unwrap().id, "Anna", 1_000, 1_900)
+        .unwrap();
+    let out = r.rec.stop().unwrap();
+    assert!(out.post_pass.transcribe, "promoted: {:?}", out.issues);
+    let first = out.post_pass.wait(Duration::from_secs(30)).unwrap();
+    assert!(first.unwrap_err().contains("fake crash"));
+
+    // The live transcript is all there is. A word of it is put right.
+    let page = r.store.transcript_page(m, 0, u32::MAX).unwrap();
+    let line = page.lines.iter().find(|l| l.text.contains("word2"));
+    let line = line.unwrap();
+    let at = crate::views::ShownAt {
+        meeting_id: m,
+        run_id: page.run_id.unwrap(),
+        rev: page.rev,
+        undo_since: page.rev,
+    };
+    let change = crate::views::Correction::EditText {
+        line: line.id,
+        text: line.text.replace("word2", "Straße"),
+    };
+    let done = r.store.correct(&at, &change).unwrap();
+    assert!(matches!(done, crate::views::Corrected::Applied(_)));
+
+    let again = rerun_post_pass(&r.ctx, m).unwrap();
+    again.wait(Duration::from_secs(30)).unwrap().unwrap();
+    let lines = r.store.get_segments(m, 0, u32::MAX).unwrap();
+    let said = |channel: Channel, text: &str| {
+        let mut on = lines.iter().filter(|l| l.channel == channel);
+        on.any(|l| l.text.contains(text))
+    };
+    assert!(said(Channel::Mic, "word2"), "the missing text: {lines:?}");
+    assert!(said(Channel::Loopback, "Straße") && !said(Channel::Loopback, "word2"));
+    let d = r.store.get_meeting(m).unwrap();
+    assert_ne!(d.current_run.unwrap().id, live);
+    let mut names = d.speakers.iter().filter_map(|s| s.display_name.as_deref());
+    assert_eq!(names.next(), Some("Anna"));
+    drop(r.ctx);
+}
+
 /// What `feeds` tells the sink: channel and cause, none when it ended.
 fn tell(
     feeds: &mut Feeds,

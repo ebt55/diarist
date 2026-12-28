@@ -13,6 +13,8 @@ pub(crate) struct Watched<'a> {
     store: &'a dyn RunStore,
     before: Before<'a>,
     before_read: Before<'a>,
+    /// Instead of what a switch expects.
+    expect: Option<Expect>,
 }
 
 impl<'a> Watched<'a> {
@@ -24,6 +26,7 @@ impl<'a> Watched<'a> {
             store,
             before: Box::new(before),
             before_read: Box::new(|_| Ok(())),
+            expect: None,
         }
     }
 
@@ -34,6 +37,14 @@ impl<'a> Watched<'a> {
     ) -> Self {
         Self {
             before_read: Box::new(before),
+            ..Self::new(store, |_| Ok(()))
+        }
+    }
+
+    /// No switch finds what it expects, so what is finished has to wait.
+    pub fn refusing(store: &'a dyn RunStore) -> Self {
+        Self {
+            expect: Some(Expect::Run(RunId(-1))),
             ..Self::new(store, |_| Ok(()))
         }
     }
@@ -103,8 +114,6 @@ impl RunStore for Watched<'_> {
         fn edit_runs(run: RunId) -> Vec<EditRun>;
         fn pending_run(meeting: MeetingId) -> Option<RunId>;
         fn needed_as_evidence(run: RunId) -> bool;
-        fn carry_over(from_run: RunId, to_run: RunId) -> CarryOverReport;
-        fn carry_over_identity(from_run: RunId, to_run: RunId) -> CarryOverReport;
         fn run_segments(run: RunId) -> Vec<Segment>;
         fn run_words(run: RunId) -> Vec<Word>;
         fn line_words(run: RunId, from_seq: i64, to_seq: i64) -> Vec<Word>;
@@ -120,8 +129,6 @@ impl RunStore for Watched<'_> {
         fn backup(dest: &Path) -> ();
     }
     writes! {
-        fn activate(m: MeetingId, run: RunId, expect: Expect) -> Activation;
-        fn complete_run(m: MeetingId, run: RunId, expect: Expect) -> Completion;
         fn delete_run(run: RunId) -> ();
         fn set_run_origin(run: RunId, operation: Operation, parent: Option<RunId>) -> ();
         fn give_person(meeting: MeetingId, person: i64, to: SpeakerId) -> ();
@@ -136,5 +143,16 @@ impl RunStore for Watched<'_> {
         fn delete_audio_track(track: TrackId) -> ();
         fn set_run_engine_info(run: RunId, engine_info: serde_json::Value) -> ();
         fn add_clock_anchors(anchors: &[ClockAnchor]) -> ();
+    }
+
+    fn activate(&self, m: MeetingId, run: RunId, expect: Expect) -> StoreResult<Activation> {
+        (self.before)("activate")?;
+        self.store.activate(m, run, self.expect.unwrap_or(expect))
+    }
+
+    fn complete_run(&self, m: MeetingId, run: RunId, expect: Expect) -> StoreResult<Completion> {
+        (self.before)("complete_run")?;
+        self.store
+            .complete_run(m, run, self.expect.unwrap_or(expect))
     }
 }

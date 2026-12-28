@@ -13,9 +13,9 @@ use super::commands::{self, Anchor};
 use super::corrections::{EditRow, Identity};
 use super::live::{latest_revisions, live_row, transcript_from_live};
 use super::{
-    is_hex_color, names, pick_playback_track, switch, Activation, CarryOverReport, Completion,
-    Expect, NewAudioTrack, NewMeeting, NewTranscript, Operation, OriginalWords, RunStore,
-    ScannedModelFile, Store, StoreError, StoreResult,
+    is_hex_color, names, pick_playback_track, switch, Activation, Completion, Expect,
+    NewAudioTrack, NewMeeting, NewTranscript, Operation, OriginalWords, RunStore, ScannedModelFile,
+    Store, StoreError, StoreResult,
 };
 use crate::corrections::Base;
 use crate::protocol::EngineWord;
@@ -1032,15 +1032,6 @@ impl RunStore for MemoryStore {
 
     fn heard(&self, run: RunId) -> StoreResult<Base> {
         commands::heard(&mut *self.lock()?, run)
-    }
-
-    fn carry_over(&self, from_run: RunId, to_run: RunId) -> StoreResult<CarryOverReport> {
-        let meeting = self.get_run(to_run)?.meeting_id;
-        self.transact(meeting, |b| switch::rehearse(b, from_run, to_run))
-    }
-
-    fn carry_over_identity(&self, from_run: RunId, to_run: RunId) -> StoreResult<CarryOverReport> {
-        self.carry_over(from_run, to_run)
     }
 
     fn activate(&self, meeting: MeetingId, run: RunId, expect: Expect) -> StoreResult<Activation> {

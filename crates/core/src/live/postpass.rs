@@ -5,16 +5,20 @@
 //! (speaker `me`, diarized only with `diarize_mic`), word times mapped from
 //! channel time to meeting time through the clock anchors, each channel
 //! segmented on its own and the segments ordered by start time
-//! ([`build_transcript_channels`]) into a `post_pass` run, names and edits carried
-//! over from the live run, the new run made current, the stereo
-//! `playback.flac` (left mic, right loopback) encoded and registered, the
-//! WAVs deleted, and the live run deleted unless `keep_live_runs` or a
-//! display name of the live run reached nobody in the new run (counted in
-//! the new run's `engine_info.unplaced_names`, and logged with the rest of
-//! the carry-over's counts) or, for a promoted live run, the loop collapse
-//! removed a word (below). With
+//! ([`build_transcript_channels`]) into a `post_pass` run, which is then shown
+//! with the names and corrections ([`RunStore::complete_run`]). Then the audio
+//! work: the stereo `playback.flac` (left mic, right loopback) encoded and
+//! registered, the WAVs deleted, and the live run deleted unless
+//! `keep_live_runs`, or somebody still needs it ([`live_run_is_spent`]). With
 //! `transcribe = false` (`post_pass_mode = on_issues` and a clean
 //! recording) the live run is promoted instead and only the audio work runs.
+//!
+//! From the moment its words are stored the new run is finished, whatever fails
+//! after it: it is never deleted, made again or called failed. If it cannot be
+//! shown it waits ([`RunStore::pending_run`]), and the rest goes on; if the
+//! audio cannot be stored, the WAVs stay. [`PostPassReport::note`] says so, and
+//! the next start does what is left ([`super::recover`]).
+//!
 //! Words that come back mostly unknown-token markers fail the post-pass
 //! before anything is stored ([`CoreError::UnknownTokens`]): the live run
 //! and the WAVs stay, so it can run again.
@@ -23,16 +27,14 @@
 //! the echo step and the unknown-token check, before segmentation, both
 //! channels are punctuated, each as its own stream
 //! ([`crate::punct::punctuate_loaded`]); the report is the run's
-//! `engine_info.punctuation`, and `echo_dropped` keeps the raw words. Names
-//! carry over from the meeting's current run when it is a copy of the live
-//! run (Restore, a punctuation rebuild; plan 16 section 3.9 step 7), else
-//! from the live run. With `transcribe = false` and a punctuator that
+//! `engine_info.punctuation`, and `echo_dropped` keeps the raw words. With
+//! `transcribe = false` and a punctuator that
 //! changes the text of at least one word, the live run is not promoted as
-//! it is: a `post_pass` run is built from its words (each under the speaker
-//! row of its own segment, `punct::rebuild::source_run`), punctuated, with
-//! `promoted_live`, the live run's `engine_info.echo` and `echo_dropped`,
-//! every speaker row carried by identity; it becomes current and the live
-//! run goes as after a transcribing post-pass. Without a punctuator (or
+//! it is: a `post_pass` run is built from the words the models heard (each
+//! under the speaker row of its own segment, `punct::rebuild::source_run`),
+//! punctuated, with `promoted_live`, the live run's `engine_info.echo` and
+//! `echo_dropped`; it is shown and the live run goes as after a transcribing
+//! post-pass. Without a punctuator (or
 //! `off`), or when no word changed (a language the model does not cover, a
 //! failure, nothing to mark), the live run is promoted as before.
 //!
@@ -100,14 +102,14 @@
 //! never over WAVs that are there, each channel cut back to its stored
 //! length), then runs as above, and never encodes, moves or deletes the
 //! FLAC or touches its row. Every step that can fail comes before its run
-//! becomes current, and no earlier run is deleted (the live run neither);
+//! is made, and no earlier run is deleted (the live run neither);
 //! the decoded WAVs go when the job ends, whatever happens, then the
 //! marker ([`super::rerun`]). No post-pass encodes over a registered
 //! `playback.flac`, and WAVs beside one go only once it is seen to hold
-//! them. Any post-pass that fails deletes the run it made, unless that run
-//! had already become current.
+//! them. A post-pass that fails deletes the run it made, unless its words
+//! are stored.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
@@ -128,11 +130,14 @@ use crate::audio::gain_track::{self, GainTrack};
 use crate::engine::{DiarPreset, Engine, EngineEvent, EngineWord, ErrorCode, FileJob};
 use crate::error::{CoreError, Result};
 use crate::models::languages;
-use crate::pipeline::CancelToken;
-use crate::punct::rebuild::{descends_from, rebuild_transcript, root_run, source_run, texts_of};
+use crate::pipeline::{complete, insist, CancelToken};
+use crate::punct::rebuild::{descends_from, is_copy, rebuild_transcript, source_run, texts_of};
 use crate::punct::{punctuate_loaded, PunctSource, RunLanguage};
 use crate::settings;
-use crate::store::{CarryOverReport, NewAudioTrack, RunStore, StoreError};
+use crate::store::{
+    Activation, Completion, Expect, NewAudioTrack, NewTranscript, Operation, RunStore, StoreError,
+    StoreResult, SwitchReport,
+};
 use crate::transcript::{
     build_transcript_channels, loops, words_from_engine, SegmentOptions, TranscriptWord, ME_LABEL,
     UNKNOWN_LABEL,
@@ -226,17 +231,17 @@ impl Drop for RemoveOnDrop {
     }
 }
 
-/// A post-pass run being built: deleted when this drops unless it became
-/// current, so a post-pass that fails leaves no run nobody has seen.
+/// A post-pass run being built: deleted when this drops unless its words are
+/// stored, so a post-pass that fails leaves no run without them.
 struct NewRun<'a> {
     store: &'a dyn RunStore,
     run: RunId,
-    current: bool,
+    is_stored: bool,
 }
 
 impl Drop for NewRun<'_> {
     fn drop(&mut self) {
-        if !self.current {
+        if !self.is_stored {
             if let Err(e) = self.store.delete_run(self.run) {
                 log::warn!(
                     "post-pass: cannot delete run {} it did not finish ({e})",
@@ -275,17 +280,21 @@ fn delete_wav_rows(store: &dyn RunStore, meeting: MeetingId) -> Result<()> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PostPassReport {
     pub meeting: MeetingId,
-    /// The run that is now current (the post-pass run, or the promoted live run).
+    /// The run that is shown now: the post-pass run, or the live run if that
+    /// was promoted or the new one waits.
     pub current_run: RunId,
     pub promoted_live: bool,
     pub live_run_deleted: bool,
     /// `(channel, engine label, display name)` of the current run's speakers.
     pub speakers: Vec<(Channel, String, Option<String>)>,
     pub words: usize,
-    pub carry_over: Option<CarryOverReport>,
-    /// Display names of the live run that no speaker of the new run
-    /// received (the live run is then kept; also `engine_info.unplaced_names`).
-    pub unplaced_names: usize,
+    /// What became of the names and corrections, once the new run is shown.
+    pub switch: Option<SwitchReport>,
+    /// The new transcription, if it is finished but could not be shown.
+    pub waiting: Option<RunId>,
+    /// What is left, for the user ([`JobEvent::Done`]).
+    pub note: Option<String>,
+    /// Where the playback track is; without bytes it is not stored yet.
     pub flac_path: PathBuf,
     pub flac_frames: u64,
     pub flac_bytes: u64,
@@ -355,82 +364,180 @@ fn transcribe(
     ))
 }
 
-/// How many distinct display names of `live_run` (as the user sees them: a
-/// merged speaker shows its root's) no speaker received in the carry-over.
-fn unplaced_names(
+/// For the user, when a finished transcription waits.
+pub(super) const NOT_SHOWN: &str = "The new transcript is finished and kept, but it could not \
+     be shown yet. It will be there the next time Diarist starts.";
+
+/// Whether `run` is a transcription a post-pass finished: it is done or, if
+/// not even that could be written, has its words, which are stored all at once.
+/// Such a run is never deleted or made again.
+pub(super) fn is_finished(store: &dyn RunStore, run: &TranscriptRun) -> Result<bool> {
+    Ok(run.kind == RunKind::PostPass
+        && !is_copy(&run.engine_info)
+        && match run.status {
+            RunStatus::Done => true,
+            RunStatus::Running => !store.run_segments(run.id)?.is_empty(),
+            _ => false,
+        })
+}
+
+/// The newest finished transcription of `meeting`, on screen or not.
+pub(super) fn finished_run(
+    store: &dyn RunStore,
+    meeting: MeetingId,
+) -> Result<Option<TranscriptRun>> {
+    for run in store.list_runs(meeting)?.into_iter().rev() {
+        if is_finished(store, &run)? {
+            return Ok(Some(run));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the meeting shows `run` or a copy made of it (Restore, a
+/// punctuation rebuild).
+pub(super) fn is_shown(
+    store: &dyn RunStore,
+    meeting: MeetingId,
+    run: &TranscriptRun,
+) -> Result<bool> {
+    let shown = store.get_meeting(meeting)?.current_run;
+    Ok(shown.is_some_and(|shown| descends_from(store, &shown, run.id)))
+}
+
+/// Shows the finished transcription `run`, unless it [`is_shown`]. Whether it
+/// is now. What keeps it from that is logged; it waits then, and the next
+/// start tries again. Only a locked database is an error, because the same
+/// works a little later.
+pub(super) fn show_finished(
+    store: &dyn RunStore,
+    meeting: MeetingId,
+    run: &TranscriptRun,
+) -> Result<bool> {
+    if is_shown(store, meeting, run)? {
+        return Ok(true);
+    }
+    // Marked as done before: it waits, or another one was shown since.
+    let shown = if run.status == RunStatus::Done {
+        store
+            .activate(meeting, run.id, Expect::Anything)
+            .map(|done| match done {
+                Activation::Shown(_) => true,
+                Activation::Refused(why) => {
+                    log::warn!("meeting {meeting}: run {} still waits: {why:?}", run.id);
+                    false
+                }
+            })
+    } else {
+        mark_and_show(store, meeting, run.id).map(|switch| switch.is_some())
+    };
+    match shown {
+        Err(e) if !e.is_locked() => {
+            log::error!("meeting {meeting}: run {} cannot be shown: {e}", run.id);
+            Ok(false)
+        }
+        shown => Ok(shown?),
+    }
+}
+
+/// Marks a stored transcription as done and shows it. `None`: it waits
+/// ([`RunStore::pending_run`]).
+fn mark_and_show(
+    store: &dyn RunStore,
+    meeting: MeetingId,
+    run: RunId,
+) -> StoreResult<Option<SwitchReport>> {
+    match complete(store, meeting, run, Expect::Anything)? {
+        Completion::Shown(switch) => {
+            log::info!(
+                "meeting {meeting}: run {run} is shown; {} corrections, {} to check, {} wait, {} names without a speaker, shift_ms {:?}",
+                switch.applied,
+                switch.check,
+                switch.waiting,
+                switch.unresolved,
+                switch.shift_ms
+            );
+            Ok(Some(switch))
+        }
+        Completion::Pending(why) | Completion::Deleted(why) => {
+            log::warn!("meeting {meeting}: run {run} is finished and waits to be shown: {why:?}");
+            Ok(None)
+        }
+    }
+}
+
+/// Whether nobody needs the live run any more now that a post-pass has made
+/// `made` of the recording: `made` does not wait, and no name is left that only
+/// the live run knows, nor a word the loop collapse took.
+pub(super) fn live_run_is_spent(
     store: &dyn RunStore,
     live_run: RunId,
-    report: &CarryOverReport,
-) -> Result<usize> {
-    let speakers = store.run_speakers(live_run)?;
-    let name_of = |id| {
-        speakers
-            .iter()
-            .find(|s| s.id == id)
-            .and_then(|s| s.display_name.clone())
-    };
-    let placed: HashSet<&str> = report.named.iter().map(|(_, n)| n.as_str()).collect();
-    let unplaced: HashSet<String> = speakers
-        .iter()
-        .filter_map(|s| match s.merged_into {
-            Some(root) => name_of(root),
-            None => s.display_name.clone(),
-        })
-        .filter(|n| !placed.contains(n.as_str()))
-        .collect();
-    Ok(unplaced.len())
+    made: &TranscriptRun,
+) -> Result<bool> {
+    // Earlier versions counted the names they could not place.
+    let unplaced = made.engine_info["unplaced_names"].as_u64().unwrap_or(0);
+    Ok(unplaced == 0
+        && !promotion_collapsed(&made.engine_info)
+        && store.pending_run(made.meeting_id)?.is_none()
+        && !store.needed_as_evidence(live_run)?)
 }
 
-/// The run the post-pass carries names and edits from (plan 16 section 3.9
-/// step 7): the meeting's current run when it is a copy of `live_run` (a
-/// Restore or a punctuation rebuild of it, a promoted live run of it, or a
-/// copy of one of those), so names given on the copy survive; else
-/// `live_run`.
-fn carry_source(store: &dyn RunStore, meeting: MeetingId, live_run: RunId) -> RunId {
-    match store.get_meeting(meeting).map(|d| d.current_run) {
-        Ok(Some(c)) if c.id != live_run && copies_live(store, &c, live_run) => c.id,
-        _ => live_run,
-    }
+/// A finished transcription of this post-pass or of an earlier try.
+struct Final {
+    run: TranscriptRun,
+    is_shown: bool,
+    /// What became of names and corrections, when this post-pass showed it.
+    switch: Option<SwitchReport>,
 }
 
-/// Whether `run` holds `live_run`'s own words under its own speakers: a
-/// Restore or a punctuation rebuild of it ([`descends_from`]), or a
-/// `post_pass` run [`promote_punctuated`] built from it
-/// (`engine_info.promoted_live`, punctuated or with its loops collapsed),
-/// or a Restore or rebuild of such a run.
-fn copies_live(store: &dyn RunStore, run: &TranscriptRun, live_run: RunId) -> bool {
-    if descends_from(store, run, live_run) {
-        return true;
-    }
-    let root = root_run(store, run);
-    let root = if root == run.id {
-        Ok(run.clone())
-    } else {
-        store.get_run(root)
+/// Stores `transcript` as a run of its own (`info`, made by `origin`, with the
+/// words the echo gate `dropped`) and shows it. `on_run` gets the run before
+/// anything is written to it. This fails only as long as the words are not
+/// stored; from then on the run stays, whatever happens.
+fn store_transcript(
+    store: &dyn RunStore,
+    job: &PostPassJob,
+    origin: (Operation, Option<RunId>),
+    info: &serde_json::Value,
+    dropped: Option<&[EchoDroppedWord]>,
+    transcript: &NewTranscript,
+    on_run: impl FnOnce(RunId) -> Result<()>,
+) -> Result<Final> {
+    let m = job.meeting;
+    let run = insist(|| store.create_run(m, RunKind::PostPass, info.clone()))?;
+    let mut new = NewRun {
+        store,
+        run: run.id,
+        is_stored: false,
     };
-    root.is_ok_and(|r| {
-        r.kind == RunKind::PostPass
-            && r.meeting_id == run.meeting_id
-            && r.engine_info["promoted_live"].as_i64() == Some(live_run.0)
+    insist(|| store.set_run_origin(run.id, origin.0, origin.1))?;
+    on_run(run.id)?;
+    if let Some(dropped) = dropped {
+        insist(|| store.set_echo_dropped(run.id, dropped))?;
+    }
+    insist(|| store.insert_transcript(run.id, transcript))?;
+    let shown = mark_and_show(store, m, run.id);
+    // One without words that is not marked cannot be told from half a run.
+    new.is_stored = shown.is_ok() || !transcript.words.is_empty();
+    let switch = match shown {
+        Err(e) if new.is_stored => {
+            log::error!("meeting {m}: run {} is stored but not marked: {e}", run.id);
+            None
+        }
+        shown => shown?,
+    };
+    Ok(Final {
+        run,
+        is_shown: switch.is_some(),
+        switch,
     })
-}
-
-/// A promoted live run rebuilt by [`promote_punctuated`].
-struct Promoted {
-    run: RunId,
-    carry: CarryOverReport,
-    /// Display names of the live run no speaker of the new run received.
-    unplaced: usize,
-    /// Words the loop collapse removed. They exist only in the live run
-    /// (the live engine writes no words JSON), so it stays when this is
-    /// not 0.
-    collapsed: u64,
 }
 
 /// `transcribe = false`: a `post_pass` run built from the live run's words,
 /// each under the speaker row of its own segment, its repeated-token loops
 /// collapsed (`collapse`, plan 16 section 12.3) and punctuated with
-/// `loaded`, made current. `Ok(None)` when the collapse removed no word and
+/// `loaded`. They are the words the models heard: what the user corrected goes
+/// over with the switch. `Ok(None)` when the collapse removed no word and
 /// no word's text changed (no punctuator, the model did not run, or it
 /// marked nothing): nothing is made and the live run is promoted as it is.
 fn promote_punctuated(
@@ -439,7 +546,7 @@ fn promote_punctuated(
     loaded: &mut crate::punct::Loaded,
     collapse: bool,
     cancel: &CancelToken,
-) -> Result<Option<Promoted>> {
+) -> Result<Option<Final>> {
     if loaded.is_err() && !collapse {
         return Ok(None);
     }
@@ -485,55 +592,34 @@ fn promote_punctuated(
     });
     info["punctuation"] = punctuation.to_json();
     info["loops"] = loops.to_json();
-    let run = store.create_run(job.meeting, RunKind::PostPass, info)?;
-    let built = (|| -> Result<(CarryOverReport, usize)> {
-        if let Some(dropped) = store.echo_dropped(job.live_run)? {
-            store.set_echo_dropped(run.id, &dropped)?;
-        }
-        store.insert_transcript(run.id, &transcript)?;
-        // The same words, each with its own speaker row: speakers carry by
-        // identity.
-        let report = store.carry_over_identity(job.live_run, run.id)?;
-        let unplaced = unplaced_names(store, job.live_run, &report)?;
-        let mut info = store.get_run(run.id)?.engine_info;
-        info["unplaced_names"] = serde_json::json!(unplaced);
-        store.set_run_engine_info(run.id, info)?;
-        store.finish_run(run.id, RunStatus::Done)?;
-        Ok((report, unplaced))
-    })();
-    let (report, unplaced) = match built {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = store.delete_run(run.id);
-            return Err(e);
-        }
-    };
-    store.set_current_run(job.meeting, run.id)?;
+    let dropped = store.echo_dropped(job.live_run)?;
+    let made = store_transcript(
+        store,
+        job,
+        (Operation::PromoteLive, Some(job.live_run)),
+        &info,
+        dropped.as_deref(),
+        &transcript,
+        |_| Ok(()),
+    )?;
     log::info!(
-        "post-pass meeting {}: live run {} promoted as punctuated run {} ({}, {} marks; {} loops, {} words collapsed), {} named, {} unplaced names",
+        "post-pass meeting {}: live run {} promoted as punctuated run {} ({}, {} marks; {} loops, {} words collapsed)",
         job.meeting,
         job.live_run,
-        run.id,
+        made.run.id,
         punctuation.reason.as_str(),
         punctuation.marks_added.unwrap_or(0),
         loops.runs,
-        loops.words_removed,
-        report.named.len(),
-        unplaced
+        loops.words_removed
     );
-    Ok(Some(Promoted {
-        run: run.id,
-        carry: report,
-        unplaced,
-        collapsed: loops.words_removed,
-    }))
+    Ok(Some(made))
 }
 
 /// Whether the live run must stay because the promoted run `info` (its
 /// `engine_info`) collapsed repeated-token loops: the removed words exist
 /// nowhere else (the live engine writes no words JSON, and a re-run needs
-/// the live run). Crash recovery asks the same.
-pub(super) fn promotion_collapsed(info: &serde_json::Value) -> bool {
+/// the live run).
+fn promotion_collapsed(info: &serde_json::Value) -> bool {
     info["promoted_live"].is_i64()
         && loops::LoopReport::of_engine_info(info).is_some_and(|l| l.words_removed > 0)
 }
@@ -1266,9 +1352,8 @@ pub fn run_post_pass(
     } else {
         None
     };
-    // A run from the FLAC: its size, the current run's speakers and word
-    // count, taken before the new run becomes current (below).
-    let mut from_flac_tail: Option<(u64, Speakers, usize)> = None;
+    // The size of the FLAC, for a run from it.
+    let mut flac_kept = None;
     let mic_frames = wav_frames(&mic)?;
     let lb_frames = wav_frames(&lb)?;
     let wav_bytes = std::fs::metadata(&mic)?.len() + std::fs::metadata(&lb)?.len();
@@ -1298,16 +1383,8 @@ pub fn run_post_pass(
     let mut echo: Option<EchoOutcome> = None;
 
     let mut transcribe_wall = Duration::ZERO;
-    let mut carry = None;
-    let mut unplaced = 0;
-    let mut live_deleted = false;
-    // A post-pass run replaced the live run (transcribed, or promoted with
-    // punctuation or the loop collapse).
-    let mut replaced_live = job.transcribe;
-    // The promoted run's loop collapse removed words, which only the live
-    // run still has.
-    let mut kept_for_loops = false;
-    let current_run = if job.transcribe {
+    // The transcription that is the final one; `None`: the live run is.
+    let mut made = if job.transcribe {
         let t0 = Instant::now();
         // The languages the runtime detected, per channel (its first job:
         // the raw mic's extra pass for the echo transfer adds nothing).
@@ -1531,54 +1608,13 @@ pub fn run_post_pass(
             // For a later "Add punctuation" (`punct::rebuild::run_language`).
             run_info["detected_language"] = serde_json::Value::String(d);
         }
-        let run = store.create_run(job.meeting, RunKind::PostPass, run_info)?;
-        // Until it is current: a post-pass that fails leaves no run nobody
-        // has seen (a run from the FLAC also names it in its marker, for
-        // crash recovery).
-        let mut new_run = NewRun {
-            store,
-            run: run.id,
-            current: false,
-        };
-        if let Some(d) = decoded.as_mut() {
-            d.record_run(run.id)?;
-        }
         if let Some(e) = &echo {
-            let mut info = run.engine_info.clone();
-            info["echo"] = e.summary.clone();
-            store.set_run_engine_info(run.id, info)?;
-            if e.gated {
-                store.set_echo_dropped(run.id, &e.dropped)?;
-            }
+            run_info["echo"] = e.summary.clone();
         }
-        store.insert_transcript(run.id, &transcript)?;
-        store.finish_run(run.id, RunStatus::Done)?;
-        // From the live run, or from a copy of it the user named speakers
-        // on (Restore, a punctuation rebuild).
-        let source = carry_source(store, job.meeting, job.live_run);
-        let report = store.carry_over(source, run.id)?;
-        // Names given on the live run that reached no speaker of the new
-        // run: the live run is kept for them (recorded before the WAVs go,
-        // so crash recovery keeps it too).
-        unplaced = unplaced_names(store, source, &report)?;
-        let mut info = store.get_run(run.id)?.engine_info;
-        info["unplaced_names"] = serde_json::json!(unplaced);
-        store.set_run_engine_info(run.id, info)?;
-        log::info!(
-            "post-pass meeting {}: carry-over shift_ms {:?}, {} matched, {} named, {} need review, {} unplaced names",
-            job.meeting,
-            report.shift_ms,
-            report.matched.len(),
-            report.named.len(),
-            report.needs_review.len(),
-            unplaced
-        );
-        carry = Some(report);
         if job.from_flac {
-            // Run again from the stored audio: every step that can fail
-            // comes before the switch, so a run that fails leaves the
-            // transcript the meeting had. Nothing is encoded; WAV rows
-            // (none are registered for a run from the FLAC) go.
+            // Whatever can fail comes before the new run, so that the meeting
+            // keeps the transcript it had. WAV rows (none are registered for a
+            // run from the FLAC) go.
             let bytes = std::fs::metadata(job.flac())
                 .map_err(|e| {
                     CoreError::Io(std::io::Error::other(format!(
@@ -1588,143 +1624,140 @@ pub fn run_post_pass(
                 })?
                 .len();
             delete_wav_rows(store, job.meeting)?;
-            from_flac_tail = Some((
-                bytes,
-                speakers_of(store, run.id)?,
-                store.run_words(run.id)?.len(),
-            ));
+            flac_kept = Some(bytes);
         }
-        store.set_current_run(job.meeting, run.id)?;
-        new_run.current = true;
-        run.id
+        let operation = match job.from_flac {
+            true => Operation::ProcessAgain,
+            false => Operation::PostPass,
+        };
+        let gated = echo.as_ref().filter(|e| e.gated);
+        let made = store_transcript(
+            store,
+            job,
+            (operation, None),
+            &run_info,
+            gated.map(|e| e.dropped.as_slice()),
+            &transcript,
+            // A run from the FLAC names its run in its marker, for crash
+            // recovery.
+            |run| match decoded.as_mut() {
+                Some(decoded) => decoded.record_run(run),
+                None => Ok(()),
+            },
+        )?;
+        Some(made)
+    } else if let Some(run) = finished_run(store, job.meeting)? {
+        // An earlier try finished it: only the audio work is left.
+        Some(Final {
+            is_shown: is_shown(store, job.meeting, &run)?,
+            run,
+            switch: None,
+        })
     } else {
         store.set_current_run(job.meeting, job.live_run)?;
         // A `post_pass` run is built inline when a punctuator changes a word
         // or the loop collapse removes one (plan 16 sections 3.2 and 12.3).
+        // No punctuator (or `off`) and no loop, or no word changed: the live
+        // run is the final one.
         let mut loaded = job.punct.load(store);
-        match promote_punctuated(store, job, &mut loaded, loops::enabled(store), cancel)? {
-            Some(p) => {
-                carry = Some(p.carry);
-                unplaced = p.unplaced;
-                replaced_live = true;
-                kept_for_loops = p.collapsed > 0;
-                p.run
-            }
-            // No punctuator (or `off`) and no loop, or no word changed:
-            // the live run is the final one.
-            None => job.live_run,
-        }
+        promote_punctuated(store, job, &mut loaded, loops::enabled(store), cancel)?
     };
 
-    // The playback track: stereo FLAC, then the WAVs go. A registered
-    // `playback.flac` is the meeting's audio and is never encoded again
-    // (plan 16 section 12.5 J, review B4): a job run again from it decoded
-    // these WAVs from it (a decode or encode bug must not be able to destroy
-    // the only copy), and a post-pass interrupted after registering it had
-    // encoded it from these same WAVs, which then go only once it is seen
-    // to hold them. Its row stays. A row whose file is gone (`NotFound`,
-    // nothing else) is replaced; a FLAC that cannot be looked at fails the
-    // post-pass, the WAVs kept.
-    let flac = job.flac();
-    let kept = match &from_flac_tail {
-        Some((bytes, _, _)) => Some(*bytes),
-        None => match super::rerun::playback_flac(store, &job.data_root, job.meeting, &flac)? {
-            Some(track) => {
-                super::rerun::flac_holds(&flac, &track, [Some(&mic), Some(&lb)]).map_err(
-                    |why| {
-                        CoreError::Io(std::io::Error::other(format!(
-                            "{} is this meeting's registered audio and is kept, but it does not \
-                             hold what mic.wav and loopback.wav hold ({why}), so they stay too",
-                            flac.display()
-                        )))
-                    },
-                )?;
-                Some(std::fs::metadata(&flac)?.len())
-            }
-            None => None,
-        },
-    };
-    let (flac_frames, flac_bytes) = if let Some(bytes) = kept {
-        (mic_frames.max(lb_frames), bytes)
-    } else {
-        let info = encode_stereo(&mic, &lb, &flac)?;
-        for t in store.list_audio_tracks(job.meeting)? {
-            if t.channel == TrackChannel::Playback {
-                store.delete_audio_track(t.id)?;
-            }
+    // From here on the transcript is final, and nothing that fails takes that
+    // back: what is left over is said, and done by the next start.
+    let mut left = Vec::new();
+    let audio = match flac_kept {
+        Some(bytes) => {
+            // The decoded copies go (only those), then the marker.
+            drop(decoded.take());
+            Ok((mic_frames.max(lb_frames), bytes))
         }
-        let rel = |p: &Path| -> String {
-            p.strip_prefix(&job.data_root)
-                .map(|r| r.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|_| p.display().to_string())
-        };
-        store.add_audio_track(NewAudioTrack {
-            meeting_id: job.meeting,
-            channel: TrackChannel::Playback,
-            path: rel(&flac),
-            format: AudioFormat::Flac,
-            sample_rate: 16_000,
-            channels: 2,
-            duration_ms: Some((info.frames * 1_000 / 16_000) as i64),
-            size_bytes: Some(info.bytes as i64),
-            // Each channel's own length, for a run from the FLAC later.
-            channel_frames: Some(info.channel_frames.to_vec()),
-        })?;
-        (info.frames, info.bytes)
+        None => store_audio(store, job, mic_frames.max(lb_frames)),
     };
     let _ = std::fs::remove_file(job.mic_aec_wav());
-    let (speakers, words) = match from_flac_tail {
-        // A run from the FLAC: its new run is current and nothing fails
-        // any more. The decoded copies go (only those), then the marker,
-        // then the meeting is done; every earlier run stays, the live run
-        // too (the dialog promises it, and the next run needs it).
-        Some((_, speakers, words)) => {
-            drop(decoded.take());
-            if let Err(e) = store.set_meeting_status(job.meeting, MeetingStatus::Done) {
-                log::warn!(
-                    "post-pass meeting {}: run {current_run} is current but the meeting could not be marked done ({e}); the next start finishes it",
-                    job.meeting
-                );
-            }
-            (speakers, words)
+    let (flac_frames, flac_bytes) = match audio {
+        Err(e) if made.is_some() => {
+            log::error!(
+                "post-pass meeting {}: the audio is not stored: {e}",
+                job.meeting
+            );
+            left.push(format!(
+                "The transcript is final, but its audio could not be stored as playback.flac \
+                 ({e}). The recorded WAVs are kept and can be played; the next start tries again."
+            ));
+            (0, 0)
         }
-        None => {
-            delete_wav_rows(store, job.meeting)?;
-            let _ = std::fs::remove_file(&mic);
-            let _ = std::fs::remove_file(&lb);
-            // A live run with a name nobody in the new run received stays,
-            // as if `keep_live_runs` were on for this meeting; so does a
-            // promoted one whose words the loop collapse shortened (they
-            // exist only there).
-            if kept_for_loops {
-                log::info!(
-                    "post-pass meeting {}: live run {} kept: it holds the words the loop collapse removed from run {}",
+        audio => audio?,
+    };
+    let mut live_run_deleted = false;
+    if let Some(made) = &mut made {
+        if !made.is_shown {
+            // Whatever kept it from being shown may be over.
+            made.is_shown = show_finished(store, job.meeting, &made.run).unwrap_or(false);
+        }
+        if !made.is_shown {
+            left.push(NOT_SHOWN.into());
+        }
+        // A run from the FLAC keeps every earlier one: the dialog promises it,
+        // and the next run needs the live run.
+        if !job.from_flac && !job.keep_live_runs && flac_bytes > 0 {
+            let done = live_run_is_spent(store, job.live_run, &made.run).and_then(|is_spent| {
+                if is_spent {
+                    store.delete_run(job.live_run)?;
+                }
+                Ok(is_spent)
+            });
+            match done {
+                Ok(true) => live_run_deleted = true,
+                Ok(false) => log::info!(
+                    "post-pass meeting {}: live run {} stays: something is only there",
                     job.meeting,
-                    job.live_run,
-                    current_run
-                );
+                    job.live_run
+                ),
+                Err(e) => log::warn!(
+                    "post-pass meeting {}: live run {} is not deleted: {e}",
+                    job.meeting,
+                    job.live_run
+                ),
             }
-            if replaced_live && !job.keep_live_runs && unplaced == 0 && !kept_for_loops {
-                store.delete_run(job.live_run)?;
-                live_deleted = true;
-            }
-            store.set_meeting_status(job.meeting, MeetingStatus::Done)?;
-            (
-                speakers_of(store, current_run)?,
-                store.get_words(job.meeting, i64::MIN, i64::MAX)?.len(),
-            )
         }
+    }
+    if let Err(e) = insist(|| store.set_meeting_status(job.meeting, MeetingStatus::Done)) {
+        // [`super::left_unfinished`] sees it, or the next start.
+        log::error!(
+            "post-pass meeting {}: it cannot be marked as done: {e}",
+            job.meeting
+        );
+        left.push(format!(
+            "The transcript is stored, but the meeting could not be marked as done ({e})."
+        ));
+    }
+    let (new, switch) = match &made {
+        Some(made) => (Some(made), made.switch.clone()),
+        None => (None, None),
+    };
+    let current_run = match new {
+        Some(made) if switch.is_some() => made.run.id,
+        _ => store
+            .get_meeting(job.meeting)
+            .ok()
+            .and_then(|m| m.current_run)
+            .map_or(job.live_run, |run| run.id),
     };
     Ok(PostPassReport {
         meeting: job.meeting,
         current_run,
-        promoted_live: !job.transcribe,
-        live_run_deleted: live_deleted,
-        speakers,
-        words,
-        carry_over: carry,
-        unplaced_names: unplaced,
-        flac_path: flac,
+        promoted_live: match new {
+            Some(made) => made.run.engine_info["promoted_live"].is_i64(),
+            None => true,
+        },
+        live_run_deleted,
+        speakers: speakers_of(store, current_run).unwrap_or_default(),
+        words: store.run_words(current_run).map_or(0, |w| w.len()),
+        waiting: new.filter(|made| !made.is_shown).map(|made| made.run.id),
+        switch,
+        note: (!left.is_empty()).then(|| left.join(" ")),
+        flac_path: job.flac(),
         flac_frames,
         flac_bytes,
         wav_bytes,
@@ -1732,6 +1765,68 @@ pub fn run_post_pass(
         transcribe_wall,
         wall: started.elapsed(),
     })
+}
+
+/// Encodes the two WAVs into `playback.flac` and registers it, in place of a row
+/// whose file is gone. Gives its frames and bytes.
+fn encode_track(store: &dyn RunStore, job: &PostPassJob) -> Result<(u64, u64)> {
+    let flac = job.flac();
+    let info = encode_stereo(&job.mic_wav(), &job.loopback_wav(), &flac)?;
+    for t in store.list_audio_tracks(job.meeting)? {
+        if t.channel == TrackChannel::Playback {
+            store.delete_audio_track(t.id)?;
+        }
+    }
+    let path = flac.strip_prefix(&job.data_root).map_or_else(
+        |_| flac.display().to_string(),
+        |r| r.to_string_lossy().replace('\\', "/"),
+    );
+    store.add_audio_track(NewAudioTrack {
+        meeting_id: job.meeting,
+        channel: TrackChannel::Playback,
+        path,
+        format: AudioFormat::Flac,
+        sample_rate: 16_000,
+        channels: 2,
+        duration_ms: Some((info.frames * 1_000 / 16_000) as i64),
+        size_bytes: Some(info.bytes as i64),
+        // Each channel's own length, for a run from the FLAC later.
+        channel_frames: Some(info.channel_frames.to_vec()),
+    })?;
+    Ok((info.frames, info.bytes))
+}
+
+/// The playback track: stereo FLAC, then the WAVs (`frames` long) go. Gives its
+/// frames and bytes. When it fails the WAVs are as they were.
+///
+/// A registered `playback.flac` is the meeting's audio and is never encoded
+/// again (plan 16 section 12.5 J, review B4): a post-pass interrupted after
+/// registering it had encoded it from these same WAVs, which then go only once
+/// it is seen to hold them. Its row stays. A row whose file is gone (`NotFound`,
+/// nothing else) is replaced; a FLAC that cannot be looked at is an error, the
+/// WAVs kept.
+fn store_audio(store: &dyn RunStore, job: &PostPassJob, frames: u64) -> Result<(u64, u64)> {
+    let (mic, lb, flac) = (job.mic_wav(), job.loopback_wav(), job.flac());
+    let kept = super::rerun::playback_flac(store, &job.data_root, job.meeting, &flac)?;
+    let stored = if let Some(track) = kept {
+        super::rerun::flac_holds(&flac, &track, [Some(&mic), Some(&lb)]).map_err(|why| {
+            CoreError::Io(std::io::Error::other(format!(
+                "{} is this meeting's registered audio and is kept, but it does not hold what \
+                 mic.wav and loopback.wav hold ({why}), so they stay too",
+                flac.display()
+            )))
+        })?;
+        (frames, std::fs::metadata(&flac)?.len())
+    } else {
+        encode_track(store, job).inspect_err(|_| {
+            // Half a file, or one that nothing knows of: it would only take room.
+            let _ = std::fs::remove_file(&flac);
+        })?
+    };
+    delete_wav_rows(store, job.meeting)?;
+    let _ = std::fs::remove_file(&mic);
+    let _ = std::fs::remove_file(&lb);
+    Ok(stored)
 }
 
 #[cfg(test)]

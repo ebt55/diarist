@@ -63,9 +63,9 @@
 //! imports queued meanwhile, unless `post_pass_mode = on_issues` and nothing
 //! went wrong, in which case only the audio work runs and the live run
 //! stays. [`recover`] finishes meetings a crash left in `recording` or
-//! `processing`; [`recover_stopped`] does so for one whose Stop failed, while
-//! the program goes on ([`FailedStops`]); [`rerun_post_pass`] queues a failed
-//! or cancelled post-pass again.
+//! `processing`; [`recover_stopped`] does so for one that nobody works on any
+//! more, while the program goes on ([`FailedStops`]); [`rerun_post_pass`] queues
+//! a failed or cancelled post-pass again.
 
 pub mod echo_gate;
 pub mod postpass;
@@ -80,7 +80,8 @@ pub mod views;
 pub use postpass::{run_post_pass, PostPassJob, PostPassReport};
 pub use power::{KeepAwake, PowerEvent, PowerNotifications};
 pub use recover::{
-    needs_recovery, recover, recover_with, RecoveredMeeting, RecoveryAction, PROMOTED_NOTE,
+    finish_waiting, needs_recovery, recover, recover_with, RecoveredMeeting, Recovery,
+    RecoveryAction, PROMOTED_NOTE,
 };
 pub use rerun::{
     rerun_check, rerun_post_pass, RerunAudio, RerunCheck, AUDIO_GONE, LEFTOVERS, NO_LIVE_RUN,
@@ -89,7 +90,7 @@ pub use rerun::{
 pub(crate) use restore::{check_idle, segment_options};
 pub use restore::{remove_restored_echo, restore_echo_dropped, EchoRestore};
 pub use snapshot::{snapshot, snapshot_except};
-pub use unfinished::{recover_stopped, Attempt, FailedStops, StopFailed};
+pub use unfinished::{left_unfinished, recover_stopped, Attempt, FailedStops, StopFailed};
 pub use views::{
     LiveLevels, LivePhase, LiveStateView, LiveStatusView, PostPassView, ServeView, StartRequest,
     StopSummary, TextFinal, ToggleAction, ToggleVia, Toggled, UnfinishedView, WarningNote,
@@ -125,14 +126,14 @@ use crate::audio::stall::Stall;
 use crate::engine::{Engine, EngineEvent, EngineWord, LiveEngine, LiveOpts};
 use crate::error::{CoreError, Result};
 use crate::models::free_disk_bytes;
-use crate::pipeline::JobQueue;
+use crate::pipeline::{insist, JobQueue};
 use crate::punct::PunctSource;
 use crate::settings;
-use crate::store::{NewAudioTrack, NewMeeting, RunStore, StoreResult};
+use crate::store::{Expect, NewAudioTrack, NewMeeting, Operation, RunStore, StoreResult};
 use crate::transcript::{SegmentOptions, ME_LABEL, UNKNOWN_LABEL};
 use crate::types::{
     AudioFormat, Channel, ClockAnchor, JobId, Meeting, MeetingId, MeetingStatus, RunId, RunKind,
-    RunStatus, Source, SpeakerId, TrackChannel, TranscriptRun,
+    Source, SpeakerId, TrackChannel, TranscriptRun,
 };
 use crate::views::JobEvent;
 use echo_gate::{HiddenWords, LiveEcho, Update};
@@ -706,8 +707,11 @@ impl Recorder {
         });
         let run = match store
             .create_run(meeting.id, RunKind::Live, info)
-            .and_then(|r| store.set_current_run(meeting.id, r.id).map(|_| r))
-        {
+            .and_then(|r| {
+                store.set_run_origin(r.id, Operation::Record, None)?;
+                store.set_current_run(meeting.id, r.id)?;
+                Ok(r)
+            }) {
             Ok(r) => r,
             Err(e) => {
                 let _ = store.delete_meeting(meeting.id);
@@ -1208,8 +1212,8 @@ impl Recorder {
                 (None, 0)
             }
         };
-        store.finish_run(self.run.id, RunStatus::Done)?;
-        store.set_current_run(self.meeting.id, self.run.id)?;
+        // It is on screen already, so nothing can keep it from being shown.
+        store.complete_run(self.meeting.id, self.run.id, Expect::Anything)?;
         register_wavs(
             &*store,
             self.meeting.id,
@@ -1317,14 +1321,13 @@ pub(crate) fn submit_post_pass(ctx: &LiveContext, job: PostPassJob, front: bool)
     let on_event = ctx.on_job_event.clone();
     let job_id = job.job_id.clone();
     let transcribe = job.transcribe;
-    // Run again from the stored audio, a job that does not finish leaves the
-    // transcript the meeting had, which is complete (plan 16 section 12.5 J).
-    let failed = if job.from_flac {
-        MeetingStatus::Done
-    } else {
-        MeetingStatus::Failed
-    };
     let run = move |token: &crate::pipeline::CancelToken| {
+        let end_as = |status: MeetingStatus| {
+            if let Err(e) = insist(|| store.set_meeting_status(job.meeting, status)) {
+                // [`left_unfinished`] sees it, or the next start.
+                log::error!("meeting {}: cannot be marked {status}: {e}", job.meeting);
+            }
+        };
         let emit = |e: JobEvent| {
             if let Some(f) = &on_event {
                 f(e);
@@ -1332,21 +1335,29 @@ pub(crate) fn submit_post_pass(ctx: &LiveContext, job: PostPassJob, front: bool)
         };
         let result = run_post_pass(&*store, &*engine, &job, token, &emit);
         match &result {
-            Ok(_) => emit(JobEvent::Done {
+            Ok(report) => emit(JobEvent::Done {
                 job_id: job.job_id.clone(),
                 meeting_id: job.meeting,
+                note: report.note.clone(),
             }),
             Err(CoreError::Cancelled) => {
                 // The live transcript stays; the WAVs stay for a later run
                 // (decoded from the FLAC, they went with the job).
-                let _ = store.set_meeting_status(job.meeting, MeetingStatus::Done);
+                end_as(MeetingStatus::Done);
                 emit(JobEvent::Cancelled {
                     job_id: job.job_id.clone(),
                     meeting_id: Some(job.meeting),
                 });
             }
             Err(e) => {
-                let _ = store.set_meeting_status(job.meeting, failed);
+                // Run again, a job that does not finish leaves the transcript
+                // the meeting had, which is complete (plan 16 section 12.5 J).
+                let has_final = job.from_flac
+                    || postpass::finished_run(&*store, job.meeting).is_ok_and(|r| r.is_some());
+                end_as(match has_final {
+                    true => MeetingStatus::Done,
+                    false => MeetingStatus::Failed,
+                });
                 emit(JobEvent::Error {
                     job_id: job.job_id.clone(),
                     meeting_id: Some(job.meeting),

@@ -600,10 +600,9 @@ fn c2_a_move_to_an_unnamed_speaker_does_not_follow_the_live_label() {
 
 /// The move remembers its target by the name of that moment, "Bob", which
 /// nobody has after the rename: the line goes to a new speaker "Bob". Move
-/// and rename are both made on the live run, the run the names come from
-/// today; on the finished one the new name is lost as well (F2) and hides
-/// this. (`carry_over_user_speaker` in `store_conformance.rs` pins the old
-/// behaviour.)
+/// and rename are both made on the live run, the run the names came from
+/// then; on the finished one the new name was lost as well (F2) and hid
+/// this.
 #[test]
 fn c3_a_moved_line_follows_its_speaker_through_a_rename() {
     both(|store| {

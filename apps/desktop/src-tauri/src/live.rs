@@ -26,7 +26,7 @@
 //! pauses the process-wide `JobQueue` (the recorder does it), so imports
 //! queued meanwhile wait until Stop.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -146,6 +146,9 @@ pub(crate) struct LiveState {
     slot: Mutex<Slot>,
     serve: Mutex<Option<Serve>>,
     post_passes: Mutex<BTreeMap<String, PostPassView>>,
+    /// Post-passes that are over. A short one can be before whoever queued it
+    /// has it registered.
+    ended: Mutex<BTreeSet<String>>,
     /// Recordings whose Stop failed, until their meetings are finished.
     failed_stops: FailedStops,
     recovered: Mutex<bool>,
@@ -182,6 +185,7 @@ impl LiveState {
             }),
             serve: Mutex::new(None),
             post_passes: Mutex::new(BTreeMap::new()),
+            ended: Mutex::default(),
             failed_stops: FailedStops::default(),
             recovered: Mutex::new(false),
             recovered_cv: Condvar::new(),
@@ -270,6 +274,9 @@ impl LiveState {
     /// Notes a post-pass job (merging what is already known about it).
     fn register_post_pass(&self, job_id: &JobId, meeting: Option<MeetingId>, title: &str) {
         let mut pp = lock(&self.post_passes);
+        if lock(&self.ended).contains(&job_id.0) {
+            return;
+        }
         let e = pp.entry(job_id.0.clone()).or_insert_with(|| PostPassView {
             job_id: job_id.clone(),
             meeting_id: None,
@@ -281,6 +288,13 @@ impl LiveState {
         if !title.is_empty() {
             e.title = title.to_owned();
         }
+    }
+
+    /// Takes a post-pass that is over off the list; whether it was there.
+    fn post_pass_ended(&self, job: &JobId) -> bool {
+        let mut pp = lock(&self.post_passes);
+        lock(&self.ended).insert(job.0.clone());
+        pp.remove(&job.0).is_some()
     }
 
     /// Why the post-pass of `meeting` cannot be queued now: it is recording,
@@ -782,7 +796,10 @@ fn job_event_fn(
         let job = e.job_id().clone();
         let known = lock(&live.post_passes).contains_key(&job.0);
         if e.is_terminal() {
-            if lock(&live.post_passes).remove(&job.0).is_some() || known {
+            // Before it leaves the list: somebody always has the meeting.
+            let title = post_pass_title(&app, &job).unwrap_or_default();
+            finish_later(&app, &e, title);
+            if live.post_pass_ended(&job) || known {
                 emit_state(&app);
             }
         } else if !known {
@@ -1094,8 +1111,26 @@ fn retry_notice(on_screen: bool, title: &str, last: &Attempt) -> Option<String> 
     }
 }
 
+/// Takes the meeting of a post-pass that has `ended` but could not write that it
+/// did ([`live::left_unfinished`]) for a failed Stop: it is tried again.
+fn finish_later(app: &AppHandle, ended: &JobEvent, title: String) {
+    let (store, _, _, _) = app_parts(app);
+    if let Some(failed) = live::left_unfinished(&*store, ended) {
+        let meeting = failed.meeting_id();
+        log::warn!("meeting {meeting}: its post-pass is over, but the meeting is not finished");
+        // One that recovery queued may have none yet.
+        let title = store
+            .get_meeting(meeting)
+            .map_or(title, |d| d.meeting.title);
+        if handle(app).failed_stops.add(failed, &title) {
+            retry_stopped(app, meeting, title);
+        }
+    }
+}
+
 /// Tries to finish the meeting of a failed Stop in the background
-/// ([`RETRY_STOP_AFTER`]), never while another recording runs.
+/// ([`RETRY_STOP_AFTER`]), never while another recording runs or the data
+/// folder is moved.
 fn retry_stopped(app: &AppHandle, meeting: MeetingId, title: String) {
     let bg = app.clone();
     let spawned = std::thread::Builder::new()
@@ -1105,7 +1140,7 @@ fn retry_stopped(app: &AppHandle, meeting: MeetingId, title: String) {
             let last = live.failed_stops.retry(
                 meeting,
                 &RETRY_STOP_AFTER,
-                || live.is_recording(),
+                || live.is_recording() || crate::commands::is_moving(&bg),
                 || finish_stopped(&bg, meeting),
             );
             emit_state(&bg);
@@ -1384,22 +1419,31 @@ fn recover_meetings(app: &AppHandle) -> CmdResult<Vec<RecoveredItem>> {
             .map(|m| format!("{} ({})", m.id, m.status))
             .collect::<Vec<_>>()
     );
-    let ctx = offline_context(app, Arc::new(Mutex::new(None)), None).map_err(|e| {
-        format!(
-            "cannot recover {} interrupted recording(s) without an engine: {e}",
-            pending.len()
-        )
-    })?;
+    let ctx = offline_context(app, Arc::new(Mutex::new(None)), None)?;
     let engine_for = |language: &str| recovery_engine(&paths, &*store, language);
-    let recovered = live::recover_with(&ctx, &engine_for).map_err(|e| e.to_string())?;
     let live = handle(app);
+    // This start is their try. What still fails waits for "Finish now": a
+    // damaged meeting must not cost a transcription and a notice again and again.
+    for m in &pending {
+        live.failed_stops.tried(m.id);
+    }
+    let recovered = live::recover_with(&ctx, &engine_for).map_err(|e| e.to_string())?;
+    let title_of = |id: MeetingId| {
+        let m = pending.iter().find(|m| m.id == id);
+        m.map(|m| m.title.clone()).unwrap_or_default()
+    };
+    for failed in recovered.failed {
+        let title = title_of(failed.meeting_id());
+        live.failed_stops.add(failed, &title);
+    }
     let mut items = Vec::new();
-    for r in recovered {
-        let title = pending
-            .iter()
-            .find(|m| m.id == r.meeting_id)
-            .map(|m| m.title.clone())
-            .unwrap_or_default();
+    for r in recovered.done {
+        let title = title_of(r.meeting_id);
+        note_recovered(&live, &r, &title);
+        if r.was == MeetingStatus::Done && r.post_pass.is_some() {
+            // Only its audio was left; its job says what comes of that.
+            continue;
+        }
         items.push(RecoveredItem {
             meeting_id: r.meeting_id,
             title: title.clone(),
@@ -1413,7 +1457,6 @@ fn recover_meetings(app: &AppHandle) -> CmdResult<Vec<RecoveredItem>> {
                 .then(|| r.note.clone())
                 .flatten(),
         });
-        note_recovered(&live, &r, &title);
     }
     emit_state(app);
     Ok(items)
@@ -1450,6 +1493,9 @@ fn recovered_text(r: &RecoveredMeeting) -> String {
         ),
         RecoveryAction::Finished => match &r.note {
             Some(n) => format!("The final transcript was already saved. {n}"),
+            None if r.post_pass.is_some() => {
+                "The final transcript was already saved; its audio is being stored.".into()
+            }
             None => "The final transcript was already saved.".into(),
         },
         RecoveryAction::PromotedLive => {
@@ -1489,28 +1535,37 @@ fn note_recovered(live: &LiveState, r: &RecoveredMeeting, title: &str) {
 
 /// A context for post-passes outside a recording (crash recovery, retry):
 /// no live session or capture is opened through it. With `language` (the
-/// retry of one meeting) the ASR model follows it as for a recording.
+/// retry of one meeting) the ASR model follows it as for a recording. Without
+/// one there is no engine: recovery finds one for each meeting, and what is
+/// finished needs none.
 fn offline_context(
     app: &AppHandle,
     meeting: Arc<Mutex<Option<(MeetingId, String)>>>,
     language: Option<&str>,
 ) -> CmdResult<LiveContext> {
     let (store, paths, queue, _) = app_parts(app);
-    let built = match language {
-        Some(l) => select(&paths, &*store, l)?,
-        None => models::select_engine(&paths, &*store).map_err(|e| e.to_string())?,
+    let (file_engine, live_engine_info): (Arc<dyn Engine>, _) = match language {
+        Some(l) => {
+            let built = select(&paths, &*store, l)?;
+            let info = engine_info(&built.selection, &built.device);
+            (built.engine, info)
+        }
+        None => (
+            Arc::new(Unavailable("no engine was asked for".into())),
+            serde_json::Value::Null,
+        ),
     };
     Ok(LiveContext {
         store,
         queue,
         data_root: paths.root.clone(),
         live_engine: Arc::new(NemoWsLiveEngine::with_endpoint("ws://127.0.0.1:9/", "")),
-        file_engine: built.engine,
+        file_engine,
         sources: capture::wasapi_source_factory(),
         vram_free_mb: Arc::new(|| None),
         min_free_vram_mb: MIN_FREE_VRAM_MB,
         min_free_bytes: MIN_FREE_BYTES,
-        live_engine_info: engine_info(&built.selection, &built.device),
+        live_engine_info,
         // No live session is opened through it.
         live_right_context: None,
         on_job_event: Some(job_event_fn(app, meeting)),
@@ -1524,9 +1579,14 @@ fn offline_context(
 /// 12.5 J), from its stored `playback.flac`, which the job only reads. A
 /// meeting with neither gets `live::AUDIO_GONE` (the recorded audio is gone,
 /// the transcript stays as it is), one without its live run
-/// `live::NO_LIVE_RUN`.
-pub(crate) fn requeue_post_pass(app: &AppHandle, meeting: MeetingId) -> CmdResult<JobId> {
+/// `live::NO_LIVE_RUN`. `None`: a transcription was finished already and waited
+/// to be shown; it is shown now, and the engine is not asked
+/// (`live::finish_waiting`).
+pub(crate) fn requeue_post_pass(app: &AppHandle, meeting: MeetingId) -> CmdResult<Option<JobId>> {
     let live = handle(app);
+    if !live.wait_recovered(Duration::from_secs(60)) {
+        return Err("Still recovering an interrupted recording; try again in a moment.".into());
+    }
     if let Some(why) = live.rerun_blocker(meeting) {
         return Err(why.into());
     }
@@ -1536,20 +1596,24 @@ pub(crate) fn requeue_post_pass(app: &AppHandle, meeting: MeetingId) -> CmdResul
         .map_err(|e| e.to_string())?
         .meeting;
     let title = m.title;
-    let ctx = offline_context(
-        app,
-        Arc::new(Mutex::new(Some((meeting, title.clone())))),
-        Some(&m.language),
-    )?;
-    let handle = live::rerun_post_pass(&ctx, meeting).map_err(|e| match e {
+    let slot = Arc::new(Mutex::new(Some((meeting, title.clone()))));
+    let refusal = |e: CoreError| match e {
         CoreError::Store(StoreError::Invalid(m) | StoreError::Conflict(m)) => m,
         other => other.to_string(),
-    })?;
+    };
+    let ctx = offline_context(app, Arc::clone(&slot), None)?;
+    if let Some(done) = live::finish_waiting(&ctx, meeting).map_err(refusal)? {
+        note_recovered(&live, &done, &title);
+        emit_state(app);
+        return Ok(None);
+    }
+    let ctx = offline_context(app, slot, Some(&m.language))?;
+    let handle = live::rerun_post_pass(&ctx, meeting).map_err(refusal)?;
     let job_id = handle.job_id.clone();
     live.register_post_pass(&job_id, Some(meeting), &title);
     log::info!("post-pass queued again for meeting {meeting} (job {job_id})");
     emit_state(app);
-    Ok(job_id)
+    Ok(Some(job_id))
 }
 
 /// Whether the post-pass of `meeting` can run again now, and from which
@@ -1609,14 +1673,20 @@ pub(crate) fn delete_blocker(app: &AppHandle, meeting: MeetingId) -> Option<&'st
 /// live transcript stays, so the meeting is done. Returns its meeting.
 pub(crate) fn dequeued_post_pass(app: &AppHandle, job: &JobId) -> Option<MeetingId> {
     let live = handle(app);
-    let entry = lock(&live.post_passes).remove(&job.0)?;
+    let entry = lock(&live.post_passes).get(&job.0).cloned()?;
     if let Some(m) = entry.meeting_id {
         let (store, _, _, _) = app_parts(app);
         if let Err(e) = store.set_meeting_status(m, MeetingStatus::Done) {
             log::warn!("meeting {m}: status after a cancelled post-pass: {e}");
         }
         log::info!("post-pass of meeting {m} cancelled before it ran; the live transcript stays");
+        let ended = JobEvent::Cancelled {
+            job_id: job.clone(),
+            meeting_id: Some(m),
+        };
+        finish_later(app, &ended, entry.title);
     }
+    live.post_pass_ended(job);
     emit_state(app);
     entry.meeting_id
 }
@@ -1758,7 +1828,7 @@ pub async fn live_snapshot(app: AppHandle, meeting_id: MeetingId) -> CmdResult<V
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn rerun_post_pass(app: AppHandle, meeting_id: MeetingId) -> CmdResult<JobId> {
+pub async fn rerun_post_pass(app: AppHandle, meeting_id: MeetingId) -> CmdResult<Option<JobId>> {
     blocking(move || requeue_post_pass(&app, meeting_id)).await
 }
 
@@ -1799,6 +1869,19 @@ mod tests {
     use diarist_core::types::{ModelCapabilities, ModelSource};
 
     use super::*;
+
+    #[test]
+    fn a_post_pass_that_is_over_before_it_is_listed_does_not_block_the_meeting() {
+        let live = LiveState::new();
+        let (short, long) = (JobId("short".into()), JobId("long".into()));
+        assert!(!live.post_pass_ended(&short));
+        live.register_post_pass(&short, Some(MeetingId(7)), "Standup");
+        assert_eq!(live.rerun_blocker(MeetingId(7)), None);
+        live.register_post_pass(&long, Some(MeetingId(7)), "Standup");
+        assert!(live.rerun_blocker(MeetingId(7)).is_some());
+        assert!(live.post_pass_ended(&long));
+        assert_eq!(live.rerun_blocker(MeetingId(7)), None);
+    }
 
     #[test]
     fn a_hidden_window_leaves_what_stop_did_to_a_notification() {

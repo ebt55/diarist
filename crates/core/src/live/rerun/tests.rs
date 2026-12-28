@@ -15,7 +15,7 @@ use crate::error::CoreError;
 use crate::live::{recover, run_post_pass, RecoveryAction};
 use crate::pipeline::{CancelToken, JobQueue};
 use crate::protocol::ErrorCode;
-use crate::store::{NewAudioTrack, NewMeeting, SqliteStore, Store};
+use crate::store::{Expect, NewAudioTrack, NewMeeting, SqliteStore, Store};
 use crate::types::{Channel, Word};
 use crate::views::{JobEvent, JobStage};
 
@@ -756,9 +756,11 @@ enum Crash {
     Transcribing,
     /// Its run made and named in the marker, not finished.
     RunMade,
-    /// Its run finished, not current yet (between `finish_run` and
-    /// `set_current_run`).
+    /// Its run finished, not current yet (earlier versions did that in two
+    /// steps).
     RunFinished,
+    /// Its run finished, but it could not be shown.
+    RunWaits,
     /// Its run current, the decoded copies not deleted yet.
     RunCurrent,
 }
@@ -771,17 +773,22 @@ fn crash_mid_rerun(f: &Finished, at: Crash) -> Option<RunId> {
         .set_meeting_status(f.meeting, MeetingStatus::Processing)
         .unwrap();
     let (mic, lb) = (f.folder.join("mic.wav"), f.folder.join("loopback.wav"));
-    let run = matches!(at, Crash::RunMade | Crash::RunFinished | Crash::RunCurrent).then(|| {
+    let run = (!matches!(at, Crash::Decoding | Crash::Transcribing)).then(|| {
         let id = f
             .store
             .create_run(f.meeting, RunKind::PostPass, serde_json::json!({}))
             .unwrap()
             .id;
-        if at != Crash::RunMade {
-            f.store.finish_run(id, RunStatus::Done).unwrap();
-        }
-        if at == Crash::RunCurrent {
-            f.store.set_current_run(f.meeting, id).unwrap();
+        match at {
+            Crash::RunFinished => f.store.finish_run(id, RunStatus::Done).unwrap(),
+            Crash::RunWaits | Crash::RunCurrent => {
+                let expect = match at {
+                    Crash::RunWaits => Expect::Nothing,
+                    _ => Expect::Anything,
+                };
+                f.store.complete_run(f.meeting, id, expect).unwrap();
+            }
+            _ => {}
         }
         id
     });
@@ -816,6 +823,7 @@ fn crash_recovery_after_a_run_from_the_flac_keeps_the_flac_and_every_earlier_run
         Crash::Transcribing,
         Crash::RunMade,
         Crash::RunFinished,
+        Crash::RunWaits,
         Crash::RunCurrent,
     ] {
         let f = finished(true);
@@ -846,16 +854,14 @@ fn crash_recovery_after_a_run_from_the_flac_keeps_the_flac_and_every_earlier_run
             assert!(!p.exists(), "{at:?}: {} was left", p.display());
         }
         assert_eq!(f.status(), MeetingStatus::Done, "{at:?}");
-        if at == Crash::RunCurrent {
-            // It had become current: it stays, with every earlier run.
-            let made = made.unwrap();
+        if let (Some(made), true) = (made, at != Crash::RunMade) {
+            // It is finished: it is shown, with every earlier run kept.
             assert_eq!(f.current(), made);
             let mut want = runs.clone();
             want.push((made, RunKind::PostPass, RunStatus::Done));
             assert_eq!(f.runs(), want);
         } else {
-            // The job's own run went (unfinished, or finished and never
-            // current); every earlier run stays.
+            // The job's own run went, unfinished; every earlier run stays.
             if let Some(run) = made {
                 assert!(f.store.get_run(run).is_err(), "{at:?}");
             }
@@ -890,9 +896,12 @@ fn a_crash_mid_rerun_with_the_flac_out_of_reach_changes_nothing() {
     if cfg!(windows) {
         cases.push("locked");
     }
-    for case in cases {
+    for (case, at) in cases
+        .into_iter()
+        .flat_map(|case| [(case, Crash::RunMade), (case, Crash::RunFinished)])
+    {
         let f = finished(true);
-        let made = crash_mid_rerun(&f, Crash::RunFinished).unwrap();
+        let made = crash_mid_rerun(&f, at).unwrap();
         let flac_sha = sha256(&f.flac());
         let runs = f.runs();
         let tracks = f.store.list_audio_tracks(f.meeting).unwrap();
@@ -966,8 +975,13 @@ fn a_crash_mid_rerun_with_the_flac_out_of_reach_changes_nothing() {
         assert_eq!(f.status(), MeetingStatus::Done);
         f.no_wavs_left();
         assert!(!f.folder.join(RERUN_MARKER).exists());
-        assert!(f.store.get_run(made).is_err(), "the job's orphan run went");
-        assert_eq!(f.current(), f.first);
+        if at == Crash::RunMade {
+            assert!(f.store.get_run(made).is_err(), "the job's orphan run went");
+            assert_eq!(f.current(), f.first);
+        } else {
+            assert_eq!(f.current(), made, "it was finished");
+            assert!(f.store.get_run(f.first).is_ok());
+        }
         assert_eq!(sha256(&f.flac()), flac_sha);
         assert!(recover(&f.ctx).unwrap().is_empty());
     }
@@ -1234,7 +1248,7 @@ fn promoted_names_carry(through_copy: bool) {
         named,
         [(Channel::Loopback, "spk_0".to_owned(), "Alice".to_owned())]
     );
-    assert_eq!(report.unplaced_names, 0);
+    assert_eq!(report.switch.as_ref().unwrap().unresolved, 0);
     // Every earlier run stays: the one the name was given on with it, the
     // promoted run and the live run.
     for r in [f.first, named_run, f.live] {
@@ -1306,8 +1320,9 @@ fn no_post_pass_encodes_over_a_registered_flac() {
         from_flac: false,
     };
     let e = run_post_pass(&*f.store, &*f.ears, &job, &CancelToken::default(), &|_| {})
-        .unwrap_err()
-        .to_string();
+        .unwrap()
+        .note
+        .unwrap();
     assert!(
         e.contains("does not hold what mic.wav and loopback.wav hold"),
         "{e}"

@@ -206,6 +206,7 @@ pub fn import_file(
             on_event(JobEvent::Done {
                 job_id,
                 meeting_id: meeting.id,
+                note: None,
             });
             Ok(meeting.id)
         }
@@ -451,9 +452,7 @@ fn run_import(
     insist(|| store.set_run_engine_info(run.id, info.clone()))?;
     let transcript = build_transcript(&words, &opts.segment);
     insist(|| store.insert_transcript(run.id, &transcript))?;
-    let show = || store.complete_run(meeting, run.id, Expect::Nothing);
-    // Once more: without it the meeting would not say that it has a transcript.
-    let done = show().or_else(|_| show());
+    let done = complete(store, meeting, run.id, Expect::Nothing);
     if let Ok(Completion::Pending(why) | Completion::Deleted(why)) = &done {
         log::warn!(
             "meeting {meeting}: run {} is finished and waits to be shown: {why:?}",
@@ -469,9 +468,22 @@ fn run_import(
     })
 }
 
+/// [`RunStore::complete_run`] for a transcription that is stored.
+pub(crate) fn complete(
+    store: &dyn RunStore,
+    meeting: MeetingId,
+    run: RunId,
+    expect: Expect,
+) -> StoreResult<Completion> {
+    let show = || store.complete_run(meeting, run, expect);
+    // Once more, whatever it was: without it the meeting would not say that it
+    // has a transcript.
+    insist(show).or_else(|e| if e.is_locked() { Err(e) } else { show() })
+}
+
 /// What took an hour to make is not given up because another program has the
 /// database for a while. The store waits some seconds each time.
-fn insist(write: impl Fn() -> StoreResult<()>) -> StoreResult<()> {
+pub(crate) fn insist<T>(write: impl Fn() -> StoreResult<T>) -> StoreResult<T> {
     for _ in 1..TRIES {
         match write() {
             Err(e) if e.is_locked() => log::warn!("the transcript is not stored yet: {e}"),

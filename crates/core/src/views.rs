@@ -660,6 +660,12 @@ pub enum JobEvent {
     Done {
         job_id: JobId,
         meeting_id: MeetingId,
+        /// Set when the job ended well but something is left that the user
+        /// should know: the new transcript waits to be shown, or its audio is
+        /// not stored yet. A whole sentence.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        note: Option<String>,
     },
     Error {
         job_id: JobId,
@@ -940,6 +946,7 @@ mod tests {
         let ev = JobEvent::Done {
             job_id: JobId("j".into()),
             meeting_id: MeetingId(4),
+            note: None,
         };
         assert_eq!(ev.event_name(), "job:done");
         assert_eq!(

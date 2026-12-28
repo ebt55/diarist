@@ -95,21 +95,6 @@ pub struct SwitchReport {
     pub shift_ms: BTreeMap<Channel, i64>,
 }
 
-/// What [`super::RunStore::carry_over`] says of the speakers.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CarryOverReport {
-    /// (old speaker, new speaker).
-    pub matched: Vec<(SpeakerId, SpeakerId)>,
-    /// New speakers with a display name.
-    pub named: Vec<(SpeakerId, String)>,
-    /// New speakers flagged `needs_review`, ascending.
-    pub needs_review: Vec<SpeakerId>,
-    /// Speakers the new run did not have.
-    pub created_speakers: Vec<SpeakerId>,
-    /// Per channel, the new clock minus the old one.
-    pub shift_ms: BTreeMap<Channel, i64>,
-}
-
 /// What made a run (`transcript_runs.operation`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
@@ -339,33 +324,6 @@ pub(super) fn keep_finished(
     }
     b.finish_run(run)?;
     wait_or_go(b, &row, NotShown::Failed(why.to_string()))
-}
-
-/// See [`super::RunStore::carry_over`].
-pub(super) fn rehearse(
-    b: &mut dyn CorrectionBackend,
-    from: RunId,
-    to: RunId,
-) -> StoreResult<CarryOverReport> {
-    let meeting = b.run(to)?.meeting;
-    if b.run(from)?.meeting != meeting || from == to {
-        return Err(StoreError::Invalid(format!(
-            "cannot carry over from run {from} to run {to}"
-        )));
-    }
-    b.savepoint(meeting)?;
-    let done = activate(b, meeting, to, Expect::Anything);
-    b.take_back()?;
-    let Activation::Shown(done) = done? else {
-        return Ok(CarryOverReport::default());
-    };
-    Ok(CarryOverReport {
-        matched: done.matched,
-        named: done.named,
-        needs_review: done.needs_review,
-        created_speakers: done.created,
-        shift_ms: done.shift_ms,
-    })
 }
 
 /// What is stored of the run shown.

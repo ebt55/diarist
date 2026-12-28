@@ -35,9 +35,9 @@ use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, Transact
 
 use super::commands::{self, Anchor};
 use super::{
-    is_hex_color, names, pick_playback_track, switch, Activation, CarryOverReport, Completion,
-    Expect, NewAudioTrack, NewMeeting, NewTranscript, Operation, OriginalWords, RunStore,
-    ScannedModelFile, Store, StoreError, StoreResult,
+    is_hex_color, names, pick_playback_track, switch, Activation, Completion, Expect,
+    NewAudioTrack, NewMeeting, NewTranscript, Operation, OriginalWords, RunStore, ScannedModelFile,
+    Store, StoreError, StoreResult,
 };
 use crate::corrections::Base;
 use crate::error::CoreError;
@@ -245,14 +245,6 @@ impl RunStore for SqliteStore {
         let conn = self.lock()?;
         get_run(&conn, run)?;
         corrections::edit_runs(&conn, run)
-    }
-
-    fn carry_over(&self, from_run: RunId, to_run: RunId) -> StoreResult<CarryOverReport> {
-        self.transact(|b| switch::rehearse(b, from_run, to_run))
-    }
-
-    fn carry_over_identity(&self, from_run: RunId, to_run: RunId) -> StoreResult<CarryOverReport> {
-        self.carry_over(from_run, to_run)
     }
 
     fn activate(&self, meeting: MeetingId, run: RunId, expect: Expect) -> StoreResult<Activation> {
@@ -1791,6 +1783,12 @@ mod tests {
         }
     }
 
+    /// Shows `run` while `expected` is shown; whether it was.
+    fn switch_if(s: &SqliteStore, m: MeetingId, expected: RunId, run: RunId) -> StoreResult<bool> {
+        let done = s.activate(m, run, Expect::Run(expected))?;
+        Ok(matches!(done, Activation::Shown(_)))
+    }
+
     fn meeting(store: &SqliteStore, title: &str) -> Meeting {
         store
             .create_meeting(NewMeeting {
@@ -2568,7 +2566,7 @@ mod tests {
                 }
             }
             if by_compare {
-                assert!(store.set_current_run_if(m, second, first).unwrap());
+                assert!(switch_if(&store, m, second, first).unwrap());
             } else {
                 store.set_current_run(m, first).unwrap();
             }
@@ -2630,7 +2628,7 @@ mod tests {
              BEGIN SELECT RAISE(ABORT, 'refused'); END;",
         );
         assert!(store.set_current_run(m, second).is_err());
-        assert!(store.set_current_run_if(m, first, second).is_err());
+        assert!(switch_if(&store, m, first, second).is_err());
         assert_eq!(store.edit_runs(second).unwrap(), []);
         let shown = store.get_meeting(m).unwrap().meeting.current_run_id;
         assert_eq!(shown, Some(first));
@@ -2993,7 +2991,7 @@ mod tests {
         // corrections. The third one replaced the second.
         for (from, to) in [(2, 1), (1, 2)] {
             let (from, to) = (RunId(from), RunId(to));
-            assert!(store.set_current_run_if(MeetingId(1), from, to).unwrap());
+            assert!(switch_if(&store, MeetingId(1), from, to).unwrap());
             let applied = |id: i64| (id, EditState::Applied, None);
             let undone = (2, EditState::Undone, None);
             assert_eq!(on(to.0), [applied(1), undone, applied(3)]);
@@ -3409,7 +3407,7 @@ mod tests {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
         std::thread::scope(|s| {
-            let switch = s.spawn(|| ours.set_current_run_if(m, first, second));
+            let switch = s.spawn(|| switch_if(&ours, m, first, second));
             std::thread::sleep(Duration::from_millis(100));
             let theirs = &mut corrections::TxBackend(&tx);
             switch::activate(theirs, m, third, Expect::Anything).unwrap();
@@ -3420,7 +3418,7 @@ mod tests {
         assert_eq!(shown(), Some(third));
         assert_eq!(ours.edit_runs(second).unwrap(), []);
         assert_eq!(ours.edit_runs(third).unwrap().len(), 1);
-        assert_eq!(ours.set_current_run_if(m, third, second), Ok(true));
+        assert_eq!(switch_if(&ours, m, third, second), Ok(true));
         assert_eq!(shown(), Some(second));
     }
 

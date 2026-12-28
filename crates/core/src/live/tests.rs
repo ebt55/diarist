@@ -10,8 +10,9 @@ use crate::audio::capture::{Control, Packet, PacketData, PacketFlags};
 use crate::audio::echo::EchoStatus;
 use crate::engine::{EngineInfo, FileJob, JobStats, LiveSession};
 use crate::store::{SqliteStore, Store};
-use crate::types::{ModelRole, SegmentId};
+use crate::types::{ModelRole, RunStatus, SegmentId};
 
+mod finished;
 mod stall;
 
 /// Emits 10 ms packets of a tone (`hz`, every other second) in real time.
@@ -319,7 +320,7 @@ fn records_streams_and_runs_the_post_pass() {
     assert!(ctx.queue.queued().is_empty());
     // While recording: the live run is current and has speaker rows. Long
     // enough for the 10 s of speech-region time a name needs to carry over
-    // without an anchor (`store::carry_over`, steps 1-2; it was 7.3 s while
+    // without an anchor (`corrections::people`; it was 7.3 s while
     // the minimum was 5 s of word time).
     std::thread::sleep(Duration::from_millis(11_300));
     let d = store.get_meeting(m).unwrap();
@@ -431,8 +432,7 @@ fn records_streams_and_runs_the_post_pass() {
     );
     assert_eq!(run.id, report.current_run);
     // Every live name was placed: the live run goes.
-    assert_eq!(report.unplaced_names, 0);
-    assert_eq!(run.engine_info["unplaced_names"], 0);
+    assert_eq!(report.switch.as_ref().unwrap().unresolved, 0);
     assert!(report.live_run_deleted);
     assert!(store.get_run(out.live_run).is_err());
     assert!(report
@@ -677,7 +677,7 @@ fn a_live_run_with_an_unplaced_name_is_kept() {
         .wait(Duration::from_secs(30))
         .unwrap()
         .unwrap();
-    assert_eq!(report.unplaced_names, 1);
+    assert_eq!(report.switch.as_ref().unwrap().unresolved, 1);
     assert!(
         !report.live_run_deleted,
         "keep_live_runs is off, the name keeps it"
@@ -689,7 +689,7 @@ fn a_live_run_with_an_unplaced_name_is_kept() {
     assert_eq!(d.meeting.status, MeetingStatus::Done);
     let current = d.current_run.unwrap();
     assert_eq!(current.id, report.current_run);
-    assert_eq!(current.engine_info["unplaced_names"], 1);
+    assert!(store.needed_as_evidence(out.live_run).unwrap());
     assert!(store
         .run_speakers(out.live_run)
         .unwrap()
@@ -858,7 +858,7 @@ fn recovery_transcribes_each_meeting_with_the_engine_of_its_language() {
             _ => Arc::new(crate::engine::Unavailable("install a model".into())),
         }
     };
-    let recovered = recover_with(&ctx, &engine_for).unwrap();
+    let recovered = recover_with(&ctx, &engine_for).unwrap().done;
     assert_eq!(recovered.len(), 3);
     for r in &recovered {
         assert_eq!(r.action, RecoveryAction::PostPassQueued);
@@ -2899,7 +2899,7 @@ fn a_promoted_live_run_keeps_every_speaker_row_and_word_speaker() {
     assert_ne!(report.current_run, live);
     assert_eq!(rows(&*store, report.current_run), rows_before);
     assert_eq!(seen(&*store, report.current_run), seen_before);
-    assert_eq!(report.unplaced_names, 0);
+    assert_eq!(report.switch.as_ref().unwrap().unresolved, 0);
     assert!(report.live_run_deleted);
     assert_eq!(
         word_texts(&*store, m.id),

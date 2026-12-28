@@ -68,7 +68,7 @@ const RUN_CASES: &[(&str, RunCase)] = &[
         "rename_at_anchors_a_live_speaker",
         rename_at_anchors_a_live_speaker,
     ),
-    ("carry_over_rejects_bad_runs", carry_over_rejects_bad_runs),
+    ("a_switch_rejects_bad_runs", a_switch_rejects_bad_runs),
     (
         "carry_over_survives_earlier_post_pass_words",
         carry_over_survives_earlier_post_pass_words,
@@ -98,9 +98,15 @@ const RUN_CASES: &[(&str, RunCase)] = &[
         "echo_dropped_and_gated_materialise",
         echo_dropped_and_gated_materialise,
     ),
-    ("carry_over_identity_by_label", carry_over_identity_by_label),
+    (
+        "a_rebuild_keeps_every_speaker_by_label",
+        a_rebuild_keeps_every_speaker_by_label,
+    ),
     ("run_segments_and_words", run_segments_and_words),
-    ("set_current_run_if_compares", set_current_run_if_compares),
+    (
+        "a_switch_compares_what_is_shown",
+        a_switch_compares_what_is_shown,
+    ),
     (
         "a_switch_accounts_for_every_move",
         a_switch_accounts_for_every_move,
@@ -1247,6 +1253,17 @@ fn segment_at(store: &dyn RunStore, m: MeetingId, start_ms: i64) -> SegmentId {
         .id
 }
 
+/// Shows `run` while `expected` is shown; whether it was.
+fn switch_if(
+    store: &dyn RunStore,
+    m: MeetingId,
+    expected: RunId,
+    run: RunId,
+) -> Result<bool, StoreError> {
+    let done = store.activate(m, run, Expect::Run(expected))?;
+    Ok(matches!(done, Activation::Shown(_)))
+}
+
 /// Shows `run`, whatever is shown now, and gives what the switch says.
 fn switch_to(store: &dyn RunStore, m: MeetingId, run: RunId) -> SwitchReport {
     match store.activate(m, run, Expect::Anything).unwrap() {
@@ -2145,15 +2162,21 @@ fn rename_without_anchor_keeps_the_anchor(store: &dyn RunStore) {
     assert_eq!(anchor(s.id), (Some("Dana".into()), None, None));
 }
 
-fn carry_over_rejects_bad_runs(store: &dyn RunStore) {
+fn a_switch_rejects_bad_runs(store: &dyn RunStore) {
     let m1 = live_meeting(store);
     let m2 = live_meeting(store);
     let t = carry_transcript(&[("spk_0", &[(0, 10)])]);
     let r1 = run_with(store, m1, RunKind::Live, &t);
     let r2 = run_with(store, m2, RunKind::PostPass, &t);
-    assert!(is_invalid(store.carry_over(r1, r2)));
-    assert!(is_invalid(store.carry_over(r1, r1)));
-    assert!(is_not_found(store.carry_over(r1, RunId(424_242))));
+    store.set_current_run(m1, r1).unwrap();
+    for expect in [Expect::Anything, Expect::Nothing, Expect::Run(r1)] {
+        assert!(is_invalid(store.activate(m1, r2, expect)));
+        assert!(is_not_found(store.activate(m1, RunId(424_242), expect)));
+        assert!(is_invalid(store.complete_run(m1, r2, expect)));
+        assert!(is_not_found(store.complete_run(m1, RunId(424_242), expect)));
+    }
+    assert_eq!(store.get_meeting(m1).unwrap().current_run.unwrap().id, r1);
+    assert!(store.get_meeting(m2).unwrap().current_run.is_none());
 }
 
 /// `words.raw_text` (plan 16 section 3.5): stored where set, `None`
@@ -2199,7 +2222,7 @@ fn raw_text_round_trip(store: &dyn Store) {
 /// every row present, gets every speaker's name, colour, global id, merge,
 /// review flag and anchor by `(channel, engine_label)`, however little the
 /// speaker said, and every line that was moved.
-fn carry_over_identity_by_label(store: &dyn RunStore) {
+fn a_rebuild_keeps_every_speaker_by_label(store: &dyn RunStore) {
     let m = live_meeting(store);
     let spec: &[(&str, &[(i64, i64)])] = &[
         ("spk_0", &[(0, 20)]),
@@ -2309,12 +2332,6 @@ fn carry_over_identity_by_label(store: &dyn RunStore) {
             (50_000, "Priya".to_owned())
         ]
     );
-    // Bad runs.
-    assert!(is_invalid(store.carry_over_identity(new, new)));
-    assert!(is_not_found(store.carry_over_identity(old, RunId(424_242))));
-    let other = live_meeting(store);
-    let elsewhere = run_with(store, other, RunKind::PostPass, &carry_transcript(spec));
-    assert!(is_invalid(store.carry_over_identity(old, elsewhere)));
 }
 
 /// `run_segments` and `run_words` read any run, current or not, with each
@@ -2366,39 +2383,35 @@ fn run_segments_and_words(store: &dyn RunStore) {
     assert!(is_not_found(store.run_words(RunId(424_242))));
 }
 
-/// [`RunStore::set_current_run_if`]: [`Expect::Run`], as a rebuild asks.
-fn set_current_run_if_compares(store: &dyn RunStore) {
+/// [`Expect::Run`], as a rebuild asks.
+fn a_switch_compares_what_is_shown(store: &dyn RunStore) {
     let (m, first) = seeded_meeting(store, "CAS", T0);
     let second = run_with(store, m, RunKind::PostPass, &sample_transcript());
     let third = run_with(store, m, RunKind::PostPass, &sample_transcript());
     let current = || store.get_meeting(m).unwrap().current_run.unwrap().id;
     // Still the run expected: switched.
-    assert!(store.set_current_run_if(m, first, second).unwrap());
+    assert!(switch_if(store, m, first, second).unwrap());
     assert_eq!(current(), second);
     // Not any more: nothing changes.
-    assert!(!store.set_current_run_if(m, first, third).unwrap());
+    assert!(!switch_if(store, m, first, third).unwrap());
     assert_eq!(current(), second);
     // A meeting that records or is being finalized is never switched.
     for status in [MeetingStatus::Processing, MeetingStatus::Recording] {
         store.set_meeting_status(m, status).unwrap();
-        assert!(!store.set_current_run_if(m, second, third).unwrap());
+        assert!(!switch_if(store, m, second, third).unwrap());
         assert_eq!(current(), second);
     }
     store.set_meeting_status(m, MeetingStatus::Failed).unwrap();
-    assert!(store.set_current_run_if(m, second, third).unwrap());
+    assert!(switch_if(store, m, second, third).unwrap());
     assert_eq!(current(), third);
     // A meeting without a current run expects nothing.
     store.delete_run(third).unwrap();
     assert_eq!(store.get_meeting(m).unwrap().current_run, None);
-    assert!(!store.set_current_run_if(m, second, first).unwrap());
+    assert!(!switch_if(store, m, second, first).unwrap());
     // Bad arguments.
     let other = store.create_meeting(new_meeting("Other", T0)).unwrap().id;
-    assert!(is_invalid(store.set_current_run_if(other, first, second)));
-    assert!(is_not_found(store.set_current_run_if(
-        m,
-        first,
-        RunId(424_242)
-    )));
+    assert!(is_invalid(switch_if(store, other, first, second)));
+    assert!(is_not_found(switch_if(store, m, first, RunId(424_242))));
 }
 
 /// The run shown has a row for every line moved by hand, whichever way it
@@ -2419,7 +2432,7 @@ fn a_switch_accounts_for_every_move(store: &dyn RunStore) {
         rows.iter().map(|r| r.edit_id).collect()
     };
     store.set_current_run(m, second).unwrap();
-    assert!(store.set_current_run_if(m, second, first).unwrap());
+    assert!(switch_if(store, m, second, first).unwrap());
     assert!(on(first).is_empty(), "nothing was moved yet");
 
     // A move is on the run shown at once, and on no other.
@@ -2433,18 +2446,18 @@ fn a_switch_accounts_for_every_move(store: &dyn RunStore) {
     assert!(on(second).is_empty());
 
     // A switch that does not happen writes nothing.
-    assert!(!store.set_current_run_if(m, third, second).unwrap());
+    assert!(!switch_if(store, m, third, second).unwrap());
     store
         .set_meeting_status(m, MeetingStatus::Processing)
         .unwrap();
-    assert!(!store.set_current_run_if(m, first, second).unwrap());
+    assert!(!switch_if(store, m, first, second).unwrap());
     store.set_meeting_status(m, MeetingStatus::Done).unwrap();
     let (other, _) = seeded_meeting(store, "Other", T0 + 1);
     assert!(is_invalid(store.set_current_run(other, second)));
     assert!(on(second).is_empty());
 
     // Both ways to switch add what is missing.
-    assert!(store.set_current_run_if(m, first, second).unwrap());
+    assert!(switch_if(store, m, first, second).unwrap());
     assert_eq!(on(second), two);
     store.set_current_run(m, third).unwrap();
     assert_eq!(on(third), two);
@@ -2463,7 +2476,7 @@ fn a_switch_accounts_for_every_move(store: &dyn RunStore) {
     assert_eq!(on(second), three);
     // The run already shown, again.
     store.set_current_run(m, second).unwrap();
-    assert!(store.set_current_run_if(m, second, second).unwrap());
+    assert!(switch_if(store, m, second, second).unwrap());
     assert_eq!(on(second), three);
 
     // Rows go with their run; the edits and the other runs' rows stay.

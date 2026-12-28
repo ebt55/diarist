@@ -34,6 +34,8 @@ mod names_tests;
 #[cfg(test)]
 mod plain_model_tests;
 #[cfg(test)]
+mod post_pass_tests;
+#[cfg(test)]
 mod rebuild_tests;
 #[cfg(test)]
 mod repair_tests;
@@ -48,9 +50,7 @@ pub(crate) mod watched;
 pub use memory::MemoryStore;
 pub use seed::SeedOptions;
 pub use sqlite::SqliteStore;
-pub use switch::{
-    Activation, CarryOverReport, Completion, Expect, NotShown, Operation, SwitchReport,
-};
+pub use switch::{Activation, Completion, Expect, NotShown, Operation, SwitchReport};
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -486,15 +486,6 @@ pub trait RunStore: Store {
     /// The user does not want to be asked about them any more.
     fn dismiss_person(&self, meeting: MeetingId, person: i64) -> StoreResult<()>;
 
-    /// What [`RunStore::activate`] will say of `to_run`: a real one that is
-    /// taken back. Writes nothing. Goes away with its last caller, who then
-    /// reads the answer of the switch itself; which run is shown decides who
-    /// is looked for, not `from_run`.
-    fn carry_over(&self, from_run: RunId, to_run: RunId) -> StoreResult<CarryOverReport>;
-
-    /// The same. Goes away, too.
-    fn carry_over_identity(&self, from_run: RunId, to_run: RunId) -> StoreResult<CarryOverReport>;
-
     /// The segments of a run, current or not, in `seq` order; `speaker_id`
     /// is the segment's own speaker row, not the merge root a
     /// [`SegmentView`] shows.
@@ -554,18 +545,6 @@ pub trait RunStore: Store {
     /// What the user should look at on the run shown: corrections that wait or
     /// are marked, and names without a speaker.
     fn review(&self, meeting: MeetingId) -> StoreResult<ReviewList>;
-
-    /// [`RunStore::activate`] while `expected` is shown on a meeting that is
-    /// `done` or `failed`; whether it was.
-    fn set_current_run_if(
-        &self,
-        meeting: MeetingId,
-        expected: RunId,
-        run: RunId,
-    ) -> StoreResult<bool> {
-        let done = self.activate(meeting, run, Expect::Run(expected))?;
-        Ok(matches!(done, Activation::Shown(_)))
-    }
 
     /// Appends one revision of a live utterance (append-only; a later `rev`
     /// of the same `(channel, utt)` supersedes earlier ones). Word times are

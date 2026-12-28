@@ -13,7 +13,13 @@ export type JobEvent = { "type": "progress", job_id: JobId, stage: JobStage,
 /**
  * Media time processed so far.
  */
-done_ms: number, total_ms: number | null, } | { "type": "done", job_id: JobId, meeting_id: MeetingId, } | { "type": "error", job_id: JobId, 
+done_ms: number, total_ms: number | null, } | { "type": "done", job_id: JobId, meeting_id: MeetingId, 
+/**
+ * Set when the job ended well but something is left that the user
+ * should know: the new transcript waits to be shown, or its audio is
+ * not stored yet. A whole sentence.
+ */
+note?: string, } | { "type": "error", job_id: JobId, 
 /**
  * The meeting row, when one was created before the failure.
  */
