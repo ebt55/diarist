@@ -555,12 +555,16 @@ fn quiet_detector_needs_ten_quiet_seconds_with_audio() {
     assert_eq!(fired.len(), 1, "{fired:?}");
     assert!(fired[0].0 >= 100 && fired[0].0 <= 103, "{fired:?}");
     assert!((fired[0].1 - -68.0).abs() < 0.01);
-    // A normal peak re-arms; quiet again for 10 s fires again.
-    assert_eq!(q.feed(80_000, -12.0), None);
-    let again = (1..=101)
-        .filter_map(|t| q.feed(80_000 + t * 100, -60.0))
-        .count();
-    assert_eq!(again, 1);
+    // Once is enough: after a normal peak it is the pause of a call, 28 times
+    // in 30 minutes of a public meeting. Another output is told again.
+    let mut again = |from: i64| {
+        assert_eq!(q.feed(from, -12.0), None);
+        let told = (1..=101).filter_map(|t| q.feed(from + t * 100, -60.0));
+        let told = told.count();
+        q.reset();
+        told
+    };
+    assert_eq!([again(80_000), again(100_000)], [0, 1]);
     // Mixed audio that reaches -50 dBFS now and then never fires.
     let mut q = QuietDetector::default();
     let n = (0..300)

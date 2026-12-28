@@ -321,6 +321,7 @@ pub enum LiveWarning {
     LoopbackSilent { seconds: u32 },
     /// The loopback carries audio, but for 10 s its peaks stayed under
     /// -50 dBFS before the AGC: the output's Windows volume is very low.
+    /// Told once for an output.
     /// UI: "System audio from <device> is very quiet; raise its Windows
     /// volume or pick another output".
     LoopbackQuiet {
@@ -597,8 +598,9 @@ pub fn agc_setting(s: &crate::views::Settings, channel: Channel) -> bool {
 
 /// Watches the loopback's raw peaks for [`LiveWarning::LoopbackQuiet`]:
 /// fires once when, for [`LOOPBACK_QUIET_WINDOW`] of channel time with
-/// audio present, no raw peak reached [`LOOPBACK_QUIET_DBFS`]; re-arms once
-/// a peak does.
+/// audio present, no raw peak reached [`LOOPBACK_QUIET_DBFS`]. Again only
+/// after [`QuietDetector::reset`]: a call with room noise in its pauses would
+/// be told of each of them.
 #[derive(Debug, Default, Clone)]
 pub struct QuietDetector {
     /// Channel time (ms) of the first quiet-but-active frame of the window.
@@ -615,7 +617,10 @@ impl QuietDetector {
     /// the warning should be shown now.
     pub fn feed(&mut self, at_ms: i64, raw_peak_dbfs: f32) -> Option<f32> {
         if raw_peak_dbfs >= LOOPBACK_QUIET_DBFS {
-            *self = Self::default();
+            *self = Self {
+                fired: self.fired,
+                ..Self::default()
+            };
             return None;
         }
         if raw_peak_dbfs <= QUIET_FLOOR_DBFS {

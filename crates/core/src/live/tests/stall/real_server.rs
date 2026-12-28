@@ -280,7 +280,12 @@ fn a_server_that_keeps_its_words_is_left_alone() {
     assert!(r.kept.iter().all(|k| *k > 0.5), "it fails: {:?}", r.kept);
 
     assert_eq!(*r.told.degraded.lock().unwrap(), []);
-    assert_eq!(*r.told.warnings.lock().unwrap(), []);
+    // The public meeting is quiet at times, and that is told once. It says nothing about the text.
+    let mut warnings = r.told.warnings.lock().unwrap().clone();
+    let told = warnings.len();
+    warnings.retain(|w| !matches!(w, LiveWarning::LoopbackQuiet { .. }));
+    assert_eq!(warnings, []);
+    assert!(told <= 1, "{told} times");
     assert!(!r.out.issues.any(), "{:?}", r.out.issues);
     assert!(!r.out.server_in_doubt());
     assert!(!r.out.post_pass.transcribe);
