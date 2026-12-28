@@ -217,7 +217,7 @@ class AppState {
     for (const x of r.recovered) if (x.error) this.#noteFailure(x.meeting_id, x.error);
     if (r.recovered.length > 0) {
       const what = r.recovered.map((x) => `"${x.title || "Untitled"}"`).join(", ");
-      this.toast("info", `Recovered after an unexpected exit: ${what}`, details);
+      this.toast("info", `Recovered at launch: ${what}`, details);
       void this.refreshMeetings();
     }
     if (r.recovery_error) this.toast("error", `Crash recovery could not run: ${r.recovery_error}`, details);

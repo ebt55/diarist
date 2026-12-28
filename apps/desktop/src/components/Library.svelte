@@ -13,6 +13,7 @@
   import { live } from "../lib/live.svelte";
   import { punctJobStage } from "../lib/punctuation";
   import { app } from "../lib/state.svelte";
+  import { UNFINISHED_CHIP } from "../lib/unfinished";
   import Brand from "./Brand.svelte";
   import Icon from "./Icon.svelte";
   import Menu, { type MenuItem } from "./Menu.svelte";
@@ -501,7 +502,11 @@
             {#if isMarked(m.id)}<span class="sr-only">Shift F10, then {OPEN_UNSAVED}, shows it</span>{/if}
             {#if m.status !== "done"}
               <span class="chip status-{m.status}"
-                >{m.status === "processing" && m.source === "live" ? "finalizing" : m.status}</span
+                >{live.unfinishedOf(m.id)
+                  ? UNFINISHED_CHIP
+                  : m.status === "processing" && m.source === "live"
+                    ? "finalizing"
+                    : m.status}</span
               >
             {/if}
           </div>

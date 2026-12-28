@@ -756,6 +756,43 @@ fn words_the_store_refuses_are_an_issue_told_once_per_outage() {
     drop(r.ctx);
 }
 
+/// `finish` with the context of the tests; the meeting's title is "Standup".
+fn try_once(stops: &FailedStops, m: MeetingId, ctx: &LiveContext) -> Attempt {
+    stops.finish(m, |title| {
+        assert_eq!(title, "Standup");
+        Ok(ctx.clone())
+    })
+}
+
+/// What a try that queued the post-pass did.
+fn queued(attempt: Attempt) -> RecoveredMeeting {
+    match attempt {
+        Attempt::Finished(Some(r)) => {
+            assert_eq!(r.action, RecoveryAction::PostPassQueued);
+            r
+        }
+        Attempt::Finished(None) => panic!("nothing to finish"),
+        Attempt::Failed(e) => panic!("{e}"),
+        Attempt::Busy => panic!("busy"),
+        Attempt::Unknown => panic!("unknown"),
+    }
+}
+
+/// The failed Stop's meeting got its final transcript, made once.
+fn assert_finished(store: &SqliteStore, m: MeetingId, done: &RecoveredMeeting) {
+    assert_eq!(done.meeting_id, m);
+    let post_pass = done.post_pass.as_ref().unwrap();
+    let report = post_pass.wait(Duration::from_secs(30)).unwrap().unwrap();
+    assert!(!report.promoted_live);
+    let d = store.get_meeting(m).unwrap();
+    assert_eq!(d.meeting.status, MeetingStatus::Done);
+    assert_eq!(d.current_run.unwrap().id, report.current_run);
+    let words = store.get_words(m, i64::MIN, i64::MAX).unwrap();
+    for channel in ['p', 'q'] {
+        assert!(words.iter().any(|w| w.text.starts_with(channel)));
+    }
+}
+
 #[test]
 fn a_locked_database_does_not_hold_stop() {
     let r = start(HEALTHY, HEALTHY, "on_issues");
@@ -768,22 +805,22 @@ fn a_locked_database_does_not_hold_stop() {
     // Ten words and more, each of which would wait 5 s for the database.
     std::thread::sleep(Duration::from_millis(5_300));
     // Let go in the end, so that a Stop that waits for them all ends as well.
-    let (stopped, wait) = channel::<()>();
-    let unlock = std::thread::spawn(move || {
-        let _ = wait.recv_timeout(Duration::from_secs(45));
+    let (unlock, wait) = channel::<()>();
+    let unlocked = std::thread::spawn(move || {
+        let _ = wait.recv_timeout(Duration::from_secs(75));
         db.execute_batch("ROLLBACK").unwrap();
     });
     let t = Instant::now();
     let out = r.rec.stop();
     let took = t.elapsed();
-    let _ = stopped.send(());
-    unlock.join().unwrap();
     // The write under way, then the clock anchors of both channels and
     // Stop's own first write, 5 s each: they share one connection. One more
     // word may be tried in between.
     assert!(took < Duration::from_secs(30), "stop took {took:?}");
-    // It fails, and the next launch finishes the meeting from its audio.
-    assert!(out.is_err());
+    // It fails, and the meeting can be finished from its audio, by the next
+    // launch if nothing else does.
+    let failed = out.err().unwrap();
+    assert_eq!(failed.meeting_id(), m);
     let meetings = r.store.list_meetings().unwrap();
     let meeting = meetings.iter().find(|x| x.id == m).unwrap();
     assert!(needs_recovery(&*r.store, r._dir.path(), meeting));
@@ -791,7 +828,245 @@ fn a_locked_database_does_not_hold_stop() {
         let wav = hound::WavReader::open(folder.join(format!("{ch}.wav"))).unwrap();
         assert!(wav.duration() >= 5 * 16_000, "{ch}: {}", wav.duration());
     }
+
+    // The lock lasts: every try ends after one wait for the database, and in
+    // the end nothing tries again by itself.
+    let stops = FailedStops::default();
+    stops.add(failed, "Standup");
+    let view = || stops.views().pop().unwrap();
+    assert!(view().retrying && stops.active());
+    let waits = [Duration::from_millis(1); 2];
+    let mut tries = 0;
+    let t = Instant::now();
+    let last = stops.retry(
+        m,
+        &waits,
+        || false,
+        || {
+            tries += 1;
+            try_once(&stops, m, &r.ctx)
+        },
+    );
+    let took = t.elapsed();
+    assert!(took < Duration::from_secs(15), "two tries took {took:?}");
+    assert_eq!(tries, 2);
+    let Attempt::Failed(why) = last else {
+        panic!("finished with the database locked")
+    };
+    assert!(why.contains("locked"), "{why}");
+    let v = view();
+    assert_eq!(
+        (v.meeting_id, v.error, v.title.as_str()),
+        (m, why, "Standup")
+    );
+    assert!(!v.retrying && !v.finishing && !stops.active());
+    let d = r.store.get_meeting(m).unwrap();
+    assert_eq!(d.meeting.status, MeetingStatus::Recording);
+    assert!(r.ctx.queue.queued().is_empty() && r.file.jobs.lock().unwrap().is_empty());
+
+    // The lock ends during a try: that one finishes the meeting. Once.
+    let _ = unlock.send(());
+    let done = queued(try_once(&stops, m, &r.ctx));
+    unlocked.join().unwrap();
+    assert!(stops.views().is_empty());
+    assert!(matches!(try_once(&stops, m, &r.ctx), Attempt::Unknown));
+    assert_finished(&r.store, m, &done);
+    assert_eq!(r.file.jobs.lock().unwrap().len(), 2);
     drop(r.ctx);
+}
+
+/// A recording "Standup" whose Stop failed at the first write of `what`, as
+/// it would with a locked database but at once; the store works again.
+fn failed_stop(what: &str) -> (Rec2, StopFailed) {
+    let r = start(HEALTHY, HEALTHY, "always");
+    wait_until("words of both channels are stored", || {
+        r.rec.status().revisions.len() == 2
+    });
+    let db = rusqlite::Connection::open(r._dir.path().join("diarist.db")).unwrap();
+    db.execute_batch(&format!(
+        "CREATE TRIGGER t BEFORE {what} BEGIN SELECT RAISE(ABORT, 'fake lock'); END;"
+    ))
+    .unwrap();
+    let failed = r.rec.stop().err().unwrap();
+    assert!(failed.to_string().contains("fake lock"), "{failed}");
+    db.execute_batch("DROP TRIGGER t").unwrap();
+    let rest = Rec2 {
+        ctx: r.ctx,
+        store: r.store,
+        file: r.file,
+        _dir: r._dir,
+    };
+    (rest, failed)
+}
+
+/// [`Rec`] without its recorder.
+struct Rec2 {
+    ctx: LiveContext,
+    store: Arc<SqliteStore>,
+    file: Arc<FakeFile>,
+    _dir: tempfile::TempDir,
+}
+
+#[test]
+fn finishing_a_failed_stop_leaves_a_running_recording_alone() {
+    let (r, failed) = failed_stop("UPDATE ON meetings");
+    let m = failed.meeting_id();
+    let stops = FailedStops::default();
+    stops.add(failed, "Standup");
+    // Another recording starts before the first one is finished.
+    let told = Arc::new(Told::default());
+    let opts = StartOptions::default();
+    let rec = Recorder::start_with(r.ctx.clone(), opts, told, short()).unwrap();
+    let (n, run) = (rec.meeting_id(), rec.run_id());
+    wait_until("the new recording has words of both channels", || {
+        rec.status().revisions.len() == 2
+    });
+    assert!(matches!(try_once(&stops, n, &r.ctx), Attempt::Unknown));
+
+    let done = queued(try_once(&stops, m, &r.ctx));
+    let job = done.post_pass.as_ref().unwrap().job_id.clone();
+    // The new one goes on: nothing finished its meeting, its run or its audio.
+    let d = r.store.get_meeting(n).unwrap();
+    assert_eq!(d.meeting.status, MeetingStatus::Recording);
+    assert_eq!((d.meeting.ended_at, d.meeting.duration_ms), (None, None));
+    assert_eq!(d.current_run.unwrap().id, run);
+    let live = r.store.get_run(run).unwrap();
+    assert_eq!((live.status, live.finished_at), (RunStatus::Running, None));
+    assert!(r.store.list_audio_tracks(n).unwrap().is_empty());
+    let before = rec.status().revisions;
+    wait_until("its words go on", || {
+        let now = rec.status().revisions;
+        before.iter().all(|(ch, n)| now[ch] > *n)
+    });
+    // The post-pass of the first one waits for its end.
+    assert!(r.ctx.queue.is_paused());
+    assert_eq!(r.ctx.queue.queued(), [job]);
+    assert!(r.file.jobs.lock().unwrap().is_empty());
+
+    let out = rec.stop().unwrap();
+    assert!(!out.issues.any(), "{:?}", out.issues);
+    assert_finished(&r.store, m, &done);
+    let report = out.post_pass.wait(Duration::from_secs(30)).unwrap();
+    assert!(!report.unwrap().promoted_live);
+    let d = r.store.get_meeting(n).unwrap();
+    assert_eq!(d.meeting.status, MeetingStatus::Done);
+    assert_eq!(r.file.jobs.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn a_stop_that_failed_late_is_finished_from_there() {
+    // The meeting is `processing` already, and nothing is queued for it.
+    let (r, failed) = failed_stop("INSERT ON audio_tracks");
+    let m = failed.meeting_id();
+    let d = r.store.get_meeting(m).unwrap();
+    assert_eq!(d.meeting.status, MeetingStatus::Processing);
+    assert!(r.ctx.queue.queued().is_empty());
+    let done = recover_stopped(&r.ctx, failed).unwrap().unwrap();
+    assert_eq!(done.was, MeetingStatus::Processing);
+    assert_finished(&r.store, m, &done);
+    assert_eq!(r.file.jobs.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_wav_in_use_is_not_taken_for_gone() {
+    use std::os::windows::fs::OpenOptionsExt;
+    for (what, status) in [
+        ("UPDATE ON meetings", MeetingStatus::Recording),
+        ("INSERT ON audio_tracks", MeetingStatus::Processing),
+    ] {
+        let (r, failed) = failed_stop(what);
+        let m = failed.meeting_id();
+        let stops = FailedStops::default();
+        stops.add(failed, "Standup");
+        let uid = r.store.get_meeting(m).unwrap().meeting.uid;
+        let wav = r.ctx.data_root.join("audio").join(uid).join("loopback.wav");
+        // A backup program reads it and lets nobody write (FILE_SHARE_READ).
+        let mut options = std::fs::OpenOptions::new();
+        let held = options.read(true).share_mode(1).open(&wav).unwrap();
+        let Attempt::Failed(why) = try_once(&stops, m, &r.ctx) else {
+            panic!("finished without the audio")
+        };
+        assert!(why.contains("loopback.wav"), "{why}");
+        assert_eq!(r.store.get_meeting(m).unwrap().meeting.status, status);
+        drop(held);
+        let done = queued(try_once(&stops, m, &r.ctx));
+        assert_finished(&r.store, m, &done);
+    }
+}
+
+#[test]
+fn two_tries_at_once_finish_a_meeting_once() {
+    let (r, failed) = failed_stop("UPDATE ON meetings");
+    let m = failed.meeting_id();
+    let stops = FailedStops::default();
+    stops.add(failed, "Standup");
+    // A try that cannot begin, and one that ends in a panic, change nothing.
+    let no_engine = stops.finish(m, |_| Err("no engine".into()));
+    assert!(matches!(no_engine, Attempt::Failed(e) if e == "no engine"));
+    assert_eq!(stops.views()[0].error, "no engine");
+    assert!(matches!(
+        stops.finish(m, |_| panic!("on purpose")),
+        Attempt::Failed(_)
+    ));
+    assert!(!stops.finishing(m) && stops.contains(m));
+
+    let (begun, first) = channel();
+    let (go_on, wait) = channel::<()>();
+    let done = std::thread::scope(|s| {
+        let (stops, ctx) = (&stops, r.ctx.clone());
+        let one = s.spawn(move || {
+            stops.finish(m, |_| {
+                begun.send(()).unwrap();
+                wait.recv().unwrap();
+                Ok(ctx)
+            })
+        });
+        first.recv().unwrap();
+        assert!(stops.finishing(m) && stops.views()[0].finishing);
+        assert!(matches!(try_once(stops, m, &r.ctx), Attempt::Busy));
+        go_on.send(()).unwrap();
+        queued(one.join().unwrap())
+    });
+    assert!(matches!(try_once(&stops, m, &r.ctx), Attempt::Unknown));
+    assert_finished(&r.store, m, &done);
+    assert_eq!(r.file.jobs.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn retries_wait_for_a_recording_and_end_with_the_meeting() {
+    let m = MeetingId(7);
+    let failed = || StopFailed::new(m, CoreError::Engine("fake".into()));
+    let waits = [Duration::from_millis(1); 3];
+    let stops = FailedStops::default();
+    // Nothing is tried while another recording runs.
+    let polls = std::cell::Cell::new(0);
+    let hold = || {
+        polls.set(polls.get() + 1);
+        polls.get() < 3
+    };
+    stops.add(failed(), "");
+    let last = stops.retry(m, &waits, hold, || {
+        assert!(polls.get() >= 3);
+        stops.finish(m, |_| Err("locked".into()))
+    });
+    assert!(matches!(last, Attempt::Failed(e) if e == "locked"));
+    assert!(stops.contains(m) && !stops.active());
+    // The user was faster, or deleted the meeting: no more tries.
+    let mut tries = 0;
+    let last = stops.retry(
+        m,
+        &waits,
+        || false,
+        || {
+            tries += 1;
+            Attempt::Unknown
+        },
+    );
+    assert!(matches!(last, Attempt::Unknown));
+    assert_eq!(tries, 1);
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _, _) = context(dir.path(), None);
+    assert!(recover_stopped(&ctx, failed()).unwrap().is_none());
 }
 
 #[test]

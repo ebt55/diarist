@@ -833,6 +833,62 @@ fn recovers_a_crashed_recording() {
     assert!(recover(&ctx).unwrap().is_empty());
 }
 
+#[test]
+fn recovery_transcribes_each_meeting_with_the_engine_of_its_language() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, store, english) = context(dir.path(), None);
+    let elsewhere = tempfile::tempdir().unwrap();
+    let (_, _, german) = context(elsewhere.path(), None);
+    let mut left = Vec::new();
+    for language in ["en", "de", "fr"] {
+        let opts = StartOptions {
+            language: Some(language.into()),
+            ..Default::default()
+        };
+        let rec = Recorder::start(ctx.clone(), opts, Arc::new(Sink::default())).unwrap();
+        std::thread::sleep(Duration::from_millis(1_300));
+        left.push((rec.meeting_id(), rec.folder().to_path_buf()));
+        // Like a crash, this leaves the meeting `recording`.
+        drop(rec);
+    }
+    let engine_for = |language: &str| -> Arc<dyn Engine> {
+        match language {
+            "en" => english.clone(),
+            "de" => german.clone(),
+            _ => Arc::new(crate::engine::Unavailable("install a model".into())),
+        }
+    };
+    let recovered = recover_with(&ctx, &engine_for).unwrap();
+    assert_eq!(recovered.len(), 3);
+    for r in &recovered {
+        assert_eq!(r.action, RecoveryAction::PostPassQueued);
+        let post_pass = r.post_pass.as_ref().unwrap();
+        let end = post_pass.wait(Duration::from_secs(30)).unwrap();
+        assert_eq!(end.is_ok(), r.meeting_id != left[2].0);
+        if let Err(why) = end {
+            assert!(why.ends_with("install a model"), "{why}");
+        }
+    }
+    for ((id, folder), engine) in left.iter().zip([&english, &german]) {
+        let jobs = engine.jobs.lock().unwrap();
+        assert!(!jobs.is_empty());
+        assert!(jobs.iter().all(|(wav, _)| wav.starts_with(folder)));
+        let d = store.get_meeting(*id).unwrap();
+        assert_eq!(d.meeting.status, MeetingStatus::Done);
+    }
+    // Without a model for its language the meeting keeps what it had, and the
+    // post-pass runs once there is one.
+    let (id, folder) = &left[2];
+    let d = store.get_meeting(*id).unwrap();
+    assert_eq!(d.meeting.status, MeetingStatus::Failed);
+    assert_eq!(d.current_run.unwrap().kind, RunKind::Live);
+    assert!(folder.join("mic.wav").is_file() && folder.join("loopback.wav").is_file());
+    let again = rerun_post_pass(&ctx, *id).unwrap();
+    again.wait(Duration::from_secs(30)).unwrap().unwrap();
+    let d = store.get_meeting(*id).unwrap();
+    assert_eq!(d.meeting.status, MeetingStatus::Done);
+}
+
 /// A live meeting whose post-pass was interrupted: status `processing`, a
 /// materialised live run (current) and, optionally, both WAVs (3 s).
 fn interrupted_meeting(

@@ -159,6 +159,8 @@ export const api = {
   recordingStatus: () => invoke<LiveStatusView>("recording_status"),
   liveSnapshot: (meeting_id: MeetingId) => invoke<WordsUpdate[]>("live_snapshot", { meeting_id }),
   rerunPostPass: (meeting_id: MeetingId) => invoke<JobId>("rerun_post_pass", { meeting_id }),
+  /** Finishes the meeting of a recording whose Stop failed (`live:state` `unfinished`); says what it did. */
+  finishRecording: (meeting_id: MeetingId) => invoke<string>("finish_recording", { meeting_id }),
   /** Whether "Process again" can run now, and from which audio (plan 16 section 12.5 J). */
   processAgainCheck: (meeting_id: MeetingId) =>
     invoke<import("./generated/RerunCheck").RerunCheck>("process_again_check", { meeting_id }),
