@@ -19,15 +19,12 @@
 //! and gives it back only when it failed, before a post-pass was queued.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::OpenOptions;
-use std::io::ErrorKind;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use super::recover::{recover_processing, recover_recording};
 use super::{LiveContext, RecoveredMeeting, UnfinishedView};
-use crate::audio::capture::audio_err;
 use crate::error::{CoreError, Result};
 use crate::store::{RunStore, StoreError};
 use crate::types::{MeetingId, MeetingStatus};
@@ -115,38 +112,12 @@ pub fn recover_stopped(
         };
         // Stop can fail after it made the meeting `processing`.
         match meeting.status {
-            MeetingStatus::Recording => {
-                audio_in_reach(ctx, &meeting.uid)?;
-                recover_recording(ctx, id).map(Some)
-            }
-            MeetingStatus::Processing => {
-                audio_in_reach(ctx, &meeting.uid)?;
-                recover_processing(ctx, id).map(Some)
-            }
+            MeetingStatus::Recording => recover_recording(ctx, id).map(Some),
+            MeetingStatus::Processing => recover_processing(ctx, id).map(Some),
             MeetingStatus::Done | MeetingStatus::Failed => Ok(None),
         }
     };
     recovered().map_err(|error| StopFailed::new(id, error))
-}
-
-/// An error while another program holds one of the WAVs, as one that had the
-/// database a moment ago may. Recovery would take the audio for gone, and the
-/// live transcript would become the final one.
-fn audio_in_reach(ctx: &LiveContext, uid: &str) -> Result<()> {
-    let folder = ctx.data_root.join("audio").join(uid);
-    for wav in ["mic.wav", "loopback.wav"] {
-        let opened = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(folder.join(wav));
-        match opened {
-            Err(e) if e.kind() != ErrorKind::NotFound => {
-                return Err(audio_err(format!("cannot open {wav}: {e}")));
-            }
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 /// How a try at finishing a meeting ended.

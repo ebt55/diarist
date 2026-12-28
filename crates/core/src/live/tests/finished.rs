@@ -1165,4 +1165,58 @@ fn the_live_run_goes_once_nobody_needs_it() {
     });
 }
 
+/// Holds a file as a backup or a virus scanner does: others may read it.
+#[cfg(windows)]
+fn held(file: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).share_mode(1).open(file).unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn a_wav_in_use_at_the_start_is_not_taken_for_gone() {
+    both(|db| {
+        // Stop did not end, the post-pass did not, or only the audio is left.
+        for (status, is_made) in [
+            (MeetingStatus::Recording, false),
+            (MeetingStatus::Processing, false),
+            (MeetingStatus::Processing, true),
+            (MeetingStatus::Done, true),
+        ] {
+            for file in ["mic.wav", "loopback.wav"] {
+                let about = format!("{status} {is_made} {file}");
+                let m = meet(&db);
+                if is_made {
+                    let _ = m.post_pass(dies_at(&db, "add_audio_track"), true);
+                }
+                db.set_meeting_status(m.m, status).unwrap();
+                let (shown, jobs) = (m.shown(), m.says.jobs());
+                let other = held(&m.folder.join(file));
+                let ctx = m.next();
+                let engine = Arc::clone(&ctx.file_engine);
+                let got = recover_with(&ctx, &|_| Arc::clone(&engine)).unwrap();
+                assert!(got.done.is_empty(), "{about}: {:?}", got.done[0].action);
+                assert_eq!((m.status(), m.shown()), (status, shown), "{about}");
+                m.nothing_is_lost(&about);
+                // "Finish now" says which file it is.
+                let mut failed = got.failed;
+                if status == MeetingStatus::Done {
+                    assert!(failed.is_empty(), "{about}: it can be used as it is");
+                } else {
+                    let again = recover_stopped(&ctx, failed.remove(0)).err().unwrap();
+                    let why = again.to_string();
+                    assert!(why.contains(&format!("cannot open {file}")), "{why}");
+                }
+                drop(other);
+                m.start();
+                m.is_final(&about);
+                assert_eq!(m.says.jobs(), if is_made { jobs } else { jobs + 2 });
+                let run = db.get_run(m.shown()).unwrap();
+                assert_eq!(run.kind, RunKind::PostPass, "{about}");
+            }
+        }
+    });
+}
+
 // ---- the power goes ------------------------------------------------------------------

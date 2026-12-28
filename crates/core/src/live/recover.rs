@@ -35,6 +35,7 @@
 //! A meeting that cannot be recovered at all (a locked database, a damaged
 //! row) does not hold up the others: [`Recovery::failed`] has it.
 
+use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
@@ -49,6 +50,7 @@ use super::{
     live_run_of, register_wavs, submit_post_pass, LiveContext, PostPassHandle, PostPassJob,
     StopFailed,
 };
+use crate::audio::capture::audio_err;
 use crate::audio::flac::part_path;
 use crate::audio::wav::repair_header;
 use crate::engine::Engine;
@@ -295,6 +297,7 @@ fn recover_finished(ctx: &LiveContext, id: MeetingId) -> Result<Option<Recovered
         return Ok(None);
     }
     let folder = ctx.data_root.join("audio").join(&m.uid);
+    audio_in_reach(&folder)?;
     let there = |f: &str| std::fs::symlink_metadata(folder.join(f)).is_ok();
     if there(RERUN_MARKER) || WAVS.into_iter().any(there) {
         if let Some(done) = beside_flac(store, &ctx.data_root, id, m.status)? {
@@ -341,6 +344,22 @@ fn finish_audio(ctx: &LiveContext, m: &Meeting, is_new: bool) -> Result<Option<R
     Ok(Some(r))
 }
 
+/// An error while another program holds one of the WAVs, a backup or a virus
+/// scanner. They would be taken for gone, and the live transcript would become
+/// the final one.
+fn audio_in_reach(folder: &Path) -> Result<()> {
+    for wav in WAVS {
+        let mut options = OpenOptions::new();
+        match options.read(true).write(true).open(folder.join(wav)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                return Err(audio_err(format!("cannot open {wav}: {e}")));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Sample frames of a WAV once its header is repaired; 0 without the file.
 fn wav_frames(p: &Path) -> u64 {
     match p.is_file() {
@@ -359,6 +378,7 @@ pub(super) fn recover_recording(ctx: &LiveContext, id: MeetingId) -> Result<Reco
     let store: &dyn RunStore = &*ctx.store;
     let meeting = store.get_meeting(id)?.meeting;
     let folder = ctx.data_root.join("audio").join(&meeting.uid);
+    audio_in_reach(&folder)?;
     let [mic_frames, loopback_frames] = WAVS.map(|f| wav_frames(&folder.join(f)));
     let live = live_run_of(&store.list_runs(id)?).map(|r| r.id);
     if let Some(run) = live {
@@ -400,11 +420,12 @@ pub(super) fn recover_recording(ctx: &LiveContext, id: MeetingId) -> Result<Reco
 /// finished is shown and kept, and the engine is not asked again.
 pub(super) fn recover_processing(ctx: &LiveContext, id: MeetingId) -> Result<RecoveredMeeting> {
     let store: &dyn RunStore = &*ctx.store;
+    let meeting = store.get_meeting(id)?.meeting;
+    let folder = ctx.data_root.join("audio").join(&meeting.uid);
+    audio_in_reach(&folder)?;
     if let Some(r) = beside_flac(store, &ctx.data_root, id, MeetingStatus::Processing)? {
         return Ok(r);
     }
-    let meeting = store.get_meeting(id)?.meeting;
-    let folder = ctx.data_root.join("audio").join(&meeting.uid);
     let [mic_frames, loopback_frames] = WAVS.map(|f| wav_frames(&folder.join(f)));
     let live = live_run_of(&store.list_runs(id)?).map(|r| r.id);
     let mut r = RecoveredMeeting {
