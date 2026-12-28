@@ -1498,6 +1498,53 @@ fn a_run_whose_switch_fails_is_done_and_waits() {
     });
 }
 
+/// Such as the live run at Stop. A run that waits is deleted by the next
+/// transcription, and this one is on the screen.
+#[test]
+fn the_run_that_is_shown_never_waits() {
+    both(|m| {
+        let run = m.run;
+        let shown = |m: &Meet| {
+            assert_eq!(m.store().pending_run(m.m).unwrap(), None);
+            assert_eq!(
+                m.store().get_meeting(m.m).unwrap().current_run.unwrap().id,
+                run
+            );
+        };
+        let marked = |b: &mut dyn CorrectionBackend| b.set_pending(run, true);
+        // After its transaction failed as a whole, with a mark or without.
+        let locked = StoreError::Backend("database is locked".into());
+        for is_marked in [false, true] {
+            let kept = m.db.transact(m.m, |b| {
+                if is_marked {
+                    marked(b)?;
+                }
+                switch::keep_finished(b, m.m, run, &locked)
+            });
+            assert!(matches!(kept, Ok(Completion::Shown(_))), "{kept:?}");
+            assert_eq!(m.status(run), RunStatus::Done);
+            shown(&m);
+        }
+        // Something in it fails.
+        let done = m.db.transact(m.m, |b| {
+            marked(b)?;
+            // After the run is finished and the savepoint is made.
+            let mut b = FailAfter {
+                b,
+                left: 2,
+                once: true,
+            };
+            switch::complete_run(&mut b, m.m, run, Expect::Nothing)
+        });
+        assert!(matches!(done, Ok(Completion::Shown(_))), "{done:?}");
+        shown(&m);
+        // "Show the new transcript", when it is there already.
+        m.db.transact(m.m, marked).unwrap();
+        assert!(is_shown(m.store().activate(m.m, run, Expect::Run(run))));
+        shown(&m);
+    });
+}
+
 /// What was made from the run shown is not kept without being shown, and what
 /// belongs to another meeting is not touched.
 #[test]

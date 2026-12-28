@@ -230,8 +230,9 @@ pub(super) fn activate(
     expect: Expect,
 ) -> StoreResult<Activation> {
     let head = b.head(meeting)?;
-    run_of(b, meeting, run)?;
+    let row = run_of(b, meeting, run)?;
     if head.run == Some(run) {
+        is_not_waiting(b, &row)?;
         let (check, waiting) = to_review(b, meeting, run)?;
         return Ok(Activation::Shown(SwitchReport {
             check,
@@ -290,12 +291,26 @@ pub(super) fn complete_run(
     instead.map_err(|e| failed.unwrap_or(e))
 }
 
-/// What becomes of a finished run that is not shown.
+/// `row` is shown: there is nothing left for it to wait for.
+fn is_not_waiting(b: &mut dyn CorrectionBackend, row: &RunRow) -> StoreResult<()> {
+    match row.pending {
+        true => b.set_pending(row.id, false),
+        false => Ok(()),
+    }
+}
+
+/// What becomes of a finished run that could not be shown.
 fn wait_or_go(
     b: &mut dyn CorrectionBackend,
     row: &RunRow,
     why: NotShown,
 ) -> StoreResult<Completion> {
+    if b.head(row.meeting)?.run == Some(row.id) {
+        // It is on the screen already, as the live run is at Stop.
+        is_not_waiting(b, row)?;
+        let shown = report(b, row.meeting, row.id);
+        return Ok(Completion::Shown(shown.unwrap_or_default()));
+    }
     if is_rebuild(row) {
         b.delete_run(row.id)?;
         return Ok(Completion::Deleted(why));

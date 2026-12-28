@@ -9,6 +9,15 @@ use super::*;
 use crate::store::watched::Watched;
 use crate::store::StoreError;
 
+/// Another program takes the database and gives it back after `ms`.
+fn hold(db: rusqlite::Connection, ms: u64) {
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(ms));
+        db.execute_batch("ROLLBACK").unwrap();
+    });
+}
+
 /// Noise in which every sample tells the next one.
 fn sample(n: i64) -> i16 {
     ((n * STEP).rem_euclid(PERIOD) - 10_000) as i16
@@ -93,6 +102,40 @@ fn a_database_held_for_half_a_minute_costs_no_sound() {
         let said = words.iter().filter(|w| w.text.starts_with(channel));
         assert_eq!(said.count() as u64, samples / 16_000, "{channel}");
     }
+}
+
+/// Stop finishes the live run, which is on the screen already.
+#[test]
+fn a_database_held_at_stop_does_not_make_the_live_transcript_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, store, _) = context(dir.path(), None);
+    store.set_setting(settings::ECHO_MODE, "off").unwrap();
+    store.set_setting(settings::KEEP_LIVE_RUNS, "true").unwrap();
+    let db: Shared = store;
+    let other = rusqlite::Connection::open(dir.path().join("diarist.db")).unwrap();
+    let other = Mutex::new(Some(other));
+    ctx.store = Arc::new(Watched::new(forever(&db), move |write| {
+        if write == "complete_run" {
+            // The store waits once in vain, and then not for long.
+            if let Some(other) = other.lock().unwrap().take() {
+                hold(other, 6_500);
+            }
+        }
+        Ok(())
+    }));
+    let sink = Arc::new(Sink::default());
+    let rec = Recorder::start(ctx.clone(), StartOptions::default(), sink).unwrap();
+    let (m, live) = (rec.meeting_id(), rec.run_id());
+    std::thread::sleep(Duration::from_millis(2_300));
+    ctx.queue.set_paused(true);
+    let out = rec.stop().unwrap();
+    assert_eq!(db.pending_run(m).unwrap(), None);
+    assert_eq!(db.get_run(live).unwrap().status, RunStatus::Done);
+    ctx.queue.set_paused(false);
+    let report = out.post_pass.wait(Duration::from_secs(60)).unwrap();
+    assert_ne!(report.unwrap().current_run, live);
+    // "Keep the live transcript" is on.
+    assert!(db.get_run(live).is_ok());
 }
 
 /// There is no engine for live text.
