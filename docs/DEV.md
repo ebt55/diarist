@@ -707,7 +707,11 @@ through `HKCU\Software\Diarist\DataRoot` (and removed afterwards).
   `moved-from.json`, then writes the registry key (cleared when the target is
   the default root), each flushed before the next; the UI restarts the app and
   the next launch deletes the copied items from the old root, retrying for up
-  to 10 s while the exiting instance still holds files.
+  to 10 s while the exiting instance still holds files. It deletes nothing if
+  the old database was written more than 10 minutes after the marker: the power
+  went before the registry key was there, and the user went on in the old root.
+  A link inside the data folder that points into the data folder itself keeps
+  its old target and is dead after the move; the files it named have moved.
 - Rename migration (`models::legacy`): when the data root has no
   `diarist.db` and a data root from before the rename to Diarist exists
   (the old registry value, else the old default folder), the app runs on an

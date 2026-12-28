@@ -20,7 +20,8 @@
 //!    exactly the copied items from the old root (plus the WebView profile
 //!    and window state, which are recreated, and a pre-upgrade copy the new
 //!    root holds whole), and the old root itself when
-//!    that leaves it empty. Nothing else in the old folder is touched.
+//!    that leaves it empty. Nothing else in the old folder is touched, and
+//!    nothing at all if its database was used after the move.
 //!
 //! The old copy is deleted after the restart, not before, because the
 //! running app still holds the old database and log files open. If the power
@@ -29,6 +30,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +52,9 @@ pub const BEST_EFFORT: &[&str] = &["logs", ".window-state.json"];
 /// Removed from the old root after the move but not copied: the WebView
 /// profile is recreated in the new root.
 const RECREATED: &[&str] = &["EBWebView"];
+/// How long after the marker the app that copied may still write to the old
+/// database: it closes it when it restarts, a second later.
+const CLOSES_WITHIN_MS: i64 = 10 * 60_000;
 /// Head room kept free on the destination volume.
 const SPACE_MARGIN: u64 = 64 << 20;
 
@@ -587,9 +592,25 @@ pub fn pending_move(root: &Path) -> Option<PathBuf> {
     serde_json::from_str::<Marker>(&text).ok().map(|m| m.from)
 }
 
+/// Whether the database `db` was written well after the move at `at_ms`. The
+/// power went before the registry had the new root, and the user went on in the
+/// old one: it has more than the copy.
+fn went_on(db: &Path, at_ms: i64) -> bool {
+    let written = |p: &Path| {
+        let at = fs::metadata(p).and_then(|m| m.modified()).ok()?;
+        Some(at.duration_since(UNIX_EPOCH).ok()?.as_millis() as i64)
+    };
+    // What was written last can be in the log beside it only.
+    let mut log = db.as_os_str().to_owned();
+    log.push("-wal");
+    let last = written(db).max(written(Path::new(&log)));
+    last.is_some_and(|at| at > at_ms.saturating_add(CLOSES_WITHIN_MS))
+}
+
 /// After a move, at launch from the new `root`: deletes the copied items
 /// from the old root (see the module docs). `None` when no move is pending.
-/// A folder whose copy is smaller than the original is kept and reported.
+/// A folder whose copy is smaller than the original is kept and reported, and
+/// so is all of the old root if it was used after the move ([`went_on`]).
 pub fn finish_pending_move(root: &Path) -> Option<CleanupReport> {
     let marker_path = root.join(MOVE_MARKER);
     let text = fs::read_to_string(&marker_path).ok()?;
@@ -623,6 +644,13 @@ pub fn finish_pending_move(root: &Path) -> Option<CleanupReport> {
         return Some(report);
     }
     let old_db = marker.db_file.as_deref().unwrap_or(DB_FILE);
+    if went_on(&old.join(old_db), marker.at_ms) {
+        report.kept.push(format!(
+            "{old_db} was written after the move; nothing deleted"
+        ));
+        let _ = fs::remove_file(&marker_path);
+        return Some(report);
+    }
     for item in &marker.items {
         let (src, dest) = (old.join(item), root.join(item));
         if !src.exists() && !is_link(&src) {
@@ -843,6 +871,40 @@ mod tests {
         STEPS.with_borrow(|steps| {
             assert!(steps.len() >= 6 && steps.iter().all(|s| s.0 == "delete"));
         });
+    }
+
+    /// The power went before the registry had the new folder, and the user went on
+    /// in the old one. If the new one is used after all, the marker in it is old.
+    #[test]
+    fn a_database_that_was_used_after_the_move_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, (written, minutes, stays)) in [
+            // The app that copied closes it when it restarts.
+            (DB_FILE, 1, false),
+            (DB_FILE, 60, true),
+            // What was written last can be in the log beside it only.
+            ("diarist.db-wal", 60, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = |name: &str| dir.path().join(format!("{name}{i}"));
+            let (old, new) = (root("old"), root("new"));
+            fake_root(&old);
+            let plan = plan_move(&old, &new).unwrap();
+            copy_data(&plan, &backup(old.clone()), &mut |_, _| {}).unwrap();
+            let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60 * minutes);
+            let file = fs::OpenOptions::new().write(true).open(old.join(written));
+            file.unwrap().set_modified(later).unwrap();
+            let before = all_files(&old);
+            let r = finish_pending_move(&new).unwrap();
+            let about = format!("{written} {minutes}: {r:?}");
+            assert_eq!(all_files(&old) == before, stays, "{about}");
+            assert_eq!(r.removed.is_empty(), stays, "{about}");
+            assert_eq!(r.kept.len(), usize::from(stays), "{about}");
+            // Decided once and for all.
+            assert!(finish_pending_move(&new).is_none(), "{about}");
+        }
     }
 
     /// Some network folders and virtual drives do.
