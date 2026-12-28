@@ -57,8 +57,10 @@ NeMo-Speech.cpp 0.2.0.
   so, and also if a recording could not start.
 - Added: Diarist asks before it closes while a text you typed is not saved.
   Moving the data folder and updating wait until you have saved it.
-- Fixed: if the database cannot be opened at the start, a message says why and
-  what to do. Before, Diarist just did not start.
+- Fixed: if Diarist cannot start, a message says why and what to do: another
+  program has the database, it is damaged or read-only, the disk is full, or
+  the drive with the data folder is not connected. Before, it often just did
+  not start.
 - Fixed: a power cut while a recording is being finished costs neither the
   transcript nor the audio. A recording file that another program holds, a
   backup for example, is waited for and no longer taken for gone.
