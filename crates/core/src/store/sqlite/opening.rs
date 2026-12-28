@@ -333,7 +333,10 @@ mod tests {
         // Nor can the app make what it needs before it opens the database.
         let made = std::fs::create_dir_all(dir.path().join("logs"));
         rule(&["/remove:d", "*S-1-1-0"]);
-        let at_first = SqliteStore::why_not_reached(dir.path(), &made.unwrap_err());
+        // An administrator's shell may make folders there all the same (GitHub's does).
+        let made = made.err();
+        let denied = made.unwrap_or_else(|| std::io::ErrorKind::PermissionDenied.into());
+        let at_first = SqliteStore::why_not_reached(dir.path(), &denied);
         assert_eq!(text.as_deref(), Some(at_first.as_str()));
         has(
             &at_first,
