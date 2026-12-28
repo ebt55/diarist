@@ -576,6 +576,56 @@ fn a_panic_in_a_post_pass_is_a_failure_like_any_other() {
     }
 }
 
+/// Else every start would transcribe it again, and end in the same way.
+#[test]
+fn a_panic_before_the_words_are_stored_costs_one_transcription() {
+    for write in ["set_run_origin", "insert_transcript"] {
+        both(|db| {
+            let faulty = || {
+                watched(&db, move |name| {
+                    assert_ne!(name, write, "on purpose");
+                    Ok(())
+                })
+            };
+            let m = meet(&db);
+            m.post_pass(faulty(), true).unwrap_err();
+            assert_eq!(m.status(), MeetingStatus::Failed, "{write}");
+            m.nothing_is_lost(write);
+            let jobs = m.says.jobs();
+            for _ in 0..2 {
+                assert!(recover(&m.ctx(faulty())).unwrap().is_empty());
+            }
+            assert_eq!(m.says.jobs(), jobs, "{write}: transcribed again");
+            m.go_on(true, write);
+            m.is_final(write);
+        });
+    }
+}
+
+/// A meeting that is made again from its FLAC keeps the transcript it had, also
+/// if that is the live one.
+#[test]
+fn a_panic_while_a_meeting_is_made_again_costs_nothing() {
+    both(|db| {
+        let m = meet(&db);
+        let job = PostPassJob {
+            punct: PunctSource::None,
+            ..m.job(false)
+        };
+        let handle = submit_post_pass(&m.next(), job, true);
+        handle.wait(Duration::from_secs(60)).unwrap().unwrap();
+        m.is_final("as recorded");
+        let ctx = m.ctx(panics_at(&db, "insert_transcript"));
+        let handle = rerun_post_pass(&ctx, m.m).unwrap();
+        handle.wait(Duration::from_secs(60)).unwrap().unwrap_err();
+        let jobs = m.says.jobs();
+        assert_eq!(m.status(), MeetingStatus::Processing);
+        m.go_on(true, "again");
+        m.is_final("again");
+        assert_eq!((m.shown(), m.says.jobs()), (m.live, jobs));
+    });
+}
+
 /// How far a post-pass got when the program died: every one of its writes from
 /// this one on is missing.
 const DIED_AT: [&str; 6] = [
@@ -1566,4 +1616,40 @@ fn the_wavs_stay_while_another_program_reads_the_database() {
     m.start();
     m.is_final("afterwards");
     assert_eq!(m.says.jobs(), 2);
+}
+
+/// Comparing them with the FLAC takes seconds for an hour of audio, at every
+/// start, and they would stay all the same.
+#[cfg(windows)]
+#[test]
+fn the_wavs_are_not_read_while_they_have_to_stay() {
+    use std::os::windows::fs::OpenOptionsExt;
+    both(|db| {
+        let read = || {
+            watched(&db, |write| match write {
+                "flush" => Err(StoreError::Backend("another program reads it".into())),
+                _ => Ok(()),
+            })
+        };
+        let m = meet(&db);
+        m.post_pass(read(), true).unwrap();
+        let wavs = ["mic.wav", "loopback.wav"].map(|f| m.folder.join(f));
+        // Who reads the FLAC now cannot.
+        let mut alone = std::fs::OpenOptions::new();
+        let flac = alone.read(true).share_mode(0);
+        let flac = flac.open(m.folder.join("playback.flac")).unwrap();
+        let start = || recover(&m.ctx(read())).unwrap().remove(0).action;
+        assert_eq!(start(), RecoveryAction::Finished);
+        assert_eq!(m.status(), MeetingStatus::Done);
+        // Before a meeting is called done they are compared, once.
+        db.set_meeting_status(m.m, MeetingStatus::Processing)
+            .unwrap();
+        assert_eq!(start(), RecoveryAction::Untouched);
+        drop(flac);
+        assert_eq!(start(), RecoveryAction::Finished);
+        assert_eq!(m.status(), MeetingStatus::Done);
+        assert!(wavs.iter().all(|w| w.is_file()));
+        m.start();
+        m.is_final("afterwards");
+    });
 }

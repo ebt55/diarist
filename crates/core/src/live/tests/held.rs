@@ -43,6 +43,7 @@ fn assert_clock(db: &dyn RunStore, m: MeetingId, samples: [u64; 2]) {
     for (channel, samples) in [Channel::Mic, Channel::Loopback].into_iter().zip(samples) {
         let anchors = db.clock_anchors(m, channel).unwrap();
         let at: Vec<i64> = anchors.iter().map(|a| a.sample_index).collect();
+        assert!(!at.is_empty(), "{channel}: no clock");
         assert_eq!((at[0], at[at.len() - 1]), (0, samples as i64), "{channel}");
         let holes = at.windows(2).filter(|w| w[1] - w[0] > 17_000);
         assert_eq!(holes.count(), 0, "{channel}: {at:?}");
@@ -218,6 +219,33 @@ fn the_clock_is_stored_without_live_text_and_when_stop_fails() {
             db.get_meeting(m).unwrap().meeting.status,
             MeetingStatus::Done
         );
+    });
+}
+
+/// Another program has the database whenever the event thread wants to store the
+/// clock, up to the last time at Stop. What Stop itself writes goes through.
+#[test]
+fn stop_stores_the_clock_that_is_missing() {
+    both(|db| {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, _, _) = context(dir.path(), None);
+        db.set_setting(settings::ECHO_MODE, "off").unwrap();
+        ctx.store = Arc::new(Watched::new(forever(&db), |write| {
+            let thread = std::thread::current();
+            if write == "add_clock_anchors" && thread.name() == Some("live-events") {
+                return Err(StoreError::Backend("database is locked".into()));
+            }
+            Ok(())
+        }));
+        noise(&mut ctx);
+        let sink = Arc::new(Sink::default());
+        let rec = Recorder::start(ctx.clone(), StartOptions::default(), sink).unwrap();
+        let m = rec.meeting_id();
+        std::thread::sleep(Duration::from_secs(2));
+        let out = rec.stop().unwrap();
+        assert_clock(&*db, m, [out.mic_samples, out.loopback_samples]);
+        let report = out.post_pass.wait(Duration::from_secs(60)).unwrap();
+        report.unwrap();
     });
 }
 

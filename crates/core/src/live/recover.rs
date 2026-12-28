@@ -673,7 +673,13 @@ fn finish_beside_flac(
             }
         }
     }
-    if wavs.iter().any(Option::is_some) {
+    let has_wavs = wavs != [None, None];
+    // As after a post-pass they go once a power cut cannot cost what the
+    // database has instead.
+    let flushed = if has_wavs { store.flush() } else { Ok(()) };
+    // Comparing them takes seconds for an hour of audio. A meeting that is done
+    // does without while they have to stay, or every start would take them.
+    if has_wavs && (flushed.is_ok() || was != MeetingStatus::Done) {
         match flac_holds(flac, track, wavs) {
             Ok(()) => {}
             Err(NotHeld::Unreadable(e)) => {
@@ -696,14 +702,10 @@ fn finish_beside_flac(
         }
     }
     let mut stuck = Vec::new();
-    // As after a post-pass they go once a power cut cannot cost what the
-    // database has instead.
     let mut copies = vec![mic.clone(), lb.clone()];
-    if wavs != [None, None] {
-        if let Err(e) = store.flush() {
-            stuck.push(format!("mic.wav and loopback.wav ({e})"));
-            copies.clear();
-        }
+    if let Err(e) = flushed {
+        stuck.push(format!("mic.wav and loopback.wav ({e})"));
+        copies.clear();
     }
     copies.extend([
         part_path(&mic),

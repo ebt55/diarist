@@ -559,7 +559,7 @@ pub struct Recorder {
     rigs: Vec<Rig>,
     sources: Sources,
     events_tx: Sender<Ev>,
-    event_thread: Option<JoinHandle<Option<LiveEcho>>>,
+    event_thread: Option<JoinHandle<EventsEnd>>,
     shared: Arc<Mutex<Shared>>,
     echo: Option<EchoRig>,
     clocks: HashMap<Channel, Arc<Mutex<ClockMap>>>,
@@ -1163,18 +1163,16 @@ impl Recorder {
             }
         }
         let _ = self.events_tx.send(Ev::Stop);
-        let live_echo = match self.event_thread.take().map(JoinHandle::join) {
-            Some(Ok(echo)) => echo,
+        let (live_echo, anchors_stored) = match self.event_thread.take().map(JoinHandle::join) {
+            Some(Ok(end)) => end,
             Some(Err(_)) => {
                 // Words that came after the panic were not stored, nor was
                 // the clock.
                 log::error!("live events meeting {}: thread panicked", self.meeting.id);
                 unfinished += 1;
-                let none = HashMap::new();
-                store.add_clock_anchors(&anchors_after(self.meeting.id, &self.clocks, &none))?;
-                None
+                Default::default()
             }
-            None => None,
+            None => Default::default(),
         };
         self.stopped = true;
         let mut issues = self
@@ -1192,6 +1190,12 @@ impl Recorder {
         let ended_at = self.meeting.started_at + duration_ms;
         store.finish_meeting(self.meeting.id, ended_at, duration_ms)?;
         store.set_meeting_status(self.meeting.id, MeetingStatus::Processing)?;
+        // Now that it takes writes: the clock anchors it refused the event
+        // thread. Without them the times of the last words are less exact.
+        let missing = anchors_after(self.meeting.id, &self.clocks, &anchors_stored);
+        if let Err(e) = store.add_clock_anchors(&missing) {
+            log::warn!("live meeting {}: clock anchors: {e}", self.meeting.id);
+        }
         let (echo, echo_dropped) = match (&self.echo, live_echo) {
             (Some(rig), Some(mut le)) => {
                 let gate = le.finish(rig.dropped.load(std::sync::atomic::Ordering::Relaxed));
@@ -1342,12 +1346,21 @@ pub(crate) fn submit_post_pass(ctx: &LiveContext, job: PostPassJob, front: bool)
                 f(e);
             }
         };
+        // Run again, a job that does not finish leaves the transcript the
+        // meeting had, which is complete (plan 16 section 12.5 J).
+        let has_final = || {
+            job.from_flac || postpass::finished_run(&*store, job.meeting).is_ok_and(|r| r.is_some())
+        };
         let ended = catch_unwind(AssertUnwindSafe(|| {
             run_post_pass(&*store, &*engine, &job, token, &emit)
         }));
         let Ok(result) = ended else {
-            // How far it got is for [`recover_stopped`] to see: the meeting
-            // stays `processing`.
+            // What is left once there is a transcript is for
+            // [`recover_stopped`] to see: the meeting stays `processing`.
+            // Without one every start would transcribe it again, for the same end.
+            if !has_final() {
+                end_as(MeetingStatus::Failed);
+            }
             let why = "making the final transcript ended unexpectedly (the log says more)";
             emit(JobEvent::Error {
                 job_id: job.job_id.clone(),
@@ -1373,11 +1386,7 @@ pub(crate) fn submit_post_pass(ctx: &LiveContext, job: PostPassJob, front: bool)
                 });
             }
             Err(e) => {
-                // Run again, a job that does not finish leaves the transcript
-                // the meeting had, which is complete (plan 16 section 12.5 J).
-                let has_final = job.from_flac
-                    || postpass::finished_run(&*store, job.meeting).is_ok_and(|r| r.is_some());
-                end_as(match has_final {
+                end_as(match has_final() {
                     true => MeetingStatus::Done,
                     false => MeetingStatus::Failed,
                 });
@@ -1403,6 +1412,10 @@ pub(crate) fn submit_post_pass(ctx: &LiveContext, job: PostPassJob, front: bool)
 }
 
 // ---- the event thread ------------------------------------------------------------------
+
+/// What the event thread leaves at Stop: the live echo gate, and how many clock
+/// anchors of each channel the store has.
+type EventsEnd = (Option<LiveEcho>, HashMap<Channel, usize>);
 
 struct EventLoop {
     store: Arc<dyn RunStore>,
@@ -1571,7 +1584,7 @@ fn anchors_after(
 }
 
 impl EventLoop {
-    fn run(mut self, rx: Receiver<Ev>) -> Option<LiveEcho> {
+    fn run(mut self, rx: Receiver<Ev>) -> EventsEnd {
         let _awake = KeepAwake::new();
         while let Ok(ev) = rx.recv() {
             match ev {
@@ -1610,7 +1623,7 @@ impl EventLoop {
         }
         // The pipelines have ended: the last ones, too.
         self.store_anchors(true);
-        self.echo.take()
+        (self.echo.take(), self.anchors_stored)
     }
 
     /// Stores the clock anchors the store does not have, once there are enough
@@ -1630,7 +1643,8 @@ impl EventLoop {
                 self.anchors_due = total + ANCHOR_BATCH;
             }
             Err(e) => {
-                // Nothing is lost, and there is nothing the user could do.
+                // They come with the next ones, the last at Stop
+                // ([`Recorder::finish`]), and there is nothing the user could do.
                 self.anchors_due = total + ANCHOR_RETRY;
                 log::warn!("live meeting {}: clock anchors: {e}", self.meeting);
             }
