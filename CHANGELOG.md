@@ -42,6 +42,8 @@ NeMo-Speech.cpp 0.2.0.
   the file is the same as before. The command line has the same.
 - Fixed: exports are written completely before they replace an older file, so
   a full disk no longer costs you the old one.
+- Fixed: the meeting list shows the new number of speakers right after a
+  merge. Before, it did so only after a restart.
 - Fixed: Markdown exports escape only what Markdown would change. "Q&A" stays
   "Q&A".
 - Fixed: live recording on the Vulkan package keeps its words when the

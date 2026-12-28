@@ -624,6 +624,17 @@
     }
   }
 
+  // A correction can change how many speakers there are: the meeting list follows. Counted as in the store:
+  // those with a line, and who is merged is the other one.
+  const speaking = $derived(shown && roots.filter((s) => s.segment_count > 0).length);
+  $effect(() => {
+    const n = speaking;
+    untrack(() => {
+      const listed = app.meetings.find((m) => m.id === meetingId)?.speaker_count;
+      if (n !== null && listed !== undefined && listed !== n) app.patchMeeting(meetingId, { speaker_count: n });
+    });
+  });
+
   // A pin changed from the meeting list's menu: the header button follows.
   $effect(() => {
     const keep = app.meetings.find((m) => m.id === meetingId)?.audio_keep;

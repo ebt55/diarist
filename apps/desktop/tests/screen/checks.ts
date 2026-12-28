@@ -747,6 +747,25 @@ check("merged speakers stay merged after Process again, and the list shows and s
   await s.sees(merged(s), null);
 });
 
+check("the meeting list counts the speakers there are after a merge, Unmerge and a move", async (s) => {
+  const listed = () =>
+    s.js<string>(`[...document.querySelectorAll("#meeting-list .row-title")].find((e) => e.textContent.includes("Exhibition stands"))
+      .closest("[role=option]").querySelector(".row-meta").lastElementChild.textContent`);
+  await open(s, "Exhibition stands");
+  await s.sees(listed, "4 speakers");
+  await mergeIntoDana(s, ".legend .item:has(.badge-new) .spk-chip");
+  await s.sees(listed, "3 speakers");
+  await s.click(".merged .link", "Unmerge");
+  await s.sees(listed, "4 speakers");
+  await at(s, "Fine with me.");
+  await s.key("0");
+  await s.click("dialog .name", "New speaker");
+  await s.click("dialog .btn", "Move");
+  await s.sees(listed, "5 speakers");
+  await s.key("Ctrl+Z");
+  await s.sees(listed, "4 speakers");
+});
+
 const names = (s: Screen) => () => s.js<string[]>(`[...document.querySelectorAll(".spk-chip .name")].map((e) => e.textContent)`);
 /** Speaker 3 was merged into Dana, and Process again is not sure about that voice. */
 async function guessed(s: Screen) {
