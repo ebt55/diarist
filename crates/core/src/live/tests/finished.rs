@@ -16,14 +16,14 @@ use crate::store::watched::Watched;
 use crate::store::{MemoryStore, Operation, StoreError};
 use crate::views::{Corrected, Correction, Refusal, ShownAt};
 
-type Shared = Arc<dyn RunStore>;
+pub(super) type Shared = Arc<dyn RunStore>;
 
 /// Long enough for both on the loopback to be found again.
 const SECONDS: u64 = 24;
 /// What the user typed over the word of the fourth second.
 const TYPED: &str = "Straße";
 
-fn both(case: impl Fn(Shared)) {
+pub(super) fn both(case: impl Fn(Shared)) {
     eprintln!("SQLite");
     case(Arc::new(SqliteStore::open_in_memory().unwrap()));
     eprintln!("memory");
@@ -39,7 +39,7 @@ fn watched(
 }
 
 /// A context keeps its store, so a test's has to stay.
-fn forever(db: &Shared) -> &'static dyn RunStore {
+pub(super) fn forever(db: &Shared) -> &'static dyn RunStore {
     &**Box::leak(Box::new(Arc::clone(db)))
 }
 

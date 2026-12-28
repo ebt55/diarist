@@ -4,11 +4,13 @@
 //! the runtime's doctor report: [`crate::gpu`]) and free disk, creates the meeting (status
 //! `recording`) and its `live` run (made current, so the UI shows its
 //! speakers), starts per channel a capture ([`crate::audio::capture`]), a
-//! pipeline thread ([`crate::audio::pipeline`]: WAV, clock anchors, frames)
+//! pipeline thread ([`crate::audio::pipeline`]: WAV, live clock, frames)
 //! and an engine feed with its live session ([`crate::audio::feed`]; mic:
 //! no diarization unless `diarize_mic`, speaker `me`; loopback: diarized),
 //! pauses the [`JobQueue`], keeps the system awake and listens for suspend
-//! and resume. One event thread appends every utterance revision to
+//! and resume. Only the event thread asks the store while a recording runs:
+//! whoever takes the packets must not wait for a database that another program
+//! has. It stores the clock anchors and appends every utterance revision to
 //! `live_utterances` (word times mapped to meeting time through the live
 //! clock anchors), gives each provisional label a speaker row
 //! ([`RunStore::live_speaker`], so it can be renamed before Stop), and
@@ -777,6 +779,8 @@ impl Recorder {
             cmds: Vec::new(),
             utt_base: HashMap::new(),
             max_utt: HashMap::new(),
+            anchors_stored: HashMap::new(),
+            anchors_due: ANCHOR_BATCH,
             speakers: HashMap::new(),
             feeds: Feeds::default(),
             refused: HashSet::new(),
@@ -813,7 +817,8 @@ impl Recorder {
                         origin_qpc,
                         wav_path: folder.join(format!("{ch}.wav")),
                         feed: Some(feed_tx),
-                        store: Some(Arc::clone(&store)),
+                        // `EventLoop::store_anchors` stores them.
+                        store: None,
                         meeting: meeting.id,
                         clock: Arc::clone(&clocks[&ch]),
                         agc: agc_for(ch),
@@ -1160,9 +1165,12 @@ impl Recorder {
         let live_echo = match self.event_thread.take().map(JoinHandle::join) {
             Some(Ok(echo)) => echo,
             Some(Err(_)) => {
-                // Words that came after the panic were not stored.
+                // Words that came after the panic were not stored, nor was
+                // the clock.
                 log::error!("live events meeting {}: thread panicked", self.meeting.id);
                 unfinished += 1;
+                let none = HashMap::new();
+                store.add_clock_anchors(&anchors_after(self.meeting.id, &self.clocks, &none))?;
                 None
             }
             None => None,
@@ -1393,6 +1401,10 @@ struct EventLoop {
     /// Added to a session's `utt` so a reopened session continues numbering.
     utt_base: HashMap<Channel, u32>,
     max_utt: HashMap<Channel, u32>,
+    /// How many clock anchors of each channel the store has.
+    anchors_stored: HashMap<Channel, usize>,
+    /// They are stored once there are so many, of both channels.
+    anchors_due: usize,
     speakers: HashMap<(Channel, String), SpeakerId>,
     feeds: Feeds,
     /// Channels whose last words the store refused or was not asked to take.
@@ -1516,6 +1528,32 @@ const ACTIVE_DBFS: f32 = -50.0;
 /// (`busy_timeout`); with one per word the thread would fall behind by half a
 /// minute a second, and Stop waits for it.
 const STORE_REST: Duration = Duration::from_secs(5);
+/// Clock anchors stored at once: each channel has one a second.
+const ANCHOR_BATCH: usize = 20;
+/// Anchors more before a refused batch is tried again.
+const ANCHOR_RETRY: usize = 60;
+
+/// The anchors of the live clocks from the last of those `stored` on: that one
+/// may have been moved since.
+fn anchors_after(
+    meeting: MeetingId,
+    clocks: &HashMap<Channel, Arc<Mutex<ClockMap>>>,
+    stored: &HashMap<Channel, usize>,
+) -> Vec<ClockAnchor> {
+    let mut anchors = Vec::new();
+    for (&channel, clock) in clocks {
+        let from = stored.get(&channel).map_or(0, |n| n.saturating_sub(1));
+        let clock = clock.lock().unwrap_or_else(|e| e.into_inner());
+        let new = clock.points()[from..].iter();
+        anchors.extend(new.map(|&(sample_index, qpc_100ns)| ClockAnchor {
+            meeting_id: meeting,
+            channel,
+            sample_index,
+            qpc_100ns,
+        }));
+    }
+    anchors
+}
 
 impl EventLoop {
     fn run(mut self, rx: Receiver<Ev>) -> Option<LiveEcho> {
@@ -1531,6 +1569,7 @@ impl EventLoop {
                     for (_, c) in &self.cmds {
                         let _ = c.send(PipelineCommand::Flush);
                     }
+                    self.store_anchors(true);
                 }
                 Ev::Power(PowerEvent::Resume) => {
                     for (_, s) in self
@@ -1554,7 +1593,37 @@ impl EventLoop {
                 _ => {}
             }
         }
+        // The pipelines have ended: the last ones, too.
+        self.store_anchors(true);
         self.echo.take()
+    }
+
+    /// Stores the clock anchors the store does not have, once there are enough
+    /// or `now`.
+    fn store_anchors(&mut self, now: bool) {
+        let count = |c: &Mutex<ClockMap>| c.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let counts: HashMap<Channel, usize> =
+            self.clocks.iter().map(|(&ch, c)| (ch, count(c))).collect();
+        let total: usize = counts.values().sum();
+        if total == 0 || (total < self.anchors_due && !now) {
+            return;
+        }
+        let new = anchors_after(self.meeting, &self.clocks, &self.anchors_stored);
+        match self.store.add_clock_anchors(&new) {
+            Ok(()) => {
+                self.anchors_stored = counts;
+                self.anchors_due = total + ANCHOR_BATCH;
+            }
+            Err(e) => {
+                self.anchors_due = total + ANCHOR_RETRY;
+                for channel in [Channel::Mic, Channel::Loopback] {
+                    self.sink.warning(&LiveWarning::Capture {
+                        channel,
+                        message: format!("clock anchors: {e}"),
+                    });
+                }
+            }
+        }
     }
 
     /// Echo handling turned off: every mic utterance shown gated is sent
@@ -1788,7 +1857,10 @@ impl EventLoop {
                 level,
                 gain_db,
                 raw_peak_dbfs,
-            } => self.on_level(ch, at_sample, level, gain_db, raw_peak_dbfs),
+            } => {
+                self.on_level(ch, at_sample, level, gain_db, raw_peak_dbfs);
+                self.store_anchors(false);
+            }
             PipelineNotice::Event(PipelineEvent::Gap { samples, .. }) => {
                 self.issues(|i| {
                     i.gaps += 1;
