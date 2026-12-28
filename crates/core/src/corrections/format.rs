@@ -19,6 +19,18 @@ use crate::types::Channel;
 /// The format written here, and the only one read.
 pub const VERSION: u32 = 1;
 
+/// The `v` of what is read: [`VERSION`], or it is an error.
+struct ThisVersion;
+
+impl<'de> Deserialize<'de> for ThisVersion {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match u32::deserialize(d)? {
+            VERSION => Ok(ThisVersion),
+            _ => Err(D::Error::custom("another version")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FormatError {
     /// Not JSON, or not of this form.
@@ -61,10 +73,12 @@ pub fn payload_to_json(change: &Change, made: &Place) -> String {
 pub fn payload_from_json(json: &str) -> Result<(Change, Place), FormatError> {
     #[derive(Deserialize)]
     struct Payload {
+        #[serde(rename = "v")]
+        _v: ThisVersion,
         change: Change,
         made: Place,
     }
-    let Payload { change, made } = read(json)?;
+    let Payload { change, made, .. } = read(json)?;
     let fits = made.is_sound()
         && matches!(
             (&change, &made),
@@ -92,9 +106,11 @@ pub fn place_to_json(place: &Place) -> String {
 pub fn place_from_json(json: &str) -> Result<Place, FormatError> {
     #[derive(Deserialize)]
     struct Versioned {
+        #[serde(rename = "v")]
+        _v: ThisVersion,
         place: Place,
     }
-    let Versioned { place } = read(json)?;
+    let Versioned { place, .. } = read(json)?;
     if place.is_sound() {
         Ok(place)
     } else {
@@ -159,6 +175,8 @@ pub fn base_to_json(base: &Base) -> String {
 pub fn base_from_json(json: &str) -> Result<Base, FormatError> {
     #[derive(Deserialize)]
     struct In {
+        #[serde(rename = "v")]
+        _v: ThisVersion,
         speakers: Vec<(Channel, String)>,
         labels: Vec<String>,
         channels: Vec<ChannelIn>,
@@ -199,14 +217,20 @@ fn write<T: Serialize>(value: &T) -> String {
     serde_json::to_string(value).expect("no map with keys that are not text")
 }
 
-/// Reads the version first: with another one, anything may follow.
+/// `T` has a [`ThisVersion`], so one pass is enough: a long base is megabytes.
+/// Only if that fails, the version says why: with another one, anything may
+/// follow.
 fn read<T: DeserializeOwned>(json: &str) -> Result<T, FormatError> {
     #[derive(Deserialize)]
     struct Version {
         v: Option<u32>,
     }
+    let failed = match serde_json::from_str(json) {
+        Ok(read) => return Ok(read),
+        Err(e) => e,
+    };
     match serde_json::from_str::<Version>(json)?.v {
-        Some(VERSION) => Ok(serde_json::from_str(json)?),
+        Some(VERSION) => Err(failed.into()),
         Some(v) => Err(FormatError::Version(v)),
         None => Err(FormatError::NoVersion),
     }
@@ -482,6 +506,63 @@ mod tests {
         let secret = place(r#"{"v":1,"place":"secret"}"#);
         assert!(matches!(secret, FormatError::Json { .. }));
         assert!(!secret.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn the_version_counts_wherever_it_stands() {
+        const PLACE: &str = r#""place":{"move":{"run":4,"lo":2,"hi":3}}"#;
+        let read = |json: String| place_from_json(&json);
+        let place = read(format!(r#"{{"v":1,{PLACE}}}"#)).unwrap();
+        for json in [
+            format!(r#"{{"v": 1,{PLACE}}}"#),
+            format!(r#" {{ "v" : 1 , {PLACE} }} "#),
+            format!(r#"{{{PLACE},"v":1}}"#),
+            format!(r#"{{"other":[2],"v":1,{PLACE}}}"#),
+        ] {
+            assert_eq!(read(json.clone()).as_ref(), Ok(&place), "{json}");
+        }
+        for (v, why) in [
+            ("2", FormatError::Version(2)),
+            ("10", FormatError::Version(10)),
+            ("0", FormatError::Version(0)),
+            ("null", FormatError::NoVersion),
+            (r#""1""#, FormatError::Json { column: 8 }),
+            ("1.0", FormatError::Json { column: 8 }),
+            ("-1", FormatError::Json { column: 7 }),
+            ("01", FormatError::Json { column: 7 }),
+            (r#"1,"v":1"#, FormatError::Json { column: 10 }),
+            (r#"1,"v":2"#, FormatError::Json { column: 10 }),
+        ] {
+            let json = format!(r#"{{"v":{v},{PLACE}}}"#);
+            assert_eq!(read(json.clone()), Err(why), "{json}");
+        }
+        let last = read(format!(r#"{{{PLACE},"v":2}}"#));
+        assert_eq!(last, Err(FormatError::Version(2)));
+        for (json, column) in [
+            (r#"{"v":1}"#.to_owned(), 7),
+            (format!(r#"{{"v":1,{PLACE}"#), 47),
+            (format!(r#"{{"v":1,{PLACE}}}]"#), 49),
+        ] {
+            let why = FormatError::Json { column };
+            assert_eq!(read(json.clone()), Err(why), "{json}");
+        }
+    }
+
+    /// Also when all the rest of it can be read.
+    #[test]
+    fn a_base_of_another_version_is_refused() {
+        let json = base_to_json(&base());
+        let first = r#"{"v":1,"#;
+        assert!(json.starts_with(first));
+        let with = |start: &str| base_from_json(&json.replacen(first, start, 1));
+        assert_eq!(with(r#"{"v": 1,"#), Ok(base()));
+        assert_eq!(with(r#"{"v":2,"#), Err(FormatError::Version(2)));
+        assert_eq!(with(r#"{"v":10,"#), Err(FormatError::Version(10)));
+        assert_eq!(with("{"), Err(FormatError::NoVersion));
+        let last = json.replacen(first, "{", 1);
+        let last = |v: u32| format!(r#"{},"v":{v}}}"#, &last[..last.len() - 1]);
+        assert_eq!(base_from_json(&last(1)), Ok(base()));
+        assert_eq!(base_from_json(&last(2)), Err(FormatError::Version(2)));
     }
 
     #[test]

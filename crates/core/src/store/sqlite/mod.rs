@@ -921,17 +921,24 @@ fn line_views(conn: &Connection, run: RunId, from: i64, to: i64) -> StoreResult<
 
 /// The words of the lines `from..to` (`seq`) of a run, line by line.
 fn line_words(conn: &Connection, run: RunId, from: i64, to: i64) -> StoreResult<Vec<Word>> {
-    // Words from before migration 0006 all have `ord` 0.
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {WORD_COLS}
+        "SELECT {WORD_COLS}, w.ord
          FROM words w JOIN segments s ON s.id = w.segment_id
          WHERE s.run_id = ?1 AND s.seq >= ?2 AND s.seq < ?3
-         ORDER BY s.seq, s.id, w.ord, w.start_ms, w.id"
+         ORDER BY s.seq, s.id"
     ))?;
-    let rows = stmt
-        .query_map(params![run.0, from, to], word_from_row)?
+    let ord = stmt.column_index("ord")?;
+    let mut words = stmt
+        .query_map(params![run.0, from, to], |r| {
+            Ok((r.get::<_, i64>(ord)?, word_from_row(r)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    // Each line's words are put in order here: SQLite would sort all of them
+    // at once. Words from before migration 0006 all have `ord` 0.
+    for line in words.chunk_by_mut(|(_, a), (_, b)| a.segment_id == b.segment_id) {
+        line.sort_unstable_by_key(|(ord, w)| (*ord, w.start_ms, w.id));
+    }
+    Ok(words.into_iter().map(|(_, w)| w).collect())
 }
 
 fn delete_run(conn: &Connection, run: RunId) -> StoreResult<()> {
@@ -1075,12 +1082,14 @@ fn summary(conn: &Connection, m: Meeting) -> StoreResult<MeetingSummary> {
     let (speaker_count, preview) = match m.current_run_id {
         None => (0, String::new()),
         Some(run) => {
-            let count: u32 = conn.query_row(
-                "SELECT COUNT(DISTINCT COALESCE(sp.merged_into, sp.id))
-                 FROM segments s JOIN speakers sp ON sp.id = s.speaker_id WHERE s.run_id = ?1",
-                [run.0],
-                |r| r.get(0),
+            // A speaker and their lines are of one run. From the lines, every
+            // line of every meeting in the list would be read.
+            let mut stmt = conn.prepare_cached(
+                "SELECT COUNT(DISTINCT COALESCE(sp.merged_into, sp.id)) FROM speakers sp
+                 WHERE sp.run_id = ?1
+                   AND EXISTS (SELECT 1 FROM segments s WHERE s.speaker_id = sp.id)",
             )?;
+            let count: u32 = stmt.query_row([run.0], |r| r.get(0))?;
             let mut stmt =
                 conn.prepare_cached("SELECT text FROM segments WHERE run_id = ?1 ORDER BY seq")?;
             let mut rows = stmt.query([run.0])?;
@@ -3017,6 +3026,51 @@ mod tests {
         assert_eq!(next.id, MeetingId(3));
         assert_eq!(current(&store, next.id, &["more words"]), RunId(6));
         assert_sound(&store.lock().unwrap());
+    }
+
+    /// The words of an older line have no numbers. They are in order of time,
+    /// and those that begin together stay as they were written.
+    #[test]
+    fn the_words_of_a_schema_5_line_are_in_order_of_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("diarist.db");
+        {
+            let conn = database_at(&db, 5);
+            old_import(&conn, 1, "Other", "not of this run");
+            old_meeting(&conn, 2, "file", "Order");
+            old_run(&conn, 2, 2, "file");
+            old_speaker(&conn, 2, 2, "source", "spk_0", None);
+            for (seq, text) in [
+                (3, "ten"),
+                (2, "seven eight nine"),
+                (1, "five six"),
+                (0, "one two three four"),
+            ] {
+                old_line(&conn, 20 - seq, 2, seq, seq * 10_000, text);
+            }
+            old_show(&conn, 2, 2);
+            conn.execute_batch(
+                "UPDATE words SET start_ms = 100 WHERE text = 'four';
+                 UPDATE words SET start_ms = 500 WHERE text IN ('two', 'three');
+                 UPDATE words SET start_ms = 20000 WHERE text IN ('eight', 'nine');
+                 DELETE FROM words WHERE text IN ('five', 'six');",
+            )
+            .unwrap();
+        }
+        let store = SqliteStore::open(&db).unwrap();
+        let texts = |from: i64, to: i64| -> String {
+            let words = store.line_words(RunId(2), from, to).unwrap();
+            let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+            texts.join(" ")
+        };
+        let all = "one four two three seven eight nine ten";
+        assert_eq!(texts(i64::MIN, i64::MAX), all);
+        assert_eq!(texts(0, 4), all);
+        assert_eq!(texts(1, 3), "seven eight nine");
+        assert_eq!(texts(3, 9), "ten");
+        for (from, to) in [(1, 2), (2, 2), (3, 1), (4, 9)] {
+            assert_eq!(texts(from, to), "", "{from}..{to}");
+        }
     }
 
     /// A meeting of schema 5 is punctuated again. Every word is still with the

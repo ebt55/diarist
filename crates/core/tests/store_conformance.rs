@@ -20,7 +20,9 @@ use diarist_core::types::{
     ModelCapabilities, ModelRole, ModelSource, RunId, RunKind, RunStatus, SegmentId, Source,
     Speaker, SpeakerId, TrackChannel,
 };
-use diarist_core::views::{default_speaker_color, SegmentView};
+use diarist_core::views::{
+    default_speaker_color, Corrected, Correction, MoveTarget, SegmentView, ShownAt,
+};
 
 type Case = fn(&dyn Store);
 type RunCase = fn(&dyn RunStore);
@@ -103,6 +105,7 @@ const RUN_CASES: &[(&str, RunCase)] = &[
         a_rebuild_keeps_every_speaker_by_label,
     ),
     ("run_segments_and_words", run_segments_and_words),
+    ("the_list_counts_who_speaks", the_list_counts_who_speaks),
     (
         "a_switch_compares_what_is_shown",
         a_switch_compares_what_is_shown,
@@ -2537,6 +2540,72 @@ fn a_moved_line_keeps_its_recorded_channel(store: &dyn RunStore) {
         .collect();
     let me = by_label(store, new, "me").id;
     assert!(own[0] == own[1] && own[0] != me && own[2] == me);
+}
+
+/// `list_meetings`: those with a line on the run shown, merged ones as one.
+fn the_list_counts_who_speaks(store: &dyn RunStore) {
+    let count = |m: MeetingId| {
+        let list = store.list_meetings().unwrap();
+        list.iter().find(|s| s.id == m).unwrap().speaker_count
+    };
+    let (other, _) = seeded_meeting(store, "Other", T0 + 1);
+    let m = store.create_meeting(new_meeting("Count", T0)).unwrap().id;
+    store.set_meeting_status(m, MeetingStatus::Done).unwrap();
+    assert_eq!(count(m), 0, "no run");
+
+    // Three have a line each; "spk_9" says nothing.
+    let mut t = sample_transcript();
+    t.speakers.push(speaker(Channel::Loopback, "spk_9"));
+    let run = run_with(store, m, RunKind::File, &t);
+    assert_eq!(count(m), 0, "not shown");
+    store.finish_run(run, RunStatus::Done).unwrap();
+    store.set_current_run(m, run).unwrap();
+    assert_eq!(count(m), 3);
+
+    let id = |label: &str| by_label(store, run, label).id;
+    // One line of each: also if the one who stays has none.
+    for into in ["spk_1", "spk_9"] {
+        store.merge_speakers(id("spk_0"), id(into)).unwrap();
+        let both = if into == "spk_1" { 2 } else { 3 };
+        assert_eq!(count(m), both, "merged into {into}");
+        store.unmerge_speaker(id("spk_0")).unwrap();
+        assert_eq!(count(m), 3);
+    }
+
+    let correct = |change: Correction| {
+        let at = ShownAt {
+            meeting_id: m,
+            run_id: run,
+            rev: store.transcript_page(m, 0, 1).unwrap().rev,
+            undo_since: 0,
+        };
+        let done = store.correct(&at, &change).unwrap();
+        assert!(matches!(done, Corrected::Applied(_)), "{done:?}");
+        count(m)
+    };
+    // The only line of "me" is moved away, to one who talks and to a new one.
+    let line = segments(store, m)[1].id;
+    let to = MoveTarget::Speaker(id("spk_0"));
+    assert_eq!(correct(Correction::Move { line, to }), 2);
+    assert_eq!(correct(Correction::Undo), 3);
+    let to = MoveTarget::New {
+        name: Some("Marcus".into()),
+    };
+    let line = segments(store, m)[0].id;
+    assert_eq!(correct(Correction::Move { line, to }), 3, "spk_0 is gone");
+    let line = segments(store, m)[1].id;
+    let to = MoveTarget::New { name: None };
+    assert_eq!(correct(Correction::Move { line, to }), 3, "me is gone");
+
+    // Another transcription, and not the one shown.
+    t.speakers.truncate(1);
+    t.segments.truncate(1);
+    t.words.truncate(3);
+    let next = run_with(store, m, RunKind::PostPass, &t);
+    store.finish_run(next, RunStatus::Done).unwrap();
+    assert_eq!((count(m), count(other)), (3, 3));
+    store.delete_run(next).unwrap();
+    assert_eq!((count(m), count(other)), (3, 3));
 }
 
 /// `line_words`: the words as they stand in each line. Neither their times
