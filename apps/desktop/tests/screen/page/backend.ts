@@ -13,10 +13,14 @@ interface MockLine { id: number; ch: Channel; spk: number; start: number; end: n
 interface MockSpeaker {
   id: number; ch: Channel; name: string | null; color: string; review: boolean; into: number | null; guess: number | null; made: boolean;
 }
-/** `pending`: a finished transcript that could not be shown. `undo`: the lines before the last correction. */
+/**
+ * `pending`: a finished transcript that could not be shown. `undo`: the lines before the last correction. `unwritten`:
+ * the words are there, but Stop failed before it made lines of them.
+ */
 interface MockMeeting {
   id: number; title: string; source: "live" | "file"; status: string; run: number | null; pending: number | null; rev: number;
   lines: MockLine[]; speakers: MockSpeaker[]; undo: { lines: MockLine[]; label: string; rev: number } | null; review: Args[]; names: Args[];
+  unwritten?: boolean;
 }
 
 const COLORS = ["#2f6fb7", "#c2571a", "#2e8540", "#8a3fa0", "#b0317a"];
@@ -159,7 +163,7 @@ function summary(m: MockMeeting) {
 
 const state = (m: MockMeeting) => ({ run_id: m.run, rev: m.rev });
 /** Nothing is shown of a transcript that waits. */
-const shownLines = (m: MockMeeting) => (m.run === null ? [] : m.lines);
+const shownLines = (m: MockMeeting) => (m.run === null || m.unwritten ? [] : m.lines);
 
 // ---- corrections ---------------------------------------------------------------------
 
@@ -396,10 +400,21 @@ const NOT_SAVED = "A text you typed into a line is not saved yet.";
 
 /** `/?theme=dark`: for pictures. */
 const SETTINGS: Record<string, string> = { theme: new URLSearchParams(location.search).get("theme") ?? "light", "setup.later": "true" };
-const NO_RECORDING = {
-  phase: "idle", meeting_id: null, run_id: null, title: null, started_at: null, elapsed_ms: 0, devices: {}, degraded: {},
-  warnings: [], post_passes: [], queue_paused: false, echo_off: false, error: null,
+/** What the page is told of recordings and of what comes after them (`live:state`). */
+let live = {
+  phase: "idle", meeting_id: null as number | null, run_id: null, title: null as string | null, started_at: null as number | null,
+  elapsed_ms: 0, devices: {}, degraded: {}, warnings: [], post_passes: [] as Args[], unfinished: [] as Args[],
+  queue_paused: false, echo_off: false, error: null,
 };
+const setLive = (over: Partial<typeof live>) => emit("live:state", (live = { ...live, ...over }));
+
+/** A post-pass of the meeting begins. */
+async function queue(m: MockMeeting): Promise<string> {
+  m.status = "processing";
+  await setLive({ post_passes: [{ job_id: "job", meeting_id: m.id, title: m.title }] });
+  await emit("job:progress", { type: "progress", job_id: "job", stage: "transcribing", done_ms: 0, total_ms: null });
+  return "job";
+}
 
 const COMMANDS: Record<string, (a: Args) => unknown> = {
   list_meetings: () => meetings.map(summary),
@@ -473,8 +488,8 @@ const COMMANDS: Record<string, (a: Args) => unknown> = {
   get_waveform: ({ id }) => ({ channels: 1, sample_rate: 16_000, duration_ms: endOf(find(id)), peaks: [[0, 90, 40, 0]] }),
   get_settings: () => SETTINGS,
   setup_status: () => ({ needs_setup: false, engine_ready: true, asr_ready: true, diarizer_ready: true, items: [], adapters: [], gpu: null }),
-  startup_report: () => ({ recovered: [], recovery_done: true, recovery_error: null, moved_from: null, move_kept: [], legacy_root: null, autostart: false }),
-  recording_status: () => ({ state: NO_RECORDING, recorder: null, server: null, queue_running: null, queue_waiting: [], shortcut: "", shortcut_error: null }),
+  startup_report: () => ({ ...REPORT, recovery_done: false }),
+  recording_status: () => ({ state: live, recorder: null, server: null, queue_running: null, queue_waiting: [], shortcut: "", shortcut_error: null }),
   data_root_info: () => ({ root: "C:/Meetings", source: "default", default_root: "C:/Meetings", move_blocked: null }),
   move_data_root: ({ to }) => {
     if (mock.unsaved) throw NOT_SAVED;
@@ -482,11 +497,29 @@ const COMMANDS: Record<string, (a: Args) => unknown> = {
   },
   check_for_update: () => ({ configured: true, current: "0.1.0", available: "0.2.0", notes: null }),
   install_update: () => (mock.unsaved ? NOT_SAVED : null),
-  process_again_check: () => ({ audio: null, blocked: null }),
+  process_again_check: () => ({ audio: mock.audio, blocked: null }),
+  // One that is finished and waits is shown instead, without a job.
+  rerun_post_pass: ({ meeting_id }) => {
+    const m = find(meeting_id);
+    if (m.pending === null) return queue(m);
+    renew(m, m.pending);
+    return null;
+  },
+  finish_recording: async ({ meeting_id }) => {
+    await mock.stopFailed(find(meeting_id).title, { finishing: true });
+    await new Promise((done) => setTimeout(done, 100));
+    await mock.finished(find(meeting_id).title);
+    return "The recording was saved (61 s); the transcript is being finalized.";
+  },
   retention_preview: () => ({ days: 0, due: { items: [], bytes: 0 }, first_hold: false, held: [], upcoming: [], storage_prompt: false }),
 };
 for (const cmd of ["list_model_files", "language_table", "live_snapshot"]) COMMANDS[cmd] = () => [];
 for (const cmd of ["crash_notice", "recommended_downloads_notice", "ui_log", "restart_app"]) COMMANDS[cmd] = () => null;
+
+const REPORT = { recovered: [], recovery_done: true, recovery_error: null, moved_from: null, move_kept: [], legacy_root: null, autostart: false };
+
+/** Settings asks for these, whenever it opens. It says that they fail, and nothing here needs them. */
+const OF_SETTINGS = ["recommended_downloads", "list_audio_devices", "engine_status", "punctuation_status", "get_autostart"];
 
 export const mock = {
   id: (title: string) => meetings.find((m) => m.title === title)!.id,
@@ -496,6 +529,8 @@ export const mock = {
   /** By command, `more_pages` for the later pages of a transcript: how long its answer takes, and with what it fails. */
   slow: {} as Record<string, number>,
   fail: {} as Record<string, string>,
+  /** What "Process again" would read. */
+  audio: null as "flac" | "wavs" | null,
   /** What the backend was told about closing. */
   unsaved: false,
   closing: [] as string[],
@@ -505,13 +540,61 @@ export const mock = {
     m.lines = retyped(m, m.lines[n]!, text)!;
     m.rev++;
   },
-  /** A job finishes with another transcript. */
-  async job(title: string, isGuess = false) {
-    renew(find(mock.id(title)), newId(), isGuess);
-    await emit("job:done", { type: "done", job_id: "job", meeting_id: mock.id(title) });
+  /** A job finishes with another transcript. `note`: something is left all the same. */
+  async job(title: string, isGuess = false, note?: string) {
+    const m = find(mock.id(title));
+    renew(m, newId(), isGuess);
+    await mock.jobDone(m, note);
+  },
+  /** It finishes, but its transcript cannot be shown now (`Completion::Pending`). */
+  async jobWaits(title: string, note?: string) {
+    const m = find(mock.id(title));
+    Object.assign(m, { pending: newId(), status: "done" });
+    await mock.jobDone(m, note);
+  },
+  async jobDone({ id }: MockMeeting, note?: string) {
+    if (live.post_passes.length > 0) await setLive({ post_passes: [] });
+    await emit("job:done", { type: "done", job_id: "job", meeting_id: id, note });
+  },
+  /** What it made cannot be stored. Diarist tries again (`left_unfinished`), which is told before this end, or after it. */
+  async jobFails(title: string, message: string, { isLate = false, retrying = true } = {}) {
+    const error = { type: "error", job_id: "job", meeting_id: mock.id(title), message };
+    if (isLate) await emit("job:error", error);
+    await setLive({ post_passes: [] });
+    await mock.stopFailed(title, { error: message, retrying }, "processing");
+    if (!isLate) await emit("job:error", error);
   },
   record: (meeting_id: number | null) =>
-    emit("live:state", { ...NO_RECORDING, phase: meeting_id === null ? "idle" : "recording", meeting_id, title: "Now", started_at: Date.now() }),
+    setLive({ phase: meeting_id === null ? "idle" : "recording", meeting_id, title: "Now", started_at: Date.now(), degraded: {} }),
+  /** Words of a recording as they come in. */
+  heard(title: string, who: string, said: string) {
+    const m = find(mock.id(title));
+    const { id: speaker_id, ch: channel } = m.speakers.find((s) => s.name === who)!;
+    const words = wordsOf(said, 0, 900).map((w) => ({ start_ms: w.start, end_ms: w.end, text: w.text, label: "spk_0", speaker_id }));
+    return emit("live:words", { meeting_id: m.id, run_id: m.run, channel, utt: 1, rev: 1, words });
+  },
+  /** Stop failed, or what comes after it (`FailedStops`). */
+  async stopFailed(title: string, over: Args = {}, status = "recording") {
+    const m = find(mock.id(title));
+    m.status = status;
+    const left = { meeting_id: m.id, title, error: "database is locked", finishing: false, retrying: true, ...over };
+    await setLive({ phase: "idle", unfinished: [left] });
+  },
+  /** The recovery at launch is over (`finish_recovery`). Those that failed are only in the live state. */
+  launched: (recovered: string[]) =>
+    emit("app:startup", {
+      ...REPORT,
+      recovered: recovered.map((title) => ({ meeting_id: mock.id(title), title, was: "recording", action: "", error: null })),
+    }),
+  /** A later try works: the lines are there, and the post-pass is queued (`recover_recording`). */
+  async finished(title: string) {
+    const m = find(mock.id(title));
+    delete m.unwritten;
+    live.unfinished = [];
+    await queue(m);
+  },
+  /** Its lines are not written yet. */
+  unwritten: (title: string) => void (find(mock.id(title)).unwritten = true),
   emit,
 };
 
@@ -523,9 +606,9 @@ export async function answer(cmd: string, args: Args): Promise<unknown> {
   if (mock.fail[name]) throw mock.fail[name];
   const run = COMMANDS[cmd];
   if (!run) {
-    mock.unknown.push(cmd);
+    if (!OF_SETTINGS.includes(cmd)) mock.unknown.push(cmd);
     throw `not in the invented backend: ${cmd}`;
   }
   // As over IPC: the page never gets the backend's own objects.
-  return JSON.parse(JSON.stringify(run(args) ?? null));
+  return JSON.parse(JSON.stringify((await run(args)) ?? null));
 }

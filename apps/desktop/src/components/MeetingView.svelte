@@ -25,9 +25,11 @@
   import { focusMark, isUnfocused } from "../lib/focus";
   import { formatClock, formatDate, formatDuration } from "../lib/format";
   import type { EchoDroppedWord } from "../lib/generated/EchoDroppedWord";
+  import type { JobId } from "../lib/generated/JobId";
   import type { MeetingDetail } from "../lib/generated/MeetingDetail";
   import type { MeetingId } from "../lib/generated/MeetingId";
   import type { ModelFile } from "../lib/generated/ModelFile";
+  import type { RerunAudio } from "../lib/generated/RerunAudio";
   import type { RerunCheck } from "../lib/generated/RerunCheck";
   import type { SegmentId } from "../lib/generated/SegmentId";
   import type { SpeakerId } from "../lib/generated/SpeakerId";
@@ -53,6 +55,7 @@
     type Drafts,
   } from "../lib/lineDraft";
   import { live } from "../lib/live.svelte";
+  import { notShownBanner } from "../lib/notShown";
   import { Player } from "../lib/player.svelte";
   import { parseVolume, playbackGain } from "../lib/playerGain";
   import { punctLine, punctMode, punctModel, punctReport } from "../lib/punctuation";
@@ -63,7 +66,7 @@
   import { show, withWords, type Line, type Shown } from "../lib/transcript";
   import { TranscriptLoader } from "../lib/transcriptPages";
   import { isStillSo, type Seen } from "../lib/turn";
-  import { UNFINISHED_AUDIO, UNFINISHED_CHIP, unfinishedBanner } from "../lib/unfinished";
+  import { UNFINISHED_AUDIO, UNFINISHED_CHIP, UNFINISHED_LINES, unfinishedBanner } from "../lib/unfinished";
   import AudioBar from "./AudioBar.svelte";
   import Icon from "./Icon.svelte";
   import LineDialog, { type LineRequest } from "./LineDialog.svelte";
@@ -160,7 +163,7 @@
   const isLive = $derived(live.meetingId === meetingId && live.active);
   const postPass = $derived(app.postPassOf(meetingId));
   const postPassJob = $derived(postPass ? (app.jobs.find((j) => j.id === postPass.job_id) ?? null) : null);
-  /** Its Stop failed: the live run and the audio are there, the meeting is not finished yet. */
+  /** Its Stop failed, or what comes after it: the audio is there, the meeting is not finished yet. */
   const unfinished = $derived(live.unfinishedOf(meetingId));
   const finalizing = $derived(!isLive && (unfinished !== null || postPass !== null || meeting?.status === "processing"));
   const postPassError = $derived(
@@ -349,7 +352,7 @@
     });
   });
 
-  // A failed Stop is finished: the same, at the place that is on screen.
+  // The meeting is finished now: the same, at the place that is on screen.
   let wasUnfinished = false;
   $effect(() => {
     const now = unfinished !== null;
@@ -392,8 +395,8 @@
       if (e.type === "done" && e.meeting_id === meetingId) {
         const t0 = performance.now();
         void refreshAll(transcript?.anchorMs() ?? null).then(() => {
-          // It could not be shown: the banner says so.
-          if (review.pending !== null) return;
+          // It could not be shown: the banner says so. The app tells the note.
+          if (review.pending !== null || e.note) return;
           void api.log(
             "info",
             `meeting ${meetingId}: post-pass run shown ${Math.round(performance.now() - t0)} ms after job:done`,
@@ -547,13 +550,18 @@
     }
   }
 
+  /** `job` null: there is no new one, because a finished transcript waited, and it is shown now. */
+  async function afterRerun(job: JobId | null, title: string, audio?: RerunAudio) {
+    if (job === null) say("success", "The finished transcript is shown now");
+    else app.trackPostPass(job, meetingId, title, audio);
+    await refreshAll(transcript?.anchorMs() ?? null);
+  }
+
   async function retryPostPass() {
     retrying = true;
     const title = meeting?.title ?? "";
     try {
-      const job = await api.rerunPostPass(meetingId);
-      app.trackPostPass(job, meetingId, title);
-      await refreshAll(transcript?.anchorMs() ?? null);
+      await afterRerun(await api.rerunPostPass(meetingId), title);
     } catch (e) {
       app.error(`Retry failed (${errorText(e)}); Diagnostics, Why isn't it working, shows what is missing`);
     } finally {
@@ -935,6 +943,7 @@
   const review = new ReviewState({
     meetingId: () => meetingId,
     shown: () => shown,
+    isLeft: () => isLeft,
     run: async (change) => {
       if (change.type === "place_here") {
         const lines = shown?.lines ?? [];
@@ -1149,26 +1158,27 @@
     const audio = again?.meeting === meetingId ? again.check.audio : null;
     if (!m || againBusy || !audio) return;
     const minutes = Math.max(1, Math.round((m.duration_ms ?? 0) / 60_000));
+    // From the files of the recording it is the first post-pass, late, and does what that does.
+    const after =
+      audio === "flac"
+        ? `It needs that audio and the live transcript, which Settings, "Keep the live transcript", keeps. The new ` +
+          `transcript becomes the one shown; this one and every earlier transcript, the live one too, stay.`
+        : `The new transcript becomes the one shown; the live one is deleted then, unless Settings, "Keep the live ` +
+          `transcript", is on.`;
     const ok = await app.confirm({
       title: "Process again?",
       message:
         `The post-pass runs again over this meeting's stored audio (${minutes} min) with today's models and ` +
-        `settings, on the GPU, after any job already queued. It needs that audio and the live transcript, which ` +
-        `Settings, "Keep the live transcript", keeps. The new transcript becomes the one shown; this one and ` +
-        `every earlier transcript, the live one too, stay. ` +
-        (detail?.current_run?.kind === "live"
-          ? "Names given on it carry over."
-          : "Names given while recording carry over; names given on this transcript do not."),
+        `settings, on the GPU, after any job already queued. ${after} Names, merged speakers and your corrections ` +
+        `carry over. What finds no place waits in Review.`,
       confirmLabel: "Process again",
       danger: false,
     });
     if (!ok) return;
     againBusy = true;
     try {
-      const job = await api.rerunPostPass(meetingId);
       // How it ends is told once, by the app (open meeting or not).
-      app.trackPostPass(job, meetingId, m.title, audio);
-      await refreshAll(transcript?.anchorMs() ?? null);
+      await afterRerun(await api.rerunPostPass(meetingId), m.title, audio);
     } catch (e) {
       again = null;
       app.error(`Process again did not start (${errorText(e)}); the transcript stays as it is`);
@@ -1354,10 +1364,10 @@
         {@const banner = unfinishedBanner(unfinished)}
         <div class="banner error" role="alert">
           <div class="b-main">
-            <strong>Recording not finished.</strong>
+            <strong>This meeting is not finished.</strong>
             <span>{banner.text}</span>
           </div>
-          <button type="button" class="btn" disabled={unfinished.finishing} onclick={() => live.finish(meetingId)}>{banner.action}</button>
+          <button type="button" class="btn" disabled={unfinished.finishing} onclick={() => thenList(live.finish(meetingId))}>{banner.action}</button>
         </div>
       {:else if finalizing}
         {@const job = postPassJob}
@@ -1396,15 +1406,14 @@
         </div>
       {/if}
       {#if review.pending !== null && !finalizing}
+        {@const banner = notShownBanner(shown.runId === null ? null : detail?.current_run?.kind === "live" ? "live" : "other")}
         <div class="banner info" role="status">
           <div class="b-main">
-            <strong>{shown.runId === null ? "The transcript is finished." : "A new transcript is ready."}</strong>
-            <span>
-              It could not be shown when it was finished.{shown.runId === null ? "" : " Your corrections and names go with it."}
-            </span>
+            <strong>{banner.headline}</strong>
+            <span>{banner.text}</span>
           </div>
           <button type="button" class="btn btn-primary" disabled={showingPending} onclick={() => thenList(showPending())}>
-            {showingPending ? "Working…" : "Show the new transcript"}
+            {showingPending ? "Working…" : banner.action}
           </button>
         </div>
       {/if}
@@ -1429,6 +1438,8 @@
       {#if shown.runId === null && review.pending !== null}
         <!-- There is one, as the banner says. -->
         <div class="state"></div>
+      {:else if unfinished && shown.lines.length === 0}
+        <p class="state">{UNFINISHED_LINES}</p>
       {:else}
         <Transcript
           bind:this={transcript}
@@ -1447,7 +1458,7 @@
   {/if}
 
   {#if !isLive}
-    <AudioBar {player} {waveform} {stereo} noAudio={shown || loadError ? (unfinished ? UNFINISHED_AUDIO : noAudio) : null} fallbackMs={meeting?.duration_ms ?? 0} />
+    <AudioBar {player} {waveform} {stereo} noAudio={shown || loadError ? (unfinished && noAudio ? UNFINISHED_AUDIO : noAudio) : null} fallbackMs={meeting?.duration_ms ?? 0} />
   {/if}
 </section>
 

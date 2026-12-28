@@ -30,8 +30,9 @@ export function refusalText(why: Refusal, type: CorrectionType): string {
   const placing = type === "place_here";
   switch (why) {
     case "busy":
+      // It is recorded, waits to be finished, or is finalized.
       return (
-        "This meeting is still being recorded or finalized. You can correct it when that is done." +
+        "The final transcript is not ready yet. You can correct it when it is." +
         (type === "edit_text" ? " Your text stays here until then." : "")
       );
     case "nothing_to_undo":
@@ -91,7 +92,7 @@ export function notSavedText(draft: Draft, why: NotSaved): string {
   if (draft.line === null) return `${what}: there is no line any more where you typed it.`;
   if (draft.now !== null) return `${what}: the line reads differently now.`;
   if (typeof why === "object") return `${what} (${why.error}).`;
-  if (why === "busy") return `${what}: the meeting is still being recorded or finalized.`;
+  if (why === "busy") return `${what}: the final transcript is not ready yet.`;
   return `${what}: the transcript changed meanwhile.`;
 }
 /** The button after it, which opens the edit box with the text. */

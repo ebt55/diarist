@@ -165,7 +165,7 @@ describe("what is said about corrections", () => {
     const text = (why: NotSaved, over: Partial<Draft> = {}) => notSavedText(draft({ start_ms: 47_000, ...over }), why);
     const start = "Your text for the line at 0:47 is not saved";
     expect(text({ error: "disk full" })).toBe(`${start} (disk full).`);
-    expect(text("busy")).toBe(`${start}: the meeting is still being recorded or finalized.`);
+    expect(text("busy")).toBe(`${start}: the final transcript is not ready yet.`);
     for (const why of ["stale", "not_there"] as const) expect(text(why)).toBe(`${start}: the transcript changed meanwhile.`);
     // What became of the line says more than the answer.
     expect(text("stale", { now: "new words" })).toBe(`${start}: the line reads differently now.`);

@@ -21,6 +21,8 @@ import type { Line, Shown } from "./transcript";
 export interface ReviewHost {
   meetingId: () => MeetingId;
   shown: () => Shown | null;
+  /** The user went to another meeting: nothing is shown or said any more, whatever comes of what is under way. */
+  isLeft: () => boolean;
   /** Sends a decision and takes the answer in. */
   run: (change: Correction) => Promise<void>;
   wordsOf: (line: Line) => Promise<readonly Word[]>;
@@ -81,6 +83,7 @@ export class ReviewState {
     const id = this.#host.meetingId();
     try {
       const [list, pending] = await Promise.all([api.review(id), api.pendingRun(id)]);
+      if (this.#host.isLeft()) return;
       const before = this.waiting;
       this.#list = list;
       this.pending = pending;
@@ -88,7 +91,7 @@ export class ReviewState {
       if (this.placing && this.placing.item.edit !== this.current?.item?.edit) this.placing = null;
     } catch (e) {
       void api.log("warn", `review failed: ${errorText(e)}`);
-      if (!this.#list) app.error(`Could not read what is to review (${errorText(e)}); press F5 to try again`);
+      if (!this.#list && !this.#host.isLeft()) app.error(`Could not read what is to review (${errorText(e)}); press F5 to try again`);
     }
   }
 
@@ -135,7 +138,7 @@ export class ReviewState {
       this.isBusy = false;
     }
     // Nor is the transcript scrolled for a user who has gone on in it.
-    if (!this.isOpen || !mayMove()) return;
+    if (this.#host.isLeft() || !this.isOpen || !mayMove()) return;
     if (this.current && this.#key !== was) this.#host.reveal(this.current);
     // Also when it was refused: the button was off for a moment, which takes the focus from it.
     this.#host.focus(this.placing ? "transcript" : "panel");
@@ -151,7 +154,7 @@ export class ReviewState {
     const mode = placeMode(item);
     const isThere = focusMark("#review");
     const words = mode.what === "line" ? [] : await this.#host.wordsOf(line);
-    if (this.current?.item?.edit !== item.edit || !isThere()) return;
+    if (this.#host.isLeft() || this.current?.item?.edit !== item.edit || !isThere()) return;
     // Other lines came while its words were read.
     if (!this.#host.shown()?.lines.includes(line)) return this.startPlacing(item);
     this.placing = { item, mode, target: guessTarget(mode, line.id, words, item) };
@@ -176,6 +179,7 @@ export class ReviewState {
     if (!spot) return;
     const start = shown.lines.find((l) => l.id === p.target.line)?.start_ms ?? 0;
     await this.decide(() => this.#host.run({ type: "place_here", edit: p.item.edit, line: p.target.line, spot }));
+    if (this.#host.isLeft()) return;
     // Refused or late: the user chooses again.
     if (this.waiting.some((w) => w.item?.edit === p.item.edit)) return this.follow(shown, this.#host.shown() ?? shown);
     // The panel has gone on, so the transcript may show another place now.

@@ -39,6 +39,20 @@ async function open(s: Screen, title: string) {
   await s.sees(() => s.js(`!!document.querySelector("#transcript .seg")`), true);
 }
 
+/** Opens Settings, and waits until it stands still: it grows with every answer, and a click would miss its button. */
+async function openSettings(s: Screen) {
+  await s.click("[aria-label=Settings]");
+  const height = () => s.js<number>(`[...document.querySelectorAll(".page")].find((p) => p.checkVisibility())?.scrollHeight ?? 0`);
+  let was = 0;
+  for (let i = 0; i < 30; i++) {
+    await sleep(100);
+    const now = await height();
+    if (now > 0 && now === was) return;
+    was = now;
+  }
+  throw new Error("Settings does not open, or does not stand still");
+}
+
 /** Puts the cursor on the line that begins like this. */
 async function at(s: Screen, line: string) {
   await s.click("#transcript .seg .text", line);
@@ -521,7 +535,6 @@ check("a text that could not be saved does not take the user away from what he d
   await sleep(600);
   const isSettings = () => s.js(`[...document.querySelectorAll("h1")].some((h) => h.textContent.includes("Settings") && h.checkVisibility())`);
   ok(await isSettings());
-  await notOfInterest(s);
   // In the search.
   await slow(s, "transcript_page", 1);
   await open(s, "Supplier call");
@@ -841,7 +854,146 @@ check("nothing is corrected while the meeting is finalized", async (s) => {
   for (const key of ["E", "2", "S", "Shift+J"]) await s.key(key);
   await sleep(150);
   deepStrictEqual([await box(s)(), await dialog(s)(), await sent(s)()], [null, null, []]);
-  ok((await said(s)()).startsWith("This meeting is still being recorded or finalized."));
+  ok((await said(s)()).startsWith("The final transcript is not ready yet. You can correct it when it is."));
+});
+
+check("nothing is corrected in a recording that is not finished, and every key and button says so", async (s) => {
+  await open(s, "Exhibition stands");
+  await typeOver(s, "Fine with me.", "Fine by me.");
+  await s.js(`mock.stopFailed("Exhibition stands")`);
+  await s.sees(text(s, ".banner"), /^This meeting is not finished\. The recorded audio is saved.* Finish now$/);
+  deepStrictEqual(await text(s, "#meeting-list .cursor .chip")(), "not finished");
+  deepStrictEqual(await text(s, ".meta .chip")(), "not finished");
+  const tried = await sent(s)();
+  const clear = () => s.js(`document.querySelectorAll(".toast .x").forEach((x) => x.click())`);
+  await at(s, "Yes, loud and clear.");
+  for (const key of ["E", "0", "S", "Shift+J", "Ctrl+Z"]) {
+    await s.key(key);
+    await s.sees(said(s), "The final transcript is not ready yet. You can correct it when it is.");
+    await clear();
+  }
+  await s.click(".actions .btn", "Undo edit");
+  await s.sees(said(s), "The final transcript is not ready yet. You can correct it when it is.");
+  deepStrictEqual([await sent(s)(), await dialog(s)(), await box(s)()], [tried, null, null]);
+  // It can still be played, named and put away.
+  await s.key("R");
+  await s.sees(() => s.js(`!!document.querySelector(".rename")`), true);
+});
+
+check("nor in Review of a recording that is not finished", async (s) => {
+  await openReview(s, "Halvorsen");
+  await s.js(`mock.stopFailed("Kitchen plan")`);
+  await s.sees(text(s, ".meta .chip"), "not finished");
+  await s.click("#review .btn", "Discard");
+  await s.sees(said(s), "The final transcript is not ready yet. You can correct it when it is.");
+  deepStrictEqual([await sent(s)(), await dialog(s)()], [[], null]);
+});
+
+check("a recording that is finished later: the text in the edit box stays, and so does the place", async (s) => {
+  await open(s, "Two-day workshop");
+  await s.key("Ctrl+2");
+  await s.key("End");
+  await s.sees(cursor(s), /\(2599\)/);
+  for (let n = 0; n < 60; n++) await s.key("ArrowUp", { repeat: true });
+  await s.sees(cursor(s), /\(2539\)/);
+  await s.key("E");
+  await s.type(" More");
+  const place = () => s.js<number>(`Math.round(document.querySelector(".line-edit").getBoundingClientRect().top)`);
+  await s.sees(focus(s), "box");
+  const [typed, was] = [await box(s)(), await place()];
+  await s.js(`mock.stopFailed("Two-day workshop")`);
+  await s.sees(text(s, ".meta .chip"), "not finished");
+  await s.key("Enter");
+  await s.sees(text(s, ".line-edit .note"), "The final transcript is not ready yet. You can correct it when it is. Your text stays here until then.");
+  const banner = () => s.js<number>(`document.querySelector(".banner")?.getBoundingClientRect().height ?? 0`);
+  await s.js(`mock.finished("Two-day workshop")`);
+  await s.sees(text(s, ".banner"), /^Finalizing\./);
+  await sleep(200);
+  deepStrictEqual([await box(s)(), await focus(s)()], [typed, "box"]);
+  ok(Math.abs((await place()) - (await banner()) - was) < 60, `the edit box is at ${await place()}, and was at ${was}`);
+  await s.js(`mock.job("Two-day workshop")`);
+  await s.sees(text(s, ".banner"), null);
+  await s.key("Enter");
+  await s.sees(cursor(s), `Alex: ${typed}`);
+});
+
+check("the lines of a recording that is finished later are shown at the end, where the user was", async (s) => {
+  await s.js(`(mock.unwritten("Two-day workshop"), mock.record(mock.id("Two-day workshop")))`);
+  await s.sees(() => s.js(`!!document.querySelector("#live-transcript")`), true);
+  await s.js(`mock.stopFailed("Two-day workshop")`);
+  await s.sees(text(s, ".meeting .state"), "The transcript is here as soon as Diarist has finished this meeting.");
+  await s.sees(text(s, ".no-audio"), "Playback is ready when Diarist has finished this meeting.");
+  await s.js(`mock.finished("Two-day workshop")`);
+  const last = `[...document.querySelectorAll("#transcript .seg")].at(-1)`;
+  await s.sees(() => s.js(`${last} && ${last}.getBoundingClientRect().top < innerHeight && ${last}.textContent`), /\(2599\)/);
+});
+
+check("Finish now: the list has the focus, and the meeting goes on as after any Stop", async (s) => {
+  await open(s, "Exhibition stands");
+  // Here it was the end of Process again that failed.
+  await s.js(`mock.stopFailed("Exhibition stands", { retrying: false }, "done")`);
+  await s.sees(text(s, ".banner .btn"), "Finish now");
+  deepStrictEqual(await text(s, "#meeting-list .cursor .chip")(), "not finished");
+  // Its audio is there, and can be played; its lines wait all the same.
+  await s.sees(text(s, ".no-audio"), null);
+  await at(s, "Yes, loud and clear.");
+  await s.key("E");
+  await s.sees(said(s), "The final transcript is not ready yet. You can correct it when it is.");
+  deepStrictEqual(await box(s)(), null);
+  await s.js(`document.querySelector(".banner .btn").focus()`);
+  await s.key("Enter");
+  await s.sees(text(s, ".banner .btn"), "Finishing…");
+  await s.sees(text(s, ".banner"), /^Finalizing\. .* This is the transcript from before; the post-pass replaces it when it finishes\./);
+  await s.sees(focus(s), "transcript");
+  await s.js(`mock.job("Exhibition stands")`);
+  await s.sees(text(s, ".banner"), null);
+  await edit(s, "Fine with me.", " Yes");
+  await s.key("Enter");
+  await s.sees(cursor(s), "Tom: Fine with me. Yes");
+});
+
+check("a recovery at launch that failed is told once", async (s) => {
+  await s.js(`mock.stopFailed("Exhibition stands", { error: "disk full", retrying: false })`);
+  await s.js(`mock.launched(["Supplier call"])`);
+  const why = `Diarist could not finish "Exhibition stands" (disk full). The recorded audio is saved; open the meeting and choose Finish now`;
+  await s.sees(said(s), `Recovered at launch: "Supplier call" / ${why}`);
+  await s.js(`mock.stopFailed("Exhibition stands", { error: "disk full", retrying: false })`);
+  await s.js(`mock.launched([])`);
+  await sleep(100);
+  deepStrictEqual((await said(s)()).split(why).length, 2);
+  await s.click(".toast .link", "Open");
+  await s.sees(text(s, ".banner .btn"), "Finish now");
+});
+
+check("a recording that is tried again is not told at launch as one that was given up", async (s) => {
+  await s.js(`mock.stopFailed("Exhibition stands")`);
+  await s.js(`mock.launched(["Supplier call"])`);
+  await s.sees(said(s), `Recovered at launch: "Supplier call"`);
+  await sleep(100);
+  deepStrictEqual(await said(s)(), `Recovered at launch: "Supplier call"`);
+});
+
+check("notices about missing live text do not disturb a name that is typed, and Dismiss gives the list the focus", async (s) => {
+  const channel = (channel: string, cause: string, reason: string) =>
+    s.js(`mock.emit("live:degraded", ${JSON.stringify({ channel, degraded: cause !== "", cause: cause || "no_text", reason })})`);
+  await s.js(`mock.record(mock.id("Exhibition stands"))`);
+  await s.js(`mock.heard("Exhibition stands", "Dana", "Yes, loud")`);
+  await s.sees(() => s.js(`!!document.querySelector("#live-transcript .lrow")`), true);
+  await channel("mic", "no_text_alone", "no words for 30 s");
+  await s.sees(text(s, ".live .banner"), /^Mic: no words for 30 s\. .* Dismiss$/);
+  await s.click(".live .banner .link", "Dismiss");
+  await s.sees(text(s, ".live .banner"), null);
+  await s.sees(focus(s), "live-transcript");
+  await channel("mic", "", "");
+  await s.click(".legend .spk-chip", "");
+  await s.click("[role=menu] .menu-item", "Rename");
+  await s.sees(() => s.js(`document.activeElement.classList.contains("rename")`), true);
+  await s.type("Rob");
+  await channel("mic", "no_text", "no words for 60 s");
+  await channel("loopback", "no_text", "no words for 60 s");
+  await s.sees(text(s, ".live .banner strong"), "Live text may be incomplete, still recording.");
+  await s.type("in");
+  deepStrictEqual(await s.js(`document.activeElement.value`), "Robin");
 });
 
 check("Restore: the message has a way back to the user's words, and E alone has not", async (s) => {
@@ -987,14 +1139,115 @@ check("the end of a long transcript cannot be read: gone when a new transcript i
   await s.sees(text(s, ".state.error"), null);
 });
 
+const NOTE = "The new transcript is finished, but it could not be shown yet (database is locked).";
+
+check("a finished transcript that cannot be shown yet is not called final, and the meeting offers it", async (s) => {
+  // After Stop, and the user is in another meeting.
+  await open(s, "Supplier call");
+  await s.js(`mock.stopFailed("Exhibition stands")`);
+  await s.js(`mock.finished("Exhibition stands")`);
+  await s.js(`mock.jobWaits("Exhibition stands", ${JSON.stringify(NOTE)})`);
+  await s.sees(said(s), `"Exhibition stands": ${NOTE}`);
+  await s.click(".toast .link", "Open");
+  await s.sees(text(s, ".banner"), /^A new transcript is ready\. It could not be shown yet, so this is still the one from before\. .* Show the new transcript$/);
+  // It is corrected as before, and the correction goes along.
+  await edit(s, "Fine with me.", " Yes");
+  await s.key("Enter");
+  await s.sees(cursor(s), "Tom: Fine with me. Yes");
+  await s.click(".banner .btn", "Show the new transcript");
+  await s.sees(text(s, ".banner"), null);
+  await s.sees(cursor(s), "Tom: Fine with me. Yes");
+});
+
+check("a final transcript that cannot be stored has not failed: Diarist tries again, and only that is said", async (s) => {
+  const failed = async (how: string) => {
+    await s.js(`mock.finished("Exhibition stands")`);
+    await open(s, "Supplier call");
+    await s.js(`mock.jobFails("Exhibition stands", "disk full", ${how})`);
+  };
+  const waits = `Diarist could not finish "Exhibition stands" yet (disk full). The recorded audio is saved; Diarist tries again by itself`;
+  await failed("{ retrying: false }");
+  await s.sees(said(s), waits.replace(" yet", "").replace("Diarist tries again by itself", "open the meeting and choose Finish now"));
+  await s.click(".toast .x");
+  for (const isLate of [false, true]) {
+    await failed(`{ isLate: ${isLate} }`);
+    await s.sees(said(s), waits);
+    await s.click(".toast .link", "Open");
+    await s.sees(text(s, ".banner"), /^This meeting is not finished\. .* \(disk full\)\. It tries again by itself; Finish now tries at once\. Finish now$/);
+    await s.js(`document.querySelectorAll(".toast .x").forEach((x) => x.click())`);
+  }
+  // With the meeting open its banner says it.
+  await s.js(`mock.finished("Exhibition stands")`);
+  await s.sees(text(s, ".banner"), /^Finalizing\./);
+  await s.js(`mock.jobFails("Exhibition stands", "disk full")`);
+  await s.sees(text(s, ".banner"), /^This meeting is not finished\./);
+  await sleep(100);
+  deepStrictEqual(await said(s)(), "");
+});
+
+check("Process again: what carries over is said before, and a transcript that waits is shown instead of a new job", async (s) => {
+  await s.js(`void (mock.audio = "flac")`);
+  await open(s, "Exhibition stands");
+  const again = async () => {
+    await s.click(".echo-line .link", "Process again");
+    await s.sees(dialog(s), /Names, merged speakers and your corrections carry over\. What finds no place waits in Review\./);
+    await s.key("Enter");
+  };
+  await again();
+  await s.sees(text(s, ".banner"), /^Finalizing\./);
+  await s.js(`mock.jobWaits("Exhibition stands", ${JSON.stringify(NOTE)})`);
+  await s.sees(text(s, ".banner"), /^A new transcript is ready\./);
+  await sleep(100);
+  deepStrictEqual(await said(s)(), NOTE);
+  await s.click(".toast .x");
+  await edit(s, "Fine with me.", " Yes");
+  await again();
+  await s.sees(said(s), "The finished transcript is shown now");
+  await s.sees(text(s, ".banner"), null);
+  await sleep(100);
+  deepStrictEqual([await box(s)(), await said(s)()], ["Fine with me. Yes", "The finished transcript is shown now"]);
+  deepStrictEqual(await s.js(`document.querySelectorAll(".jobs .job").length`), 0);
+  await s.key("Ctrl+2");
+  await s.js(`document.querySelector(".line-edit textarea").focus()`);
+  await s.key("Enter");
+  await s.sees(cursor(s), "Tom: Fine with me. Yes");
+});
+
+check("Process again from the recorded files does not promise to keep the live transcript", async (s) => {
+  await s.js(`void (mock.audio = "wavs")`);
+  await open(s, "Exhibition stands");
+  await s.click(".echo-line .link", "Process again");
+  await s.sees(dialog(s), /becomes the one shown; the live one is deleted then, unless Settings, "Keep the live transcript", is on\. Names, merged/);
+});
+
+check("a transcript that is shown, but something else is left: only the note says so, open or not", async (s) => {
+  const note = "The final transcript is ready, but the audio could not be stored as playback.flac (disk full). It still plays.";
+  for (const title of ["Exhibition stands", "Supplier call"]) {
+    await open(s, "Exhibition stands");
+    await s.js(`mock.stopFailed("${title}")`);
+    await s.js(`mock.finished("${title}")`);
+    await s.js(`mock.job("${title}", false, ${JSON.stringify(note)})`);
+    await s.sees(said(s), title === "Exhibition stands" ? note : `"${title}": ${note}`);
+    // It waits for a user who was away, and nothing says that all is well.
+    await sleep(4_300);
+    deepStrictEqual(await said(s)(), title === "Exhibition stands" ? note : `"${title}": ${note}`);
+    await s.click(".toast .x");
+  }
+});
+
+check("an import that ends well with a transcript that waits is not called imported", async (s) => {
+  await s.js(`mock.jobWaits("Site visit")`);
+  await s.sees(said(s), `The transcript of "Site visit" is finished, but it could not be shown yet. Open the meeting to show it.`);
+});
+
 check("an import whose transcript could not be shown: no failure, no empty meeting", async (s) => {
   const error = `{ type: "error", job_id: "job", message: "The transcript is finished and kept, but it could not be shown (locked)." }`;
   await s.js(`mock.emit("job:error", { ...${error}, meeting_id: mock.id("Site visit") })`);
-  await s.sees(said(s), `"Site visit" is transcribed, but the transcript could not be shown yet`);
+  await s.sees(said(s), `The transcript of "Site visit" is finished, but it could not be shown yet. Open the meeting to show it.`);
   await s.click(".toast .link", "Open");
-  await s.sees(text(s, ".banner"), /^The transcript is finished\. .* Show the new transcript$/);
+  await s.sees(text(s, ".banner"), /^The transcript is finished\. .* Show the transcript$/);
   deepStrictEqual(await text(s, ".transcript-wrap")(), null);
-  await s.click(".banner .btn", "Show the new transcript");
+  await s.click(".banner .btn", "Show the transcript");
   await s.sees(cursor(s), "Alex: This is the new hall.");
   await s.sees(focus(s), "transcript");
 });
@@ -1009,6 +1262,22 @@ check("Review: a decision about an older list is not sent", async (s) => {
   await s.click("#review .btn", "Keep mine");
   await s.sees(said(s), /The transcript had changed, so nothing was done/);
   deepStrictEqual(await sent(s)(), []);
+});
+
+check("Review: read or decided too late for the user, who has left, it does nothing", async (s) => {
+  await slow(s, "review", 150);
+  await openReview(s, "Halvorsen");
+  await open(s, "Supplier call");
+  await openReview(s, "Halvorsen");
+  await s.click("#review .btn", "Discard");
+  await s.click("dialog .confirm");
+  await open(s, "Supplier call");
+  await fail(s, "review", "disk full");
+  await open(s, "Exhibition stands");
+  await open(s, "Supplier call");
+  await sleep(500);
+  // The browser had nothing to warn about, and only the open meeting complains.
+  deepStrictEqual((await said(s)()).match(/disk full/g)?.length ?? 0, 1);
 });
 
 check("Review: the second click of a double-click decides nothing", async (s) => {
@@ -1107,8 +1376,6 @@ check("Review: a name that waits", async (s) => {
 
 // ---- closing and moving --------------------------------------------------------------------------------
 
-/** Settings asks for much that has nothing to do with this. */
-const notOfInterest = (s: Screen) => s.js("void (mock.unknown.length = 0)");
 const answers = (s: Screen) => () => s.js<string[]>("mock.closing");
 
 check("closing with texts: Enter keeps them and saves the one on screen, and asked again there is one question", async (s) => {
@@ -1116,7 +1383,7 @@ check("closing with texts: Enter keeps them and saves the one on screen, and ask
   await edit(s, "I will send it", " Today");
   await open(s, "Exhibition stands");
   await edit(s, "Fine with me.", " Yes");
-  await s.click("[aria-label=Settings]");
+  await openSettings(s);
   await s.js(`mock.emit("app:closing")`);
   await s.sees(focus(s), "Cancel");
   await s.js(`mock.emit("app:closing")`);
@@ -1136,7 +1403,6 @@ check("closing with texts: Enter keeps them and saves the one on screen, and ask
   await s.sees(cursor(s), "Alex: I will send it tomorrow. Today");
   await s.js(`mock.emit("app:closing")`);
   await s.sees(async () => (await answers(s)()).at(-1), "close");
-  await notOfInterest(s);
 });
 
 check("closing while a text is on its way waits for it, and asks only if it is not saved", async (s) => {
@@ -1202,7 +1468,7 @@ check("Stop recording can still be asked after the question about closing took i
 check("while the data folder is moved nothing else can be done", async (s) => {
   await open(s, "Exhibition stands");
   await at(s, "Fine with me.");
-  await s.key("Ctrl+,");
+  await openSettings(s);
   await slow(s, "move_data_root", 800);
   await s.click("button", "Move…");
   await s.click("dialog .confirm");
@@ -1225,11 +1491,10 @@ check("while the data folder is moved nothing else can be done", async (s) => {
   await s.sees(count(s, "restart_app"), 1);
   await s.click("dialog .btn", "Restart now");
   await s.sees(count(s, "restart_app"), 2);
-  await notOfInterest(s);
 });
 
 check("a move that fails says why, and the user goes on where he was", async (s) => {
-  await s.click("[aria-label=Settings]");
+  await openSettings(s);
   await fail(s, "move_data_root", "D:/Meetings is not empty; choose an empty or new folder");
   await slow(s, "move_data_root", 300);
   await s.click("button", "Move…");
@@ -1237,13 +1502,12 @@ check("a move that fails says why, and the user goes on where he was", async (s)
   await s.sees(dialog(s), /^Moving the data folder/);
   await s.sees(said(s), /The data folder was not moved \(D:\/Meetings is not empty; choose an empty or new folder\)\. Nothing changed/);
   await s.sees(focus(s), "Move…");
-  await notOfInterest(s);
 });
 
 check("a text that is not saved: no move and no update, and both say which one it is", async (s) => {
   await open(s, "Exhibition stands");
   await edit(s, "Fine with me.", " Yes");
-  await s.click("[aria-label=Settings]");
+  await openSettings(s);
   const why = /The text you typed in "Exhibition stands" at 0:47 is not saved yet/;
   await s.click("button", "Check for updates");
   await s.sees(() => s.js(`[...document.querySelectorAll("button")].find((b) => b.textContent.includes("Install and restart"))?.disabled`), true);
@@ -1255,9 +1519,8 @@ check("a text that is not saved: no move and no update, and both say which one i
   await s.sees(focus(s), "box");
   await s.key("Enter");
   await s.sees(cursor(s), "Tom: Fine with me. Yes");
-  await s.click("[aria-label=Settings]");
+  await openSettings(s);
   await s.click("button", "Check for updates");
   await s.click("button", "Install and restart");
   await s.sees(count(s, "install_update"), 1);
-  await notOfInterest(s);
 });

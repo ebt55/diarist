@@ -38,7 +38,7 @@ export interface CorrectorHost {
   send: (at: ShownAt, change: Correction) => Promise<Corrected>;
   /** Reads the transcript again, and says so itself when that fails. */
   reload: () => Promise<void>;
-  /** Whether one of these lines cannot be changed now (it is in the edit box, a job is running). Says why. */
+  /** Whether one of these lines, or anything, cannot be changed now (it is in the edit box, a job is running). Says why. */
   mustWait: (...lines: Line[]) => boolean;
   /** The question before a join that skips lines or changes who said something. */
   askJoin: (join: JoinedLines) => Promise<boolean>;
@@ -144,7 +144,7 @@ export class Corrector {
 
   /** Takes back what the button named. Pressed again before the answer: what was done before that. */
   async undo(): Promise<boolean> {
-    const { shown, cursor, tell } = this.#host;
+    const { shown, cursor, mustWait, tell } = this.#host;
     const [asked, was] = [shown()?.undo, cursor()];
     const nothing = () => (tell(refusalText("nothing_to_undo", "undo"), "toast"), false);
     if (!asked?.label) return nothing();
@@ -154,6 +154,7 @@ export class Corrector {
         return tell(staleText("undo"), "toast"), false;
       }
       if (now.label === null) return nothing();
+      if (mustWait()) return false;
       if ((await this.#send({ type: "undo" }, was))?.answer !== "applied") return false;
       this.#undone = { from: asked.rev, to: shown()?.undo.rev ?? now.rev };
       return true;

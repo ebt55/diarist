@@ -22,7 +22,7 @@ import { REV, RUN, applied, line, lines, shown } from "./transcriptFixtures";
 
 /** A meeting view with a backend that answers when the test says so. */
 function view(start: Shown = shown(), queue = new Queue()) {
-  const state = { shown: start, drafts: [] as Drafts, cursor: 2 as number | null, isLeft: false };
+  const state = { shown: start, drafts: [] as Drafts, cursor: 2 as number | null, isLeft: false, isBusy: false };
   /** The questions before a join, and what the user says. */
   const asked: { next: string; answer: (yes: boolean) => void }[] = [];
   /** The same before a Restore that reaches into other lines. */
@@ -43,6 +43,7 @@ function view(start: Shown = shown(), queue = new Queue()) {
     show,
     isOnScreen: () => !state.isLeft,
     mustWait: (...lines) => {
+      if (state.isBusy) return told.push("toast: not ready yet"), true;
       const isIn = isEdited(state.drafts, ...lines.map((l) => l.id));
       if (isIn) told.push(`toast: ${editedText(0)}`);
       return isIn;
@@ -244,6 +245,18 @@ describe("given on what was on screen", () => {
     expect(await soon(split)).toBeNull();
     expect(v.told).toEqual([`toast: ${editedText(0)}`]);
   });
+});
+
+test("Undo waits while the meeting is not finished, and can be used after that", async () => {
+  const start = shown();
+  const v = view({ ...start, undo: { ...start.undo, label: "Undo edit" } });
+  v.state.isBusy = true;
+  expect(await soon(v.corrector.undo())).toBe(false);
+  expect([v.sent.length, v.told]).toEqual([0, ["toast: not ready yet"]]);
+  v.state.isBusy = false;
+  void v.corrector.undo();
+  await settle();
+  expect(v.sent).toHaveLength(1);
 });
 
 describe("Restore original text", () => {
@@ -709,7 +722,7 @@ describe("a text whose edit box is closed", () => {
     test(`${how}: it failed or was refused, and that is said where the user is`, async () => {
       for (const [answer, why] of [
         [(v: Awaited<ReturnType<typeof entered>>) => v.sent[0]!.fail("disk full"), " (disk full)."],
-        [(v) => v.sent[0]!.answer({ answer: "refused", why: "busy" }), ": the meeting is still being recorded or finalized."],
+        [(v) => v.sent[0]!.answer({ answer: "refused", why: "busy" }), ": the final transcript is not ready yet."],
       ] as [(v: Awaited<ReturnType<typeof entered>>) => void, string][]) {
         const v = await entered(how);
         answer(v);

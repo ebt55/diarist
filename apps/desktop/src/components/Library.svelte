@@ -500,11 +500,11 @@
             {#if m.audio_keep}<span class="pin" title="Audio pinned"><Icon name="pin" size={12} /></span>{/if}
             {@render unsaved(m.id)}
             {#if isMarked(m.id)}<span class="sr-only">Shift F10, then {OPEN_UNSAVED}, shows it</span>{/if}
-            {#if m.status !== "done"}
+            {#if live.unfinishedOf(m.id)}
+              <span class="chip status-recording">{UNFINISHED_CHIP}</span>
+            {:else if m.status !== "done"}
               <span class="chip status-{m.status}"
-                >{live.unfinishedOf(m.id)
-                  ? UNFINISHED_CHIP
-                  : m.status === "processing" && m.source === "live"
+                >{m.status === "processing" && m.source === "live"
                     ? "finalizing"
                     : m.status}</span
               >

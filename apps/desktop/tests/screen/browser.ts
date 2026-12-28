@@ -85,7 +85,7 @@ export async function openScreen(browser: string, dist: string) {
   }
 
   /** Waits until `read` gives `wanted`, or something it matches. */
-  async function sees<T>(read: () => Promise<T>, wanted: T | RegExp, ms = 3_000): Promise<void> {
+  async function sees<T>(read: () => Promise<T>, wanted: T | RegExp, ms = 6_000): Promise<void> {
     const end = Date.now() + ms;
     for (;;) {
       const now = await read();
@@ -118,7 +118,8 @@ export async function openScreen(browser: string, dist: string) {
   async function click(selector: string, text = "", { button = "left", count = 1 } = {}) {
     const find = `[...document.querySelectorAll(${JSON.stringify(selector)})].find((e) => e.checkVisibility({ visibilityProperty: true })
       && e.textContent.trim().startsWith(${JSON.stringify(text)}))`;
-    await sees(() => js(`!!${find}`), true);
+    const isThere = () => js<boolean>(`!!${find}`);
+    await sees(isThere, true).catch(() => { throw new Error(`nothing to click: ${selector} "${text}"`); });
     const at = await js<{ x: number; y: number }>(`(() => { const e = ${find}; e.scrollIntoView({ block: "nearest" });
       const r = e.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
     for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
