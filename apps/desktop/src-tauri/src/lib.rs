@@ -119,6 +119,7 @@ fn open_store(
     }
     let db = paths.db();
     let store = SqliteStore::open(&db)
+        .and_then(SqliteStore::writable)
         .map_err(|e| {
             log::error!("cannot open {}: {e}", db.display());
             SqliteStore::why_not_opened(&db, &e)
@@ -153,8 +154,13 @@ fn fatal(message: &str) -> ! {
         extern "system" {
             fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, kind: u32) -> i32;
         }
+        // Diarist has no window yet that could bring it to the front.
+        const MB_ICONERROR: u32 = 0x10;
+        const MB_SETFOREGROUND: u32 = 0x1_0000;
+        const MB_TOPMOST: u32 = 0x4_0000;
+        let kind = MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST;
         unsafe {
-            MessageBoxW(0, text.as_ptr(), title.as_ptr(), 0x10);
+            MessageBoxW(0, text.as_ptr(), title.as_ptr(), kind);
         }
     }
     std::process::exit(1);
@@ -165,7 +171,7 @@ pub fn run() {
     let autostart = std::env::args().any(|a| a == AUTOSTART_ARG);
     let paths = resolve_paths(demo).unwrap_or_else(|e| fatal(&e));
     if let Err(e) = std::fs::create_dir_all(paths.logs()) {
-        fatal(&format!("cannot create {}: {e}", paths.logs().display()));
+        fatal(&SqliteStore::why_not_reached(&paths.root, &e));
     }
     // First, so anything after this that crashes leaves a report.
     let crash_launch = crash::install(&paths);

@@ -3,19 +3,73 @@
 //! the file and its folder are looked at, too.
 
 use std::fs::OpenOptions;
+use std::io::ErrorKind;
 use std::path::Path;
 
-use super::{migration_backup_prefix, SqliteStore, StoreError, MIGRATIONS};
+use rusqlite::Connection;
+
+use super::{
+    migration_backup_prefix, sqlite_path, SqliteStore, StoreError, StoreResult, MIGRATIONS,
+};
 use crate::models::free_disk_bytes;
 
 const AS_THEY_WERE: &str = "Your recordings and transcripts are as they were.";
+/// `ERROR_SHARING_VIOLATION`.
+const HELD: Option<i32> = Some(32);
 
 impl SqliteStore {
-    /// Why [`SqliteStore::open`] failed for `db`, in the user's words.
+    /// The store, or an error if its database can only be read. SQLite opens such
+    /// a file all the same: to list and export that is enough, but not to record,
+    /// where each change would fail on its own.
+    pub fn writable(self) -> StoreResult<Self> {
+        let is_read_only = self.lock()?.is_readonly(rusqlite::MAIN_DB)?;
+        if is_read_only {
+            return Err(StoreError::Backend("the database is read-only".into()));
+        }
+        Ok(self)
+    }
+
+    /// Why nothing could be made in the data folder `root`, in the user's words.
+    pub fn why_not_reached(root: &Path, error: &std::io::Error) -> String {
+        let drive = root.ancestors().last().unwrap_or(root);
+        if error.kind() == ErrorKind::PermissionDenied {
+            let (what, then) = not_allowed("folder", root);
+            format!("{what} {AS_THEY_WERE}\n\n{then}")
+        } else if error.kind() == ErrorKind::NotFound || !drive.exists() {
+            format!(
+                "Diarist cannot reach its data folder {}. If it is on another drive, connect the \
+                 drive, then start Diarist again.",
+                root.display()
+            )
+        } else {
+            format!(
+                "Diarist cannot create its folders in {} ({error}).",
+                root.display()
+            )
+        }
+    }
+
+    /// Why [`SqliteStore::open`] failed for `db`, or [`SqliteStore::writable`],
+    /// in the user's words.
     pub fn why_not_opened(db: &Path, error: &StoreError) -> String {
         let folder = db.parent().unwrap_or(db);
         let why = error.to_string();
+        if ["not a database", "malformed"]
+            .iter()
+            .any(|s| why.contains(s))
+        {
+            return format!(
+                "The database {} is damaged. The recordings in {} have not been touched.\n\n{}",
+                db.display(),
+                folder.join("audio").display(),
+                damaged(db)
+            );
+        }
         let is_read_only = || std::fs::metadata(db).is_ok_and(|m| m.permissions().readonly());
+        // One that another program shares with nobody, or only to read.
+        let refused = OpenOptions::new().read(true).write(true).open(db).err();
+        let is_held = refused.as_ref().is_some_and(|e| e.raw_os_error() == HELD);
+        let is_denied = refused.is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
         let (what, then) = if why.contains("is newer than this build supports") {
             (
                 format!(
@@ -25,7 +79,7 @@ impl SqliteStore {
                 ),
                 newer(db),
             )
-        } else if error.is_locked() {
+        } else if error.is_locked() || is_held {
             (
                 format!("Another program is using the database {}.", db.display()),
                 "Close that program (a backup or sync program, for example, or Diarist's \
@@ -39,13 +93,9 @@ impl SqliteStore {
                     .into(),
             )
         } else if !takes_files(folder) {
-            (
-                format!("Diarist may not write to its folder {}.", folder.display()),
-                "Allow your Windows account to change this folder (Properties, Security), or \
-                 allow Diarist in Windows Security if it protects the folder, then start Diarist \
-                 again."
-                    .into(),
-            )
+            not_allowed("folder", folder)
+        } else if is_denied {
+            not_allowed("file", db)
         } else if why.contains("is full") || has_no_room(db, folder) {
             (
                 format!("The drive with the folder {} is full.", folder.display()),
@@ -63,6 +113,18 @@ impl SqliteStore {
         };
         format!("{what} {AS_THEY_WERE}\n\n{then}")
     }
+}
+
+/// What is wrong, and what to do, if Windows does not let Diarist write to `at`,
+/// its `what`.
+fn not_allowed(what: &str, at: &Path) -> (String, String) {
+    (
+        format!("Diarist may not write to its {what} {}.", at.display()),
+        format!(
+            "Allow your Windows account to change this {what} (Properties, Security), or allow \
+             Diarist in Windows Security if it protects the folder, then start Diarist again."
+        ),
+    )
 }
 
 /// Room for the copy, what the upgrade writes and the log.
@@ -86,17 +148,66 @@ fn takes_files(folder: &Path) -> bool {
 /// What to do with a database that a newer version has upgraded.
 fn newer(db: &Path) -> String {
     let again = "Install that version again: everything is there.";
-    // The copy the newer version made before it changed anything.
-    let copies = (1..=MIGRATIONS.len()).rev();
-    let mut copies = copies.map(|v| format!("{}{v}", migration_backup_prefix(db)));
-    let Some(copy) = copies.find(|name| db.with_file_name(name).is_file()) else {
-        return again.into();
+    match copies(db).next() {
+        None => again.into(),
+        Some(copy) => format!(
+            "{again}\n\nOr go back to what you had before. What you recorded or corrected since is \
+             missing then:\n{}",
+            replace(db, &copy)
+        ),
+    }
+}
+
+/// What to do with a database that cannot be read any more.
+fn damaged(db: &Path) -> String {
+    let is_whole = |copy: &String| {
+        let whole = |conn: Connection| {
+            conn.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))
+        };
+        let checked = Connection::open(sqlite_path(&db.with_file_name(copy))).and_then(whole);
+        checked.is_ok_and(|answer| answer == "ok")
     };
-    let name = db.file_name().unwrap_or_default().to_string_lossy();
+    // An upgrade can be the first to meet the damage, and its copy has it, too.
+    match copies(db).find(is_whole) {
+        Some(copy) => format!(
+            "Go back to the copy that Diarist made before an update. What you recorded or \
+             corrected since is missing then:\n{}",
+            replace(db, &copy)
+        ),
+        None => format!(
+            "There is no earlier copy beside it that can be read.\n{}\n2. If you have a backup of this folder, copy \
+             the files with these names from it.\n3. Start Diarist again. Without a backup its \
+             library is empty then, and you can import the recordings again.",
+            put_away(db)
+        ),
+    }
+}
+
+/// The copies beside `db` that this version can read, made before an upgrade
+/// changed anything, the newest first.
+fn copies(db: &Path) -> impl Iterator<Item = String> + '_ {
+    let copies = (1..=MIGRATIONS.len()).rev();
+    copies
+        .map(move |v| format!("{}{v}", migration_backup_prefix(db)))
+        .filter(move |name| db.with_file_name(name).is_file())
+}
+
+fn name(db: &Path) -> String {
+    db.file_name().unwrap_or_default().to_string_lossy().into()
+}
+
+/// The first step before another file can take the place of `db`.
+fn put_away(db: &Path) -> String {
+    let name = name(db);
+    format!("1. Move {name}, {name}-wal and {name}-shm, all that are there, to another folder.")
+}
+
+/// The steps that put `copy` in the place of `db`.
+fn replace(db: &Path, copy: &str) -> String {
     format!(
-        "{again}\n\nOr go back to what you had before. What you recorded or corrected since is \
-         missing then:\n1. Move {name}, {name}-wal and {name}-shm, all that are there, to another \
-         folder.\n2. Copy {copy} and name the copy {name}.\n3. Start Diarist again."
+        "{}\n2. Copy {copy} and name the copy {}.\n3. Start Diarist again.",
+        put_away(db),
+        name(db)
     )
 }
 
@@ -108,6 +219,7 @@ mod tests {
 
     use super::super::user_version;
     use super::*;
+    use crate::store::Store;
 
     /// A database of an earlier version, or of a later one.
     fn at_version(dir: &Path, version: usize) -> PathBuf {
@@ -124,10 +236,16 @@ mod tests {
         db
     }
 
+    /// Opens `db` as the app does.
+    fn why(db: &Path) -> Option<String> {
+        let opened = SqliteStore::open(db).and_then(SqliteStore::writable);
+        let error = opened.err()?;
+        Some(SqliteStore::why_not_opened(db, &error))
+    }
+
     /// What the user reads when `db` cannot be opened.
     fn refused(db: &Path) -> String {
-        let error = SqliteStore::open(db).err().expect("it opens");
-        let text = SqliteStore::why_not_opened(db, &error);
+        let text = why(db).expect("it opens");
         assert!(text.contains(AS_THEY_WERE), "{text}");
         assert!(text.contains(&db.parent().unwrap().display().to_string()));
         text
@@ -153,6 +271,30 @@ mod tests {
         SqliteStore::open(&db).unwrap();
     }
 
+    /// A backup, for example. SQLite only says that it cannot open such a file,
+    /// or opens it to read.
+    #[cfg(windows)]
+    #[test]
+    fn another_program_shares_the_database_with_nobody() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const TO_READ: u32 = 1;
+        let dir = tempfile::tempdir().unwrap();
+        for version in [5, MIGRATIONS.len()] {
+            let db = at_version(dir.path(), version);
+            for shared in [0, TO_READ] {
+                let mut options = OpenOptions::new();
+                let other = options.read(true).share_mode(shared).open(&db).unwrap();
+                has(
+                    &refused(&db),
+                    &["Another program is using", "Close that program"],
+                );
+                drop(other);
+            }
+            assert_eq!(why(&db), None);
+            std::fs::remove_file(&db).unwrap();
+        }
+    }
+
     #[test]
     fn the_database_is_read_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -164,15 +306,13 @@ mod tests {
                 std::fs::set_permissions(&db, p).unwrap();
             };
             set(true);
-            // An upgraded one may still open, and then it is not refused.
-            let text = SqliteStore::open(&db)
-                .err()
-                .map(|e| SqliteStore::why_not_opened(&db, &e));
+            let text = why(&db);
+            // The command line may read one that needs no upgrade.
+            let read = SqliteStore::open(&db).and_then(|store| store.list_meetings());
             set(false);
-            assert!(text.is_some() || version > 5);
-            if let Some(text) = text {
-                has(&text, &["is read-only", "clear Read-only", AS_THEY_WERE]);
-            }
+            let text = text.expect("it opens");
+            has(&text, &["is read-only", "clear Read-only", AS_THEY_WERE]);
+            assert_eq!(read.is_ok(), version == MIGRATIONS.len());
             std::fs::remove_file(&db).unwrap();
         }
     }
@@ -189,15 +329,63 @@ mod tests {
             assert!(done.status.success());
         };
         rule(&["/deny", "*S-1-1-0:(WD,AD)"]);
-        let error = SqliteStore::open(&db).err();
-        let text = error.map(|e| SqliteStore::why_not_opened(&db, &e));
+        let text = why(&db);
+        // Nor can the app make what it needs before it opens the database.
+        let made = std::fs::create_dir_all(dir.path().join("logs"));
         rule(&["/remove:d", "*S-1-1-0"]);
-        let text = text.expect("it opens");
+        let at_first = SqliteStore::why_not_reached(dir.path(), &made.unwrap_err());
+        assert_eq!(text.as_deref(), Some(at_first.as_str()));
         has(
-            &text,
+            &at_first,
             &["may not write to its folder", "Allow your Windows"],
         );
-        SqliteStore::open(&db).unwrap();
+        assert_eq!(why(&db), None);
+    }
+
+    /// The file alone can be forbidden, too.
+    #[cfg(windows)]
+    #[test]
+    fn the_database_may_not_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = at_version(dir.path(), MIGRATIONS.len());
+        let rule = |rule: &[&str]| {
+            let mut icacls = std::process::Command::new("icacls");
+            let done = icacls.arg(&db).args(rule).output().unwrap();
+            assert!(done.status.success());
+        };
+        rule(&["/deny", "*S-1-1-0:(WD,AD)"]);
+        let text = why(&db);
+        rule(&["/remove:d", "*S-1-1-0"]);
+        has(
+            &text.expect("it opens"),
+            &["may not write to its file", "Allow your Windows"],
+        );
+        assert_eq!(why(&db), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_drive_is_not_connected() {
+        let drives = ('D'..='Z').map(|c| PathBuf::from(format!("{c}:\\")));
+        let Some(drive) = drives.into_iter().find(|d| !d.exists()) else {
+            return;
+        };
+        let root = drive.join("Diarist");
+        let error = std::fs::create_dir_all(root.join("logs")).unwrap_err();
+        assert_eq!(
+            SqliteStore::why_not_reached(&root, &error),
+            format!(
+                "Diarist cannot reach its data folder {}. If it is on another drive, connect the \
+                 drive, then start Diarist again.",
+                root.display()
+            )
+        );
+        // Another cause is named.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("logs"), "a file has the name").unwrap();
+        let error = std::fs::create_dir_all(dir.path().join("logs")).unwrap_err();
+        let text = SqliteStore::why_not_reached(dir.path(), &error);
+        has(&text, &["cannot create", &error.to_string()]);
     }
 
     #[test]
@@ -241,11 +429,58 @@ mod tests {
         );
     }
 
+    /// Nothing says that all is as it was, and a restart does not help.
+    #[test]
+    fn the_database_is_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("diarist.db");
+        let copy = |version: usize| dir.path().join(format!("diarist.db.bak-{version}"));
+        // All of its first page is something else, or what follows the header.
+        let damage = |file: &Path, from: usize| {
+            let mut bytes = std::fs::read(file).unwrap();
+            bytes[from..4_096].fill(0x5a);
+            std::fs::write(file, bytes).unwrap();
+        };
+        let text = |copy: Option<&str>| {
+            let text = why(&db).expect("it opens");
+            let audio = dir.path().join("audio").display().to_string();
+            has(&text, &["is damaged", &audio, "have not been touched"]);
+            has(
+                &text,
+                &["Move diarist.db, diarist.db-wal and diarist.db-shm"],
+            );
+            for wrong in ["as they were", "Restart the PC", "Install that version"] {
+                assert!(!text.contains(wrong), "{text}");
+            }
+            if let Some(copy) = copy {
+                let step = format!("Copy {copy} and name the copy diarist.db");
+                has(&text, &[&step, "missing then"]);
+            }
+            text
+        };
+        for from in [0, 100] {
+            std::fs::rename(at_version(dir.path(), 3), copy(3)).unwrap();
+            std::fs::rename(at_version(dir.path(), 5), copy(5)).unwrap();
+            drop(SqliteStore::open(&db).unwrap());
+            damage(&db, from);
+            text(Some("diarist.db.bak-5"));
+            // Made of a database that was damaged already.
+            damage(&copy(5), from);
+            text(Some("diarist.db.bak-3"));
+            std::fs::remove_file(copy(3)).unwrap();
+            has(&text(None), &["no earlier copy", "Without a backup"]);
+            std::fs::remove_file(copy(5)).unwrap();
+            std::fs::remove_file(&db).unwrap();
+        }
+    }
+
     #[test]
     fn another_cause_is_named() {
         let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("diarist.db");
-        std::fs::write(&db, "this is not a database, and it is long enough to tell").unwrap();
-        has(&refused(&db), &["cannot be opened", "not a database"]);
+        let db = at_version(dir.path(), MIGRATIONS.len());
+        let error = StoreError::Backend("disk I/O error".into());
+        let text = SqliteStore::why_not_opened(&db, &error);
+        has(&text, &["cannot be opened (storage error: disk I/O error)"]);
+        has(&text, &["Restart the PC", AS_THEY_WERE]);
     }
 }
