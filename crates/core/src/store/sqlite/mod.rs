@@ -3450,7 +3450,8 @@ mod tests {
         assert_eq!(made, dir.path().join("diarist.db.bak-6"));
         let copy = Connection::open(&made).unwrap();
         assert_eq!(every_row(&copy), every_row(&conn));
-        assert!(bak.is_file());
+        // That is the one of the newest release now, so the older one goes.
+        assert!(!bak.exists());
     }
 
     /// A switch by compare begins with the write lock, so what it compares
