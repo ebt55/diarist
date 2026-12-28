@@ -39,7 +39,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::postpass::{finished_run, is_shown, live_run_is_spent, show_finished, NOT_SHOWN};
+use super::postpass::{finished_run, is_shown, live_run_is_spent, show_finished};
 use super::rerun::{
     discard_unfinished_post_passes, flac_holds, playback_flac, read_marker, NotHeld, RerunMarker,
     RERUN_MARKER,
@@ -52,6 +52,7 @@ use crate::audio::flac::part_path;
 use crate::audio::wav::repair_header;
 use crate::engine::Engine;
 use crate::error::Result;
+use crate::pipeline::NOT_SHOWN;
 use crate::punct::rebuild::descends_from;
 use crate::settings;
 use crate::store::{RunStore, StoreError};

@@ -35,14 +35,14 @@ pub struct PostPassView {
     pub title: String,
 }
 
-/// A recording whose Stop failed: its meeting is not finished yet
-/// ([`super::FailedStops`]).
+/// A meeting that is not finished yet: its Stop failed, its final transcript
+/// could not be stored, or recovery at launch failed ([`super::FailedStops`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
 #[ts(export)]
 pub struct UnfinishedView {
     pub meeting_id: MeetingId,
     pub title: String,
-    /// Why Stop, or the latest try at finishing it, failed.
+    /// Why it is not, or why the latest try at finishing it failed.
     pub error: String,
     /// It is being finished now.
     pub finishing: bool,
@@ -80,7 +80,7 @@ pub struct LiveStateView {
     /// Warnings of this recording, oldest first.
     pub warnings: Vec<WarningNote>,
     pub post_passes: Vec<PostPassView>,
-    /// Recordings whose Stop failed and that are not finished yet.
+    /// Meetings that are not finished yet and that nobody works on.
     pub unfinished: Vec<UnfinishedView>,
     /// The GPU queue holds new jobs while a recording runs
     /// (`JobQueue::is_paused`): queued imports show "waiting for the

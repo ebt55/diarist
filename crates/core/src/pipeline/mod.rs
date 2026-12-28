@@ -19,7 +19,7 @@ use crate::types::{JobId, MeetingStatus, RunKind, RunStatus, Source};
 
 mod import;
 
-pub(crate) use import::{complete, insist};
+pub(crate) use import::{complete, insist, NOT_SHOWN};
 pub use import::{import_file, ImportOptions, MIN_FREE_BYTES};
 
 /// What the user asked to import. Language, retention of intermediates and

@@ -308,7 +308,7 @@ impl LiveState {
             return Some("This meeting is still recording.");
         }
         if self.failed_stops.contains(meeting) {
-            return Some("This recording is not finished yet; open it and choose Finish now.");
+            return Some("This meeting is not finished yet; open it and choose Finish now.");
         }
         lock(&self.post_passes)
             .values()
@@ -1499,7 +1499,7 @@ fn recovery_engine(paths: &DataPaths, store: &dyn RunStore, language: &str) -> A
 fn recovered_text(r: &RecoveredMeeting) -> String {
     match r.action {
         RecoveryAction::PostPassQueued => format!(
-            "The recording was saved ({} s); the transcript is being finalized.",
+            "The recorded audio is saved ({} s); the transcript is being finalized.",
             r.mic_frames.max(r.loopback_frames) / 16_000
         ),
         RecoveryAction::Finished => match &r.note {
@@ -1850,7 +1850,7 @@ pub async fn finish_recording(app: AppHandle, meeting_id: MeetingId) -> CmdResul
     blocking(move || match finish_stopped(&app, meeting_id) {
         Attempt::Finished(Some(r)) => Ok(recovered_text(&r)),
         // The background was faster.
-        Attempt::Finished(None) | Attempt::Unknown => Ok("The recording is finished.".into()),
+        Attempt::Finished(None) | Attempt::Unknown => Ok("The meeting is finished.".into()),
         Attempt::Busy => Err("Diarist is finishing it right now".into()),
         Attempt::Failed(e) => Err(e),
     })
@@ -1942,7 +1942,7 @@ mod tests {
         let told = |last: &Attempt| retry_notice(false, "Standup", last);
         assert_eq!(
             told(&finished).unwrap(),
-            "\"Standup\": The recording was saved (61 s); the transcript is being finalized."
+            "\"Standup\": The recorded audio is saved (61 s); the transcript is being finalized."
         );
         let text = told(&failed).unwrap();
         assert!(text.starts_with("Diarist could not finish \"Standup\": locked."));

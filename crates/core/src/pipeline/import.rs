@@ -113,9 +113,9 @@ fn mtime_ms(path: &Path) -> Option<i64> {
 /// 5. On failure: `finish_run(failed)`, status `failed` (the meeting and
 ///    its playback track stay), `JobEvent::Error`. Once the transcript is
 ///    stored nothing is `failed` any more. A run that cannot be shown waits
-///    ([`RunStore::pending_run`]), and the import is done. If even that cannot
-///    be written the error is [`CoreError::NotShownYet`]. Either way the next
-///    start shows it ([`super::recover_interrupted_imports`]).
+///    ([`RunStore::pending_run`]), and the import is done, with a note. If even
+///    that cannot be written the error is [`CoreError::NotShownYet`]. Either
+///    way the next start shows it ([`super::recover_interrupted_imports`]).
 ///    On cancellation: the meeting is deleted (folder included) and
 ///    `JobEvent::Cancelled` is sent (with the meeting id only if the delete
 ///    failed and a `failed` row is left).
@@ -202,11 +202,11 @@ pub fn import_file(
         let _ = std::fs::remove_file(&wav);
     }
     match result {
-        Ok(()) => {
+        Ok(note) => {
             on_event(JobEvent::Done {
                 job_id,
                 meeting_id: meeting.id,
-                note: None,
+                note,
             });
             Ok(meeting.id)
         }
@@ -239,6 +239,7 @@ pub fn import_file(
     }
 }
 
+/// What the user should know although it went well, if there is something.
 #[allow(clippy::too_many_arguments)]
 fn run_import(
     store: &dyn RunStore,
@@ -255,7 +256,7 @@ fn run_import(
     wav: &Path,
     keep_wav: bool,
     run_out: &mut Option<RunId>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let job_id = req.job_id.clone();
     let cancelled = || cancel.is_cancelled();
     let progress = |stage: JobStage, done_ms: u64, total_ms: Option<u64>| {
@@ -453,11 +454,13 @@ fn run_import(
     let transcript = build_transcript(&words, &opts.segment);
     insist(|| store.insert_transcript(run.id, &transcript))?;
     let done = complete(store, meeting, run.id, Expect::Nothing);
+    let mut note = None;
     if let Ok(Completion::Pending(why) | Completion::Deleted(why)) = &done {
         log::warn!(
             "meeting {meeting}: run {} is finished and waits to be shown: {why:?}",
             run.id
         );
+        note = Some(NOT_SHOWN.to_owned());
     }
     // The next start knows a finished run by its status or by its words.
     let is_kept = done.is_ok() || !transcript.words.is_empty();
@@ -465,8 +468,13 @@ fn run_import(
     done.map_err(|e| match is_kept {
         true => CoreError::NotShownYet(e.to_string()),
         false => e.into(),
-    })
+    })?;
+    Ok(note)
 }
+
+/// For the user, when a finished transcription waits.
+pub(crate) const NOT_SHOWN: &str = "The new transcript is finished and kept, but it could not \
+     be shown yet. It will be there the next time Diarist starts.";
 
 /// [`RunStore::complete_run`] for a transcription that is stored.
 pub(crate) fn complete(
@@ -489,6 +497,8 @@ pub(crate) fn insist<T>(write: impl Fn() -> StoreResult<T>) -> StoreResult<T> {
             Err(e) if e.is_locked() => log::warn!("the transcript is not stored yet: {e}"),
             done => return done,
         }
+        // A try has the store to itself: let the others at it before the next.
+        std::thread::sleep(Duration::from_millis(20));
     }
     write()
 }
@@ -1194,7 +1204,10 @@ mod tests {
         .unwrap();
         drop(watched);
         let last = events.into_inner().unwrap().pop();
-        assert!(matches!(last, Some(JobEvent::Done { .. })), "{last:?}");
+        let Some(JobEvent::Done { note, .. }) = last else {
+            panic!("{last:?}")
+        };
+        assert!(note.unwrap().contains("could not be shown yet"));
         let status = || store.get_meeting(m).unwrap().meeting.status;
         assert_eq!(status(), MeetingStatus::Done);
         let run = store.pending_run(m).unwrap().expect("it waits");

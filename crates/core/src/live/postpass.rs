@@ -130,7 +130,7 @@ use crate::audio::gain_track::{self, GainTrack};
 use crate::engine::{DiarPreset, Engine, EngineEvent, EngineWord, ErrorCode, FileJob};
 use crate::error::{CoreError, Result};
 use crate::models::languages;
-use crate::pipeline::{complete, insist, CancelToken};
+use crate::pipeline::{complete, insist, CancelToken, NOT_SHOWN};
 use crate::punct::rebuild::{descends_from, is_copy, rebuild_transcript, source_run, texts_of};
 use crate::punct::{punctuate_loaded, PunctSource, RunLanguage};
 use crate::settings;
@@ -363,10 +363,6 @@ fn transcribe(
         languages,
     ))
 }
-
-/// For the user, when a finished transcription waits.
-pub(super) const NOT_SHOWN: &str = "The new transcript is finished and kept, but it could not \
-     be shown yet. It will be there the next time Diarist starts.";
 
 /// Whether `run` is a transcription a post-pass finished: it is done or, if
 /// not even that could be written, has its words, which are stored all at once.

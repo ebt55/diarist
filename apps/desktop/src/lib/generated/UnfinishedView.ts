@@ -2,12 +2,12 @@
 import type { MeetingId } from "./MeetingId";
 
 /**
- * A recording whose Stop failed: its meeting is not finished yet
- * ([`super::FailedStops`]).
+ * A meeting that is not finished yet: its Stop failed, its final transcript
+ * could not be stored, or recovery at launch failed ([`super::FailedStops`]).
  */
 export type UnfinishedView = { meeting_id: MeetingId, title: string, 
 /**
- * Why Stop, or the latest try at finishing it, failed.
+ * Why it is not, or why the latest try at finishing it failed.
  */
 error: string, 
 /**
