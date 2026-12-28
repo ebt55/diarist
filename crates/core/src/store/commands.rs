@@ -1778,12 +1778,15 @@ pub(super) fn review(b: &mut dyn CorrectionBackend, meeting: MeetingId) -> Store
         next_id: people.next_id,
     };
     // Asking what a decision closes takes long, and it is nothing if no split
-    // or join waits.
-    let waits = |r: &Row| {
-        let state = view.states.get(&r.id).map(|s| s.state);
-        state == Some(EditState::Unplaced) && matches!(r.change, Change::Split(_) | Change::Join(_))
+    // or join waits and no move is of typed words only.
+    let may_go = |r: &Row| match r.change {
+        Change::Text(_) => false,
+        Change::Move(_) => r.closed.is_none() && r.moves_typed_only(),
+        Change::Split(_) | Change::Join(_) => {
+            view.states.get(&r.id).map(|s| s.state) == Some(EditState::Unplaced)
+        }
     };
-    let asks = shown.rows.values().any(waits);
+    let asks = shown.rows.values().any(may_go);
     let rows = screen.review().into_iter();
     let rows = rows.filter_map(|id| shown.rows.get(&id));
     list.items = rows
@@ -1897,7 +1900,7 @@ fn line_with(view: &View, r: &Row, place: &Place) -> Option<usize> {
     })
 }
 
-/// The splits and joins that a decision against the words of `r` closes too.
+/// The other corrections that a decision against the words of `r` closes too.
 fn closed_with(screen: &Screen, shown: &Loaded, r: &Row) -> Vec<EditKind> {
     if !matches!(r.change, Change::Text(_)) {
         return Vec::new();
@@ -1911,11 +1914,11 @@ fn closed_with(screen: &Screen, shown: &Loaded, r: &Row) -> Vec<EditKind> {
     };
     let closed = decided.map_or(Vec::new(), |e| e.closed);
     let closed = closed.iter().filter_map(|(id, _)| shown.rows.get(id));
-    let cuts = closed.map(|r| (r.action, action_kind(&shown.rows, r)));
-    let cuts: BTreeMap<RowId, EditKind> = cuts
-        .filter(|(_, kind)| matches!(kind, EditKind::Split | EditKind::Join))
+    let others = closed.filter(|r| !matches!(r.change, Change::Text(_)));
+    let others: BTreeMap<RowId, EditKind> = others
+        .map(|r| (r.action, action_kind(&shown.rows, r)))
         .collect();
-    cuts.into_values().collect()
+    others.into_values().collect()
 }
 
 // ---- names, colours, merges --------------------------------------------------------------

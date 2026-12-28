@@ -604,11 +604,11 @@ impl<'a> Screen<'a> {
         let active = |id: &RowId| self.rows.get(id).is_some_and(|r| r.closed.is_none());
         rows.retain(active);
         let goes = |r: &&Row| {
-            let (Change::Move(m), Place::Move(made)) = (&r.change, &r.made) else {
+            let Change::Move(m) = &r.change else {
                 return false;
             };
             let mut typed = m.typed.iter().filter_map(|n| n.row());
-            made.lo == made.hi
+            r.moves_typed_only()
                 && typed.clone().any(|id| rows.contains(&id))
                 && typed.all(|id| rows.contains(&id) || !active(&id))
         };

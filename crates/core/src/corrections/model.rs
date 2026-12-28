@@ -286,6 +286,11 @@ impl Row {
         }
     }
 
+    /// A move that took no word of the model along.
+    pub(crate) fn moves_typed_only(&self) -> bool {
+        matches!((&self.change, &self.made), (Change::Move(_), Place::Move(p)) if p.lo == p.hi)
+    }
+
     pub(super) fn order(&self) -> (i64, RowId, u32) {
         (self.rev, self.action, self.seq)
     }

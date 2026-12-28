@@ -2195,6 +2195,95 @@ fn review_says_what_a_decision_closes_with_it() {
     });
 }
 
+/// What Review lists, and what the decision against each closes with it.
+fn closes(d: &Desk) -> Vec<(EditKind, Vec<EditKind>)> {
+    let items = d.review().into_iter();
+    items.map(|i| (i.kind, i.closes)).collect()
+}
+
+#[test]
+fn review_names_the_moves_a_discard_closes() {
+    use EditKind::{Reassign, Split, Text};
+    let discard = |d: &mut Desk| {
+        let edit = d.review()[0].edit;
+        d.apply(Correction::Discard { edit });
+        closes(d)
+    };
+    let to = |d: &Desk, label: &str| MoveTarget::Speaker(d.speaker(label));
+    // The split stands behind a word of the model, so it waits by itself.
+    both(|mut d| {
+        d.apply(d.edit("hotel", "hotel india juliet kilo so there"));
+        d.apply(d.split("so", None));
+        d.apply(d.give("so", to(&d, "spk_0")));
+        d.hear(&NOTHING_LIKE_IT);
+        let listed = [(Text, vec![Reassign]), (Split, vec![]), (Reassign, vec![])];
+        assert_eq!(closes(&d), listed);
+        assert_eq!(discard(&mut d), [(Split, vec![])]);
+    });
+    both(|mut d| {
+        d.apply(d.edit("hotel", "hotel india juliet kilo so there"));
+        d.apply(d.split("so", None));
+        d.apply(d.give("so", to(&d, "spk_0")));
+        d.apply(d.give("so", to(&d, "me")));
+        d.hear(&NOTHING_LIKE_IT);
+        assert_eq!(closes(&d)[0], (Text, vec![Reassign, Reassign]));
+        assert_eq!(discard(&mut d), [(Split, vec![])]);
+    });
+    both(|mut d| {
+        d.apply(d.edit("juliet", "hotel india oh so there"));
+        d.apply(d.split("so", None));
+        d.apply(d.give("so", to(&d, "spk_0")));
+        d.hear(&NOTHING_LIKE_IT);
+        assert_eq!(closes(&d)[0], (Text, vec![Split, Reassign]));
+        assert_eq!(discard(&mut d), []);
+    });
+    // One command is one correction.
+    both(|mut d| {
+        d.apply(d.edit("juliet", "hotel india oh so there"));
+        d.apply(d.split("so", Some(to(&d, "spk_0"))));
+        d.hear(&NOTHING_LIKE_IT);
+        assert_eq!(closes(&d), [(Text, vec![Split]), (Split, vec![])]);
+        assert_eq!(discard(&mut d), []);
+    });
+}
+
+/// The move is on screen and not in Review, and nothing waits: only this says
+/// that it goes.
+#[test]
+fn review_names_the_move_that_goes_with_the_words_of_the_model() {
+    both(|mut d| {
+        let to = MoveTarget::Speaker(d.speaker("spk_0"));
+        d.apply(d.edit("juliet", "hotel india oh so there"));
+        d.apply(d.split("so", None));
+        d.apply(d.give("so", to));
+        let mut said = SAID;
+        said[2].3 = "hotel india julia kilo";
+        d.hear(&said);
+        let item = &d.review()[0];
+        assert_eq!(item.state, EditState::Check);
+        assert_eq!(closes(&d), [(EditKind::Text, vec![EditKind::Reassign])]);
+        let lines = ["Speaker 2: hotel india oh", "Speaker 1: so there"];
+        assert_eq!(d.texts()[2..4], lines);
+        let edit = item.edit;
+        assert_eq!(d.apply(Correction::UseModel { edit }).review, 0);
+        assert_eq!(d.texts()[2], "Speaker 2: hotel india julia kilo");
+    });
+}
+
+/// Of a move with a word of the model nothing goes, and nothing is said.
+#[test]
+fn review_names_no_move_that_stays() {
+    both(|mut d| {
+        let to = MoveTarget::Speaker(d.speaker("spk_0"));
+        d.apply(d.edit("juliet", "hotel india so kilo"));
+        d.apply(d.split("so", Some(to)));
+        let mut said = SAID;
+        said[2].3 = "hotel india julia kilo";
+        d.hear(&said);
+        assert_eq!(closes(&d), [(EditKind::Text, vec![])]);
+    });
+}
+
 /// Nothing brings its words back, so it would stay in Review for good.
 #[test]
 fn a_move_of_typed_words_only_goes_with_them() {
