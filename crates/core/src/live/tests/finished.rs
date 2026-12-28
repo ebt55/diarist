@@ -10,6 +10,7 @@ use std::sync::atomic::AtomicUsize;
 use rusqlite::params;
 
 use super::*;
+use crate::audio::flac::{check_copies, decode_i16, encode_stereo, part_path};
 use crate::audio::wav::WavSink;
 use crate::punct::{Mark, PunctSource};
 use crate::store::watched::Watched;
@@ -363,6 +364,42 @@ impl Meet {
         let flac = tracks.iter().any(|t| t.channel == TrackChannel::Playback)
             && self.folder.join("playback.flac").is_file();
         assert!(flac || wavs == [true; 2], "{about}: {tracks:?} {wavs:?}");
+    }
+
+    /// The two channels as they were recorded, in turn.
+    fn recorded() -> Vec<i16> {
+        let n = SECONDS as i32 * 16_000;
+        let frame = |n: i32| [(n * 7 % 997) as i16, (n * 11 % 997) as i16];
+        (0..n).flat_map(frame).collect()
+    }
+
+    /// All of the recording is on the disk, as the FLAC or as both WAVs.
+    fn audio_is_whole(&self, about: &str) {
+        let recorded = Self::recorded();
+        let is_flac = decode_i16(&self.folder.join("playback.flac"))
+            .is_ok_and(|(pcm, channels)| channels == 2 && pcm == recorded);
+        let are_wavs = ["mic.wav", "loopback.wav"]
+            .into_iter()
+            .enumerate()
+            .all(|(c, f)| {
+                let wav = hound::WavReader::open(self.folder.join(f));
+                wav.is_ok_and(|mut wav| {
+                    let pcm = wav.samples::<i16>().map_while(|s| s.ok());
+                    pcm.eq(recorded.iter().skip(c).step_by(2).copied())
+                })
+            });
+        assert!(is_flac || are_wavs, "{about}: the audio is gone");
+    }
+
+    /// The names in the folder of its audio.
+    fn files(&self) -> Vec<String> {
+        let files = std::fs::read_dir(&self.folder).unwrap();
+        let name = |f: std::io::Result<std::fs::DirEntry>| f.unwrap().file_name();
+        let mut names: Vec<String> = files
+            .map(|f| name(f).to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
     }
 
     /// All is done, and nothing is left for another start.
@@ -1220,3 +1257,313 @@ fn a_wav_in_use_at_the_start_is_not_taken_for_gone() {
 }
 
 // ---- the power goes ------------------------------------------------------------------
+
+/// The clocks of the two channels, not quite right as they never are.
+fn drifting(m: &Meet) {
+    let mut anchors = Vec::new();
+    for (channel, ppm) in [(Channel::Mic, 180), (Channel::Loopback, -90)] {
+        anchors.extend((0..=SECONDS as i64).map(|s| ClockAnchor {
+            meeting_id: m.m,
+            channel,
+            sample_index: s * 16_000,
+            qpc_100ns: 5_000 + s * (10_000_000 + 10 * ppm),
+        }));
+    }
+    m.db.add_clock_anchors(&anchors).unwrap();
+}
+
+fn said(m: &Meet) -> Vec<(i64, i64, String)> {
+    let words = m.db.get_words(m.m, i64::MIN, i64::MAX).unwrap();
+    let word = |w: crate::types::Word| (w.start_ms, w.end_ms, w.text);
+    words.into_iter().map(word).collect()
+}
+
+/// A commit is on the disk only some seconds later, so after a power cut the
+/// database can be older than the files.
+#[test]
+fn a_database_older_than_its_files_costs_no_audio() {
+    let mut first: Option<Vec<(i64, i64, String)>> = None;
+    for write in [
+        "create_run",
+        "insert_transcript",
+        "complete_run",
+        "add_audio_track",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, old) = (dir.path().join("diarist.db"), dir.path().join("old.db"));
+        let db: Shared = Arc::new(SqliteStore::open(&path).unwrap());
+        let m = meet(&db);
+        drifting(&m);
+        let log = |db: &Path| PathBuf::from(format!("{}-wal", db.display()));
+        let copied = AtomicBool::new(false);
+        let to = old.clone();
+        let store = watched(&db, move |name| {
+            if name == write && !copied.swap(true, Ordering::SeqCst) {
+                std::fs::copy(&path, &to).unwrap();
+                std::fs::copy(log(&path), log(&to)).unwrap();
+            }
+            Ok(())
+        });
+        m.post_pass(store, true).unwrap();
+        m.is_final("before the power cut");
+        let before = said(&m);
+
+        let after: Shared = Arc::new(SqliteStore::open(&old).unwrap());
+        let m = Meet { db: after, ..m };
+        m.start();
+        assert!(m.db.get_run(m.shown()).unwrap().kind == RunKind::PostPass);
+        m.is_final(write);
+        m.audio_is_whole(write);
+        assert_eq!(m.files(), ["playback.flac"], "{write}");
+        // Not one word is a millisecond off.
+        assert_eq!(said(&m), before, "{write}");
+        assert_eq!(first.get_or_insert(before), &said(&m));
+        let was_stored = ["complete_run", "add_audio_track"].contains(&write);
+        assert_eq!(m.says.jobs(), if was_stored { 2 } else { 4 }, "{write}");
+    }
+}
+
+/// [`meet`] after a power cut: the FLAC is the recording, and the database
+/// knows nothing of it.
+fn meet_with_unknown_flac(db: &Shared, status: MeetingStatus) -> Meet {
+    let m = meet(db);
+    let [mic, lb] = ["mic.wav", "loopback.wav"].map(|f| m.folder.join(f));
+    encode_stereo(&mic, &lb, &m.folder.join("playback.flac")).unwrap();
+    db.set_meeting_status(m.m, status).unwrap();
+    m
+}
+
+#[test]
+fn the_wavs_come_back_from_an_unknown_flac_wherever_it_is_interrupted() {
+    let wavs = ["mic.wav", "loopback.wav"];
+    // What the starts before this one left beside the FLAC.
+    let left: [(&str, &[(&str, usize)]); 7] = [
+        ("nothing", &[]),
+        (
+            "half of both",
+            &[("mic.wav.part.part", 2), ("loopback.wav.part.part", 2)],
+        ),
+        (
+            "one is whole",
+            &[("mic.wav.part", 1), ("loopback.wav.part.part", 1)],
+        ),
+        (
+            "both are whole",
+            &[("mic.wav.part", 1), ("loopback.wav.part", 1)],
+        ),
+        (
+            "one has its name",
+            &[("mic.wav", 1), ("loopback.wav.part", 1)],
+        ),
+        ("only the other is there", &[("loopback.wav", 1)]),
+        (
+            "the encoder is at work",
+            &[
+                ("mic.wav", 1),
+                ("loopback.wav", 1),
+                ("playback.flac.part", 2),
+            ],
+        ),
+    ];
+    both(|db| {
+        for status in [MeetingStatus::Recording, MeetingStatus::Processing] {
+            for (about, left) in left {
+                let m = meet_with_unknown_flac(&db, status);
+                let bytes = wavs.map(|f| std::fs::read(m.folder.join(f)).unwrap());
+                for f in wavs {
+                    std::fs::remove_file(m.folder.join(f)).unwrap();
+                }
+                for (file, part) in left {
+                    let bytes = &bytes[usize::from(file.starts_with("loopback"))];
+                    let bytes = &bytes[..bytes.len() / part];
+                    std::fs::write(m.folder.join(file), bytes).unwrap();
+                }
+                assert_eq!(
+                    m.start()[0].action,
+                    RecoveryAction::PostPassQueued,
+                    "{about}"
+                );
+                m.is_final(about);
+                m.audio_is_whole(about);
+                assert_eq!(m.files(), ["playback.flac"], "{about}");
+                let run = db.get_run(m.shown()).unwrap();
+                assert_eq!(run.kind, RunKind::PostPass, "{about}");
+            }
+        }
+    });
+}
+
+#[test]
+fn at_no_write_is_the_audio_neither_a_whole_flac_nor_both_wavs() {
+    both(|db| {
+        for nth in 0.. {
+            let m = meet_with_unknown_flac(&db, MeetingStatus::Processing);
+            for f in ["mic.wav", "loopback.wav"] {
+                std::fs::remove_file(m.folder.join(f)).unwrap();
+            }
+            let faults = Faults::new(nth, true);
+            let m = Arc::new(m);
+            // Looked at before every read and every write, if a file changed,
+            // and then the program dies at one of them.
+            let (weak, on) = (Arc::downgrade(&m), faults.on(&db));
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let look = move |name| {
+                if let Some(m) = weak.upgrade() {
+                    let file = |f: String| {
+                        let data = std::fs::metadata(m.folder.join(&f)).unwrap();
+                        (f, data.len(), data.modified().unwrap())
+                    };
+                    let now: Vec<_> = m.files().into_iter().map(file).collect();
+                    let mut seen = seen.lock().unwrap();
+                    if *seen != now {
+                        m.audio_is_whole(name);
+                        *seen = now;
+                    }
+                }
+                Ok(())
+            };
+            let store: Shared =
+                Arc::new(Watched::reads(forever(&watched(&on, look.clone())), look));
+            for r in recover(&m.ctx(store)).unwrap_or_default() {
+                if let Some(handle) = r.post_pass {
+                    let _ = handle.wait(Duration::from_secs(60)).unwrap();
+                }
+            }
+            let writes = faults.writes();
+            let about = format!("{nth} {writes:?}");
+            m.audio_is_whole(&about);
+            if writes.len() > nth {
+                db.set_meeting_status(m.m, MeetingStatus::Processing)
+                    .unwrap();
+                m.start();
+            }
+            m.is_final(&about);
+            m.audio_is_whole(&about);
+            assert_eq!(m.files(), ["playback.flac"], "{about}");
+            if writes.len() <= nth {
+                assert!(nth >= 8, "{about}");
+                break;
+            }
+        }
+    });
+}
+
+#[test]
+fn a_flac_is_only_replaced_by_a_whole_one() {
+    both(|db| {
+        let m = meet_with_unknown_flac(&db, MeetingStatus::Processing);
+        let flac = m.folder.join("playback.flac");
+        let before = std::fs::read(&flac).unwrap();
+        // Nothing can be written beside it.
+        let blocked = part_path(&flac);
+        std::fs::create_dir(&blocked).unwrap();
+        m.start();
+        assert_eq!(std::fs::read(&flac).unwrap(), before);
+        m.nothing_is_lost("not encoded");
+        assert!(m.folder.join("mic.wav").is_file());
+        std::fs::remove_dir(&blocked).unwrap();
+        m.start();
+        m.is_final("encoded");
+        m.audio_is_whole("encoded");
+    });
+}
+
+#[test]
+fn a_flac_that_is_not_whole_or_not_ours_is_left_alone() {
+    both(|db| {
+        for (about, status) in [
+            ("cut short", MeetingStatus::Processing),
+            ("damaged", MeetingStatus::Processing),
+            ("another one", MeetingStatus::Processing),
+            ("the meeting is done", MeetingStatus::Done),
+        ] {
+            let m = meet_with_unknown_flac(&db, status);
+            let flac = m.folder.join("playback.flac");
+            let mut bytes = std::fs::read(&flac).unwrap();
+            let half = bytes.len() / 2;
+            match about {
+                "cut short" => bytes.truncate(half),
+                "damaged" => bytes[half] ^= 1,
+                _ => {}
+            }
+            std::fs::write(&flac, &bytes).unwrap();
+            let mic = m.folder.join("mic.wav");
+            if about == "another one" {
+                // Of what is left of the recording it is no copy.
+                let mut w = WavSink::create(&mic).unwrap();
+                w.write(&[5; 16_000]).unwrap();
+                w.finalize().unwrap();
+            } else {
+                std::fs::remove_file(&mic).unwrap();
+            }
+            std::fs::remove_file(m.folder.join("loopback.wav")).unwrap();
+            let files = m.files();
+            let done = m.start();
+            if status == MeetingStatus::Done {
+                assert!(done.is_empty(), "{about}");
+            } else {
+                assert_eq!(done[0].action, RecoveryAction::PromotedLive, "{about}");
+            }
+            assert_eq!((m.files(), m.shown()), (files, m.live), "{about}");
+            assert_eq!(std::fs::read(&flac).unwrap(), bytes, "{about}");
+        }
+    });
+}
+
+/// The WAVs go once the database is on the disk with what replaces them.
+#[test]
+fn the_wavs_stay_until_a_power_cut_costs_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, alone) = (dir.path().join("diarist.db"), dir.path().join("alone.db"));
+    let db: Shared = Arc::new(SqliteStore::open(&path).unwrap());
+    let m = meet(&db);
+    let (wav, copied) = (m.folder.join("mic.wav"), Arc::new(AtomicBool::new(false)));
+    let (is_copied, from, to) = (Arc::clone(&copied), path.clone(), alone.clone());
+    let store = watched(&db, move |write| {
+        if write == "flush" {
+            assert!(wav.is_file());
+        }
+        if !wav.is_file() && !is_copied.swap(true, Ordering::SeqCst) {
+            // Its log may not have reached the disk.
+            std::fs::copy(&from, &to).unwrap();
+        }
+        Ok(())
+    });
+    m.post_pass(store, true).unwrap();
+    m.is_final("post-pass");
+    assert!(copied.load(Ordering::SeqCst));
+    let after: Shared = Arc::new(SqliteStore::open(&alone).unwrap());
+    let m = Meet { db: after, ..m };
+    m.nothing_is_lost("after the power cut");
+    assert_eq!(m.db.get_run(m.shown()).unwrap().kind, RunKind::PostPass);
+}
+
+/// Another program that reads keeps a part of the database in its log.
+#[test]
+fn the_wavs_stay_while_another_program_reads_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("diarist.db");
+    let db: Shared = Arc::new(SqliteStore::open(&path).unwrap());
+    let m = meet(&db);
+    let other = rusqlite::Connection::open(&path).unwrap();
+    let read = || other.query_row("SELECT count(*) FROM meetings", [], |r| r.get::<_, i64>(0));
+    other.execute_batch("BEGIN").unwrap();
+    read().unwrap();
+    let begun = Instant::now();
+    let report = m.post_pass(Arc::clone(&db), true).unwrap();
+    // Nobody waits for it, and the user has nothing to do.
+    assert!(begun.elapsed() < Duration::from_secs(5));
+    assert_eq!((m.note(), m.status()), (None, MeetingStatus::Done));
+    assert_eq!(m.shown(), report.current_run);
+    m.nothing_is_lost("while it reads");
+    let wavs = ["mic.wav", "loopback.wav"].map(|f| m.folder.join(f));
+    check_copies(&m.folder.join("playback.flac"), wavs.each_ref().map(Some)).unwrap();
+    // At this start it still does.
+    m.start();
+    assert!(wavs.iter().all(|w| w.is_file()));
+    assert_eq!(m.status(), MeetingStatus::Done);
+    other.execute_batch("ROLLBACK").unwrap();
+    m.start();
+    m.is_final("afterwards");
+    assert_eq!(m.says.jobs(), 2);
+}

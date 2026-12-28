@@ -1334,6 +1334,10 @@ impl RunStore for MemoryStore {
             .collect())
     }
 
+    fn flush(&self) -> StoreResult<()> {
+        Ok(())
+    }
+
     fn meeting_id_by_uid(&self, uid: &str) -> StoreResult<Option<MeetingId>> {
         Ok(self
             .lock()?

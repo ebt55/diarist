@@ -616,6 +616,12 @@ pub trait RunStore: Store {
     /// Anchors of one channel by sample index.
     fn clock_anchors(&self, meeting: MeetingId, channel: Channel) -> StoreResult<Vec<ClockAnchor>>;
 
+    /// From now on everything written so far survives a power cut, which a
+    /// write alone does not promise. Whoever deletes a file because of what the
+    /// database has instead asks for it first. This waits for nobody: it is an
+    /// error while another program that reads keeps a part from the disk.
+    fn flush(&self) -> StoreResult<()>;
+
     /// Looks a meeting up by its ULID.
     fn meeting_id_by_uid(&self, uid: &str) -> StoreResult<Option<MeetingId>>;
 

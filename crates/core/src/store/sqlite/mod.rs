@@ -525,6 +525,20 @@ impl RunStore for SqliteStore {
         Ok(rows)
     }
 
+    /// With `synchronous = NORMAL` a commit stays in the log, which reaches the
+    /// disk at a checkpoint. A passive one waits for nobody.
+    fn flush(&self) -> StoreResult<()> {
+        let row = |r: &Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?));
+        let (busy, log, written): (i64, i64, i64) =
+            self.lock()?
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], row)?;
+        if busy != 0 || log != written {
+            let why = "another program is reading the database";
+            return Err(StoreError::Backend(why.into()));
+        }
+        Ok(())
+    }
+
     fn meeting_id_by_uid(&self, uid: &str) -> StoreResult<Option<MeetingId>> {
         Ok(self
             .lock()?

@@ -125,7 +125,7 @@ use crate::audio::echo::{
     score_sources, ClockPair, EchoMode, EchoProfile, GateBand, GatePad, PcmSource, WavSamples,
     WordScore, ACTIVE_DBFS,
 };
-use crate::audio::flac::encode_stereo;
+use crate::audio::flac::{encode_stereo, part_path, sync_dir};
 use crate::audio::gain_track::{self, GainTrack};
 use crate::engine::{DiarPreset, Engine, EngineEvent, EngineWord, ErrorCode, FileJob};
 use crate::error::{CoreError, Result};
@@ -1768,7 +1768,18 @@ pub fn run_post_pass(
 /// whose file is gone. Gives its frames and bytes.
 fn encode_track(store: &dyn RunStore, job: &PostPassJob) -> Result<(u64, u64)> {
     let flac = job.flac();
-    let info = encode_stereo(&job.mic_wav(), &job.loopback_wav(), &flac)?;
+    // Under another name until it is whole: a FLAC that is there already may
+    // be the one the WAVs came from.
+    let part = part_path(&flac);
+    let info = encode_stereo(&job.mic_wav(), &job.loopback_wav(), &part)
+        .and_then(|info| {
+            std::fs::rename(&part, &flac)?;
+            Ok(info)
+        })
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&part);
+        })?;
+    sync_dir(flac.parent());
     for t in store.list_audio_tracks(job.meeting)? {
         if t.channel == TrackChannel::Playback {
             store.delete_audio_track(t.id)?;
@@ -1796,6 +1807,10 @@ fn encode_track(store: &dyn RunStore, job: &PostPassJob) -> Result<(u64, u64)> {
 /// The playback track: stereo FLAC, then the WAVs (`frames` long) go. Gives its
 /// frames and bytes. When it fails the WAVs are as they were.
 ///
+/// They go only once the database is on the disk with the transcript and the
+/// FLAC's row ([`RunStore::flush`]). When that cannot be had now they stay
+/// beside the FLAC, and the next start deletes them.
+///
 /// A registered `playback.flac` is the meeting's audio and is never encoded
 /// again (plan 16 section 12.5 J, review B4): a post-pass interrupted after
 /// registering it had encoded it from these same WAVs, which then go only once
@@ -1815,14 +1830,16 @@ fn store_audio(store: &dyn RunStore, job: &PostPassJob, frames: u64) -> Result<(
         })?;
         (frames, std::fs::metadata(&flac)?.len())
     } else {
-        encode_track(store, job).inspect_err(|_| {
-            // Half a file, or one that nothing knows of: it would only take room.
-            let _ = std::fs::remove_file(&flac);
-        })?
+        encode_track(store, job)?
     };
     delete_wav_rows(store, job.meeting)?;
-    let _ = std::fs::remove_file(&mic);
-    let _ = std::fs::remove_file(&lb);
+    match store.flush() {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&mic);
+            let _ = std::fs::remove_file(&lb);
+        }
+        Err(e) => log::warn!("post-pass meeting {}: the WAVs stay ({e})", job.meeting),
+    }
     Ok(stored)
 }
 

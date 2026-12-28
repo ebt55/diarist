@@ -22,6 +22,10 @@
 //!   `mic-aec.wav` go; a transcription that has its words is shown, one that
 //!   was cut short goes, and no other run; the marker goes last; the meeting
 //!   is `done` (`failed` without a current run).
+//! - A meeting left in either state whose WAVs are gone and whose
+//!   `playback.flac` the database does not know gets both WAVs back from it
+//!   first, if it is whole: after a power cut the database can be older than
+//!   the files.
 //! - `done` and `failed` meetings with something left ([`needs_recovery`]):
 //!   such files beside the FLAC, a transcription that waits to be shown, or
 //!   one whose audio could not be stored and is still the two WAVs. One try
@@ -51,7 +55,9 @@ use super::{
     StopFailed,
 };
 use crate::audio::capture::audio_err;
-use crate::audio::flac::part_path;
+use crate::audio::flac::{
+    check_copies, decode_stereo_to_wavs, part_path, sync_dir, sync_file_and_dir,
+};
 use crate::audio::wav::repair_header;
 use crate::engine::Engine;
 use crate::error::{CoreError, Result};
@@ -360,6 +366,58 @@ fn audio_in_reach(folder: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Decodes both WAVs again from a `playback.flac` that the database of a
+/// meeting that is not finished does not know, if they are gone. After a power
+/// cut the database can be older than the files, and that FLAC is then all there
+/// is of the audio. Nothing is done unless it is whole: it decodes in full and
+/// to its MD5, which the encoder writes last.
+///
+/// The WAVs get their names once both are on the disk. One alone comes from a
+/// start that ended between the two, and is replaced if the FLAC holds it.
+fn bring_back_wavs(ctx: &LiveContext, id: MeetingId, folder: &Path) -> Result<()> {
+    let wavs = WAVS.map(|f| folder.join(f));
+    let there = wavs.each_ref().map(|w| w.exists().then_some(w));
+    let flac = folder.join("playback.flac");
+    if there.iter().all(Option::is_some)
+        || playback_flac(&*ctx.store, &ctx.data_root, id, &flac)?.is_some()
+        || !flac.exists()
+    {
+        return Ok(());
+    }
+    if let Err(e) = std::fs::File::open(&flac) {
+        return Err(audio_err(format!("cannot open playback.flac: {e}")));
+    }
+    if let Err(e) = check_copies(&flac, there) {
+        log::warn!("recovery: meeting {id}: an unknown playback.flac is left alone: {e}");
+        return Ok(());
+    }
+    let parts = wavs.each_ref().map(|w| part_path(w));
+    for p in parts.iter().flat_map(|p| [p.clone(), part_path(p)]) {
+        let _ = std::fs::remove_file(p);
+    }
+    // It is whole, so what fails now is the disk: another try.
+    let got = decode_stereo_to_wavs(&flac, &parts[0], &parts[1], None, &|_, _| {})?;
+    if !got.verified {
+        for p in &parts {
+            let _ = std::fs::remove_file(p);
+        }
+        log::warn!("recovery: meeting {id}: an unknown playback.flac has no MD5 and is left alone");
+        return Ok(());
+    }
+    for p in &parts {
+        sync_file_and_dir(p)?;
+    }
+    for (part, wav) in parts.iter().zip(&wavs) {
+        std::fs::rename(part, wav)?;
+    }
+    sync_dir(Some(folder));
+    log::warn!(
+        "recovery: meeting {id}: the database did not know its playback.flac; both WAVs come from it ({} frames)",
+        got.frames
+    );
+    Ok(())
+}
+
 /// Sample frames of a WAV once its header is repaired; 0 without the file.
 fn wav_frames(p: &Path) -> u64 {
     match p.is_file() {
@@ -379,6 +437,7 @@ pub(super) fn recover_recording(ctx: &LiveContext, id: MeetingId) -> Result<Reco
     let meeting = store.get_meeting(id)?.meeting;
     let folder = ctx.data_root.join("audio").join(&meeting.uid);
     audio_in_reach(&folder)?;
+    bring_back_wavs(ctx, id, &folder)?;
     let [mic_frames, loopback_frames] = WAVS.map(|f| wav_frames(&folder.join(f)));
     let live = live_run_of(&store.list_runs(id)?).map(|r| r.id);
     if let Some(run) = live {
@@ -426,6 +485,7 @@ pub(super) fn recover_processing(ctx: &LiveContext, id: MeetingId) -> Result<Rec
     if let Some(r) = beside_flac(store, &ctx.data_root, id, MeetingStatus::Processing)? {
         return Ok(r);
     }
+    bring_back_wavs(ctx, id, &folder)?;
     let [mic_frames, loopback_frames] = WAVS.map(|f| wav_frames(&folder.join(f)));
     let live = live_run_of(&store.list_runs(id)?).map(|r| r.id);
     let mut r = RecoveredMeeting {
@@ -636,15 +696,23 @@ fn finish_beside_flac(
         }
     }
     let mut stuck = Vec::new();
-    for p in [
-        mic.clone(),
-        lb.clone(),
+    // As after a post-pass they go once a power cut cannot cost what the
+    // database has instead.
+    let mut copies = vec![mic.clone(), lb.clone()];
+    if wavs != [None, None] {
+        if let Err(e) = store.flush() {
+            stuck.push(format!("the WAVs ({e})"));
+            copies.clear();
+        }
+    }
+    copies.extend([
         part_path(&mic),
         part_path(&lb),
         folder.join(super::postpass::MIC_AEC_WAV),
         // A marker rewrite the crash cut short.
         folder.join(format!("{RERUN_MARKER}.tmp")),
-    ] {
+    ]);
+    for p in copies {
         match std::fs::remove_file(&p) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}

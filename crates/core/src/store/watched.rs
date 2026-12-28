@@ -143,6 +143,7 @@ impl RunStore for Watched<'_> {
         fn delete_audio_track(track: TrackId) -> ();
         fn set_run_engine_info(run: RunId, engine_info: serde_json::Value) -> ();
         fn add_clock_anchors(anchors: &[ClockAnchor]) -> ();
+        fn flush() -> ();
     }
 
     fn activate(&self, m: MeetingId, run: RunId, expect: Expect) -> StoreResult<Activation> {
