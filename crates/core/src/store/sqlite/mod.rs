@@ -582,14 +582,14 @@ pub fn migration_backup_prefix(db: &Path) -> String {
     format!("{name}.bak-")
 }
 
-/// The schema version of the newest published release (0.1.0-beta.5: 5).
-/// Its pre-migration copy (`<db>.bak-5`) is never deleted, so going back to
+/// The schema version of the newest published release (0.1.0-beta.8: 6).
+/// Its pre-migration copy (`<db>.bak-6`) is never deleted, so going back to
 /// that release always finds a database it can open, however many
 /// migrations the builds after it apply one by one (each makes a copy of
-/// its own: 5 to 6 to 7 leaves `bak-5` and `bak-6`). The upgrade to this
-/// release from 0.1.0-beta.4 (3 to 5 in one open) leaves `bak-3`, its own
-/// copy. Raised to `MIGRATIONS.len()` when a release ships.
-pub const RELEASED_SCHEMA: u32 = 5;
+/// its own: 6 to 7 to 8 leaves `bak-6` and `bak-7`). The upgrade to this
+/// release from 0.1.0-beta.7 (5 to 6) leaves `bak-5`, its own copy. Raised
+/// to `MIGRATIONS.len()` when a release ships.
+pub const RELEASED_SCHEMA: u32 = 6;
 
 /// Before pending migrations run on an existing database (schema version
 /// 1 or later), copies it with the backup API to `<db>.bak-<version>` next to
@@ -2797,7 +2797,7 @@ mod tests {
         }
         let bak2 = dir.path().join("diarist.db.bak-2");
         std::fs::write(&bak2, b"the database beta.3 opens").unwrap();
-        assert_eq!((RELEASED_SCHEMA, MIGRATIONS.len()), (5, 6));
+        assert_eq!((RELEASED_SCHEMA, MIGRATIONS.len()), (6, 6));
         let store = SqliteStore::open(&db).unwrap();
         assert_eq!(store.schema_version().unwrap(), 6);
         let bak = dir.path().join("diarist.db.bak-3");
@@ -2872,9 +2872,9 @@ mod tests {
         let db = dir.path().join("diarist.db");
         let (a, track) = (MeetingId(1), TrackId(1));
         // Schema 4, as a development build with 0004 and without 0005 left
-        // it (no release has schema 4). `bak-5` stands in for the copy of
+        // it (no release has schema 4). `bak-6` stands in for the copy of
         // the released schema that later builds keep whatever they migrate
-        // one step at a time (5 to 6 to 7 leaves `bak-5` and `bak-6`);
+        // one step at a time (6 to 7 to 8 leaves `bak-6` and `bak-7`);
         // `bak-3` and `bak-2` are copies of no released schema any more.
         {
             let conn = database_at(&db, 4);
@@ -2890,9 +2890,9 @@ mod tests {
                 [track.0, a.0],
             );
         }
-        assert_eq!(RELEASED_SCHEMA, 5);
-        let bak5 = dir.path().join("diarist.db.bak-5");
-        std::fs::write(&bak5, b"the database beta.5 opens").unwrap();
+        assert_eq!(RELEASED_SCHEMA, 6);
+        let bak6 = dir.path().join("diarist.db.bak-6");
+        std::fs::write(&bak6, b"the database beta.8 opens").unwrap();
         let bak3 = dir.path().join("diarist.db.bak-3");
         std::fs::write(&bak3, b"older").unwrap();
         let bak2 = dir.path().join("diarist.db.bak-2");
@@ -2903,7 +2903,7 @@ mod tests {
         let bak4 = dir.path().join("diarist.db.bak-4");
         assert_eq!(store.migration_backup(), Some(bak4.as_path()));
         // The released schema's copy stays; the older ones go.
-        assert_eq!(std::fs::read(&bak5).unwrap(), b"the database beta.5 opens");
+        assert_eq!(std::fs::read(&bak6).unwrap(), b"the database beta.8 opens");
         assert!(!bak3.exists() && !bak2.exists());
         // bak-4 is the schema 4 database, without the column.
         let copy = Connection::open(&bak4).unwrap();
@@ -2938,7 +2938,7 @@ mod tests {
         drop(store);
         // Up to date: no copy, and both copies stay.
         assert_eq!(SqliteStore::open(&db).unwrap().migration_backup(), None);
-        assert!(bak5.is_file() && bak4.is_file());
+        assert!(bak6.is_file() && bak4.is_file());
     }
 
     /// The upgrade every user of 0.1.0-beta.5 to beta.7 gets: the meetings

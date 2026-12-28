@@ -2,6 +2,93 @@
 
 All notable changes to Diarist. Versions follow semantic versioning.
 
+## [0.1.0-beta.8] - 2026-12-28
+
+The eighth beta pre-release. You can now correct a transcript: fix the
+words, move a line to another speaker, split it or join it with the next.
+Your corrections, names and merged speakers stay when Diarist processes the
+recording again, also with another speech model. The runtime stays
+NeMo-Speech.cpp 0.2.0.
+
+- Added: correct the text of a line. Press E or choose Edit, type, and press
+  Enter; Esc leaves it as it was. Search and exports use your text. (#18)
+- Added: join a line with the next one with Shift+J or Join. (#15)
+- Changed: a line can now be moved to a new speaker, too, and splitting asks
+  where to cut and who said the second part. Each line shows buttons for it:
+  Edit, Move, Split and Join. The new key 0 opens Move; 1 to 9 work as
+  before. (#15)
+- Added: Ctrl+Z takes back the last correction, one step, since you opened the
+  meeting. Restore original text brings back what the model heard, at any time
+  later.
+- Changed: Process again keeps your work. Names, colours, merged speakers and
+  corrections are looked for in the new transcript. Text you typed stays
+  yours, also if the model hears something else there now; the line is then
+  marked for you to check. What cannot be placed for certain waits under
+  Review with the words around it, and nothing in the new transcript is
+  overwritten by a guess. On the author's own recordings, with the other
+  speech model, 81 to 91 percent of typed corrections went back by themselves,
+  91 percent of splits and about 85 percent of joins; on public recordings of
+  meetings it was 72 to 78, 85 and 58 percent. With the same model it was
+  nearly all. The corrections were made by a program, not by a person.
+- Added: after Process again, a line you moved is marked for you to check if
+  more than two new words stand together in it, if fewer than half of its
+  words are found, or if words of somebody else are in it. About 1 in 300
+  moved lines had more than two words of the wrong person without a mark.
+- Changed: speakers who are recognised by a guess say so ("check who this
+  is"). "The name is right" ends the question.
+- Added: the JSON export says which words you typed and what the model heard
+  there (`edited`, `corrected`, `original_text`, `original_words`), and which
+  speakers wait for a check (`needs_review`). Without corrections the rest of
+  the file is the same as before. The command line has the same.
+- Fixed: exports are written completely before they replace an older file, so
+  a full disk no longer costs you the old one.
+- Fixed: Markdown exports escape only what Markdown would change. "Q&A" stays
+  "Q&A".
+- Fixed: live recording on the Vulkan package keeps its words when the
+  microphone and the system audio are recorded together. Before, nearly all
+  were lost. Tested on an NVIDIA RTX 3080; AMD and Intel GPUs are untested.
+- Added: Diarist notices when live text goes missing, says so, and transcribes
+  the recording again after Stop, also with "Only on issues". Typing or music
+  can set it off, too.
+- Fixed: Stop no longer hangs on a server that does not answer or on a
+  database another program has locked.
+- Added: if Stop fails, Diarist finishes the meeting by itself or with Finish
+  now, without a restart. With the window hidden, a Windows notification says
+  so, and also if a recording could not start.
+- Added: Diarist asks before it closes while a text you typed is not saved.
+  Moving the data folder and updating wait until you have saved it.
+- Fixed: if the database cannot be opened at the start, a message says why and
+  what to do. Before, Diarist just did not start.
+- Fixed: a power cut while a recording is being finished costs neither the
+  transcript nor the audio. A recording file that another program holds, a
+  backup for example, is waited for and no longer taken for gone.
+- Changed: plain words in the app. The "post-pass" is the final transcript now,
+  and its setting is called "Final transcript after a recording".
+- Fixed: after a crash, each meeting is transcribed again with a model for its
+  own language. Without one, it keeps its audio and live text and names the
+  model to install.
+- Unchanged: transcripts of files. On the evaluation set (36 recordings, two
+  speech models) every word, time and speaker is the same as in 0.1.0-beta.7.
+- Changed: with hundreds of meetings, the list of meetings is read about four
+  times faster.
+- Changed: subtitles are written in time order, and a line without a duration
+  stays on screen for half a second.
+- Before you update: the first start changes the database for corrections.
+  Diarist first makes a copy of it beside the original, `diarist.db.bak-5`
+  (`bak-3` if you come from 0.1.0-beta.4). This happens once and takes a
+  moment, about three seconds with 500 meetings. 0.1.0-beta.7 cannot open the
+  changed database. To go back, quit Diarist, move `diarist.db`,
+  `diarist.db-wal` and `diarist.db-shm` out of the data folder, copy
+  `diarist.db.bak-5` to `diarist.db` and install 0.1.0-beta.7. Anything
+  recorded or corrected since is missing then. The command line makes the same
+  copy when it opens an older database.
+- Known: no editing while recording, no blank lines, no changed times. A join
+  of lines of two different speakers often waits under Review. Lines you split
+  before this version are not kept by a new punctuation pass. Lines you moved
+  before it may be listed under Review the next time you process the recording
+  again. A line you are typing is lost if Windows shuts down.
+  docs/KNOWN-ISSUES.md has the open rows.
+
 ## [0.1.0-beta.7] - 2026-11-19
 
 The seventh beta pre-release. Diarist now keeps recordings by default and
