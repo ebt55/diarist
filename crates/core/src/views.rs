@@ -10,13 +10,15 @@
 //! implementation shows the same defaults.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::corrections::Reason;
 use crate::types::{
-    Channel, JobId, Meeting, MeetingId, MeetingStatus, ModelFile, ModelFileId, ModelRole,
-    SegmentId, Source, SpeakerId, TranscriptRun,
+    Channel, EditKind, EditState, JobId, Meeting, MeetingId, MeetingStatus, ModelFile, ModelFileId,
+    ModelRole, RunId, SegmentId, Source, SpeakerId, TranscriptRun, Word, WordId,
 };
 
 /// Default speaker palette (`#rrggbb`), readable on light and dark backgrounds.
@@ -160,9 +162,317 @@ pub struct SegmentView {
     pub speaker_id: SpeakerId,
     pub speaker_name: String,
     pub speaker_color: String,
+    /// The channel the line was recorded on, also when it was given to a
+    /// speaker of the other one. (In one rebuilt by an older version since:
+    /// that speaker's.)
     pub channel: Channel,
     /// The resolved speaker needs review.
     pub needs_review: bool,
+    /// The user's text counts in this line, also if they only deleted words:
+    /// "Restore original text" does something here.
+    pub corrected: bool,
+}
+
+// ---- corrections by hand (docs/plans/22) ------------------------------------
+// The derived `Debug` of answers prints what was said, like that of the lines
+// and words in them: they are not for the log. Commands leave it out.
+
+/// Lines of the run shown, with what a correction has to name
+/// (`transcript_page`). A transcript is read in several pages: when one has
+/// another run or revision than the first, the transcript was changed in
+/// between, and the caller starts again. Lines of two states never go
+/// together.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TranscriptPage {
+    /// `None`: the meeting shows no transcript yet.
+    pub run_id: Option<RunId>,
+    /// `meetings.correction_rev`: goes up with every change by hand.
+    pub rev: i64,
+    /// Lines of the whole run.
+    pub total: u32,
+    pub lines: Vec<SegmentView>,
+}
+
+/// Words of the run shown, line by line in the order they stand in
+/// (`transcript_words`). They go only with lines of the same run and
+/// revision ([`TranscriptPage`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TranscriptWords {
+    /// As in [`TranscriptPage`].
+    pub run_id: Option<RunId>,
+    pub rev: i64,
+    pub words: Vec<Word>,
+}
+
+/// What the screen was showing when the user gave a command: the run and the
+/// revision of its lines ([`TranscriptPage`], [`AppliedCorrection`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ShownAt {
+    pub meeting_id: MeetingId,
+    pub run_id: RunId,
+    pub rev: i64,
+    /// Undo takes back what was corrected after this revision: `rev` when the
+    /// meeting is opened, then what the last applied answer says.
+    pub undo_since: i64,
+}
+
+/// A correction the user makes, takes back or decides on.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[ts(export)]
+pub enum Correction {
+    /// The line now reads `text`.
+    EditText { line: SegmentId, text: String },
+    /// The line belongs to somebody else.
+    Move { line: SegmentId, to: MoveTarget },
+    /// Cuts the line before one of its words, not the first; the second half
+    /// can go to somebody else.
+    Split {
+        line: SegmentId,
+        before: WordId,
+        to: Option<MoveTarget>,
+    },
+    /// Puts the line and the next one on its recorded channel together, for
+    /// the speaker of the first.
+    Join { line: SegmentId },
+    /// Takes back the last correction made since [`ShownAt::undo_since`].
+    Undo,
+    /// Puts the model's words back into the line. What was typed there can
+    /// reach into other lines, whose text changes then too: `also` names
+    /// them, in any order, once the user has agreed
+    /// ([`Corrected::AlsoRestores`]).
+    Restore {
+        line: SegmentId,
+        also: Vec<SegmentId>,
+    },
+    /// Review: my text stays, whatever the model heard there.
+    KeepMine { edit: i64 },
+    /// Review: the model was right.
+    UseModel { edit: i64 },
+    /// Review: a correction that waits belongs here. It is made again there,
+    /// and the old one is closed.
+    PlaceHere {
+        edit: i64,
+        line: SegmentId,
+        spot: Spot,
+    },
+    /// Review: the correction is not needed any more.
+    Discard { edit: i64 },
+}
+
+/// Without the typed text: a command may be logged.
+impl fmt::Debug for Correction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EditText { line, .. } => write!(f, "EditText({line})"),
+            Self::Move { line, to } => write!(f, "Move({line}, {to:?})"),
+            Self::Split { line, before, to } => write!(f, "Split({line}, {before}, {to:?})"),
+            Self::Join { line } => write!(f, "Join({line})"),
+            Self::Undo => write!(f, "Undo"),
+            Self::Restore { line, also } => write!(f, "Restore({line}, {also:?})"),
+            Self::KeepMine { edit } => write!(f, "KeepMine({edit})"),
+            Self::UseModel { edit } => write!(f, "UseModel({edit})"),
+            Self::PlaceHere { edit, line, spot } => {
+                write!(f, "PlaceHere({edit}, {line}, {spot:?})")
+            }
+            Self::Discard { edit } => write!(f, "Discard({edit})"),
+        }
+    }
+}
+
+/// Who a line goes to.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum MoveTarget {
+    /// A speaker of the run shown. One that was merged stands for the speaker
+    /// it was merged into.
+    Speaker(SpeakerId),
+    /// Somebody the models did not hear. Another speaker may have the name.
+    New { name: Option<String> },
+}
+
+/// Without the name.
+impl fmt::Debug for MoveTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Speaker(id) => write!(f, "Speaker({id})"),
+            Self::New { .. } => write!(f, "New"),
+        }
+    }
+}
+
+/// Where in its line a correction is made again ([`Correction::PlaceHere`]).
+/// A text goes over the words or between two of them, a split stands before
+/// the first of the words or between the two. A move takes the line, a join
+/// the line and the next one: for them any spot will do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum Spot {
+    /// `from` to `to`, both included.
+    Words { from: WordId, to: WordId },
+    /// Behind this word; `None`: at the start of the line.
+    After(Option<WordId>),
+}
+
+/// The answer to a [`Correction`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "answer", rename_all = "snake_case")]
+#[ts(export)]
+pub enum Corrected {
+    Applied(Box<AppliedCorrection>),
+    /// The screen shows an older state (or none there ever was). Nothing was
+    /// changed; the meeting shows this run and revision now.
+    Stale {
+        run_id: Option<RunId>,
+        rev: i64,
+    },
+    /// Nothing was changed.
+    Refused {
+        why: Refusal,
+    },
+    /// Nothing was changed yet: [`Correction::Restore`] changes the text of
+    /// these lines, too, and named others or none. In order, of this run and
+    /// revision.
+    AlsoRestores {
+        run_id: RunId,
+        rev: i64,
+        lines: Vec<SegmentId>,
+    },
+}
+
+/// What a correction changed on screen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AppliedCorrection {
+    pub run_id: RunId,
+    /// The screen shows this revision once it has taken all of this over.
+    pub rev: i64,
+    /// Lines that are gone.
+    pub removed: Vec<SegmentId>,
+    /// Lines that stayed as they were, but have another `seq`.
+    pub shifted: Vec<SeqShift>,
+    /// Lines that are new or changed, in order.
+    pub lines: Vec<SegmentView>,
+    /// All words of those lines, line by line, in the order they stand in.
+    pub words: Vec<Word>,
+    /// Every speaker of the run, as in [`MeetingDetail::speakers`].
+    pub speakers: Vec<SpeakerView>,
+    /// The line the cursor goes to.
+    pub focus: Option<SegmentId>,
+    /// For the next [`ShownAt`].
+    pub undo_since: i64,
+    /// What Undo would take back now ("Undo join"); `None`: nothing.
+    pub undo: Option<String>,
+    /// Corrections that wait in Review ([`ReviewList::items`]).
+    pub review: u32,
+}
+
+/// Lines whose `seq` was from `from` up to, not including, `to`: it is `by`
+/// higher now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SeqShift {
+    pub from: i64,
+    pub to: i64,
+    pub by: i64,
+}
+
+/// Why a correction was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum Refusal {
+    /// The meeting is being recorded or processed.
+    Busy,
+    NothingToUndo,
+    /// It changes nothing.
+    NoChange,
+    /// The line would be blank.
+    Blank,
+    /// The line belongs to this speaker already.
+    SamePerson,
+    /// A line is split between two of its words.
+    Edge,
+    /// No line follows on this channel.
+    NoNextLine,
+    /// Only a correction to check can be kept, only one that waits placed.
+    NotWaiting,
+    /// The correction was made on another channel.
+    OtherChannel,
+    /// No such line, word, speaker or correction.
+    NotThere,
+}
+
+/// What the user should look at (`review`), oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ReviewList {
+    /// As in [`TranscriptPage`]; the decisions name them.
+    pub run_id: Option<RunId>,
+    pub rev: i64,
+    pub items: Vec<ReviewItem>,
+    pub names: Vec<UnresolvedName>,
+}
+
+/// Somebody the user named on an earlier transcript and nobody on this one is
+/// sure to be. Two can have one name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UnresolvedName {
+    /// What "Give to a speaker" and "Dismiss" name: `speaker_identities.id`, or
+    /// below zero for somebody who is not stored yet, by a speaker of theirs.
+    pub person: i64,
+    pub name: String,
+    pub channel: Channel,
+    /// When they talk, on the clock of the last transcript that has words of
+    /// theirs; both `None`: none that is left has any that can be read.
+    pub start_ms: Option<i64>,
+    pub end_ms: Option<i64>,
+}
+
+/// One correction in Review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ReviewItem {
+    /// What the decision names (`edits.id`).
+    pub edit: i64,
+    /// What the user did: a split or join with its move is a split or join.
+    pub kind: EditKind,
+    /// `check`: it counts, and the model heard something else there.
+    /// `unplaced`: it waits. `applied`: it took away every word of its
+    /// channel, and no line is left to restore them from.
+    pub state: EditState,
+    pub reason: Option<Reason>,
+    pub channel: Channel,
+    /// When it was said. For one that waits, on the clock of the transcript
+    /// it last had a place on.
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// The line it is on; `None` for one that waits, and when the lines stored
+    /// are not those the corrections make.
+    pub line: Option<SegmentId>,
+    /// Who speaks there, or spoke there when it was made. Nobody without a
+    /// name who is not on this run.
+    pub speakers: Vec<String>,
+    /// For a line that was moved: to whom, if that one has a name.
+    pub to: Option<String>,
+    /// The words around it.
+    pub before: String,
+    pub after: String,
+    /// The model's words it was made on; empty for a split or join.
+    pub old: String,
+    /// What the user typed ("": the words were deleted).
+    pub mine: Option<String>,
+    /// The model's words there now; `None` for one that waits.
+    pub new: Option<String>,
+    /// Other corrections that a discard, or taking the model's words, closes
+    /// with it: splits and joins that wait inside its words.
+    pub closes: Vec<EditKind>,
 }
 
 /// A piece of a search snippet; `hit` pieces are rendered highlighted.

@@ -19,12 +19,12 @@ import {
 const run = (echo: unknown) => ({ runtime: "nemo-speech 0.2.0", echo });
 
 describe("meeting details echo line", () => {
-  test("removed words: the counts and Restore", () => {
+  test("removed words: the counts and Restore echo words", () => {
     const l = echoLine(echoInfo(run({ coupled: true, coupling: 0.7213, lag_ms: 3.25, dropped: 1234, aec: false })));
     expect(l).toEqual({
       text: `Echo detected (coupling 0.72, 3 ms): 1,234 far-end words removed from "me".`,
       action: "restore",
-      actionLabel: "Restore",
+      actionLabel: "Restore echo words",
       aec: false,
     });
   });

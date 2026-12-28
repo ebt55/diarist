@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { checkedText, mergedText } from "../lib/correctionText";
   import { formatClock } from "../lib/format";
   import type { SpeakerId } from "../lib/generated/SpeakerId";
   import type { SpeakerView } from "../lib/generated/SpeakerView";
@@ -8,12 +9,13 @@
     speakers: SpeakerView[];
     /** Speaker whose name is being edited. */
     renaming: SpeakerId | null;
-    oncommit: (name: string) => void;
+    /** `isEnter`: with Enter, and not by going elsewhere. */
+    oncommit: (name: string, isEnter: boolean) => void;
     oncancel: () => void;
     onstartrename: (id: SpeakerId) => void;
     onmenu: (speaker: SpeakerView, x: number, y: number) => void;
     onunmerge: (speaker: SpeakerView) => void;
-    /** "Mark reviewed" on the new-label badge. */
+    /** The badge of a speaker nobody has checked: it is fine as it is. */
     onreviewed: (speaker: SpeakerView) => void;
     /** L and H on a chip: the speaker's next or previous line; absent while recording. */
     onjump?: (speaker: SpeakerView, dir: 1 | -1) => void;
@@ -28,7 +30,7 @@
   let finished = false;
 
   function chipTitle(sp: SpeakerView, i: number): string {
-    const key = i < 9 ? ` Key ${i + 1} on a segment gives it to this speaker.` : "";
+    const key = i < 9 ? ` Key ${i + 1} on a line moves it to this speaker.` : "";
     const jump = onjump ? " L and H go to the next and previous line." : "";
     return `${sp.name}: click or Enter opens the menu, double-click or R renames.${jump}${key}`;
   }
@@ -39,11 +41,11 @@
     node.select();
   }
 
-  function finish(value: string | null) {
+  function finish(value: string | null, isEnter = false) {
     if (finished) return;
     finished = true;
     if (value === null) oncancel();
-    else oncommit(value);
+    else oncommit(value, isEnter);
   }
 
   function menuAt(sp: SpeakerView, el: HTMLElement) {
@@ -80,7 +82,7 @@
           placeholder={sp.name}
           use:editor
           onkeydown={(e) => {
-            if (e.key === "Enter") finish(e.currentTarget.value);
+            if (e.key === "Enter") finish(e.currentTarget.value, true);
             else if (e.key === "Escape") finish(null);
             else return;
             e.preventDefault();
@@ -112,9 +114,9 @@
           <button
             type="button"
             class="chip badge-new"
-            title="New label: check who this is. Click to mark it reviewed."
-            aria-label="Mark {sp.name} reviewed"
-            onclick={() => onreviewed(sp)}>new label</button
+            title="Check who this is. Click: {checkedText(sp)}."
+            aria-label="{sp.name}: check who this is. {checkedText(sp)}"
+            onclick={() => onreviewed(sp)}>check who this is</button
           >
         {/if}
         <button
@@ -132,9 +134,20 @@
   {#if merged.length > 0}
     <div class="merged">
       {#each merged as sp (sp.id)}
+        {@const root = nameOf(sp.merged_into)}
+        {@const name = mergedText(sp, root)}
+        {@const isOther = name === sp.name}
         <span class="merged-item" style="--spk: {sp.color}">
-          <span class="dot"></span>{sp.name} → {nameOf(sp.merged_into)}
-          <button type="button" class="link" onclick={() => onunmerge(sp)}>Unmerge</button>
+          <span class="dot"></span>{name}{isOther ? ` → ${root}` : ""}
+          <button
+            type="button"
+            class="link"
+            title={isOther
+              ? `Make ${name} a speaker again, with the lines heard as ${name}`
+              : "Make this voice a speaker again, with its own lines"}
+            aria-label={isOther ? `Unmerge ${name} from ${root}` : `Unmerge ${name}`}
+            onclick={() => onunmerge(sp)}>Unmerge</button
+          >
         </span>
       {/each}
     </div>

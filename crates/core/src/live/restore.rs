@@ -1,11 +1,10 @@
 //! Restore (plan 15, the meeting details' echo line): the mic words the echo
 //! gate removed from a run, put back as `me`.
 //!
-//! [`restore_echo_dropped`] rebuilds the meeting's current run from its
-//! stored words plus the run's `echo_dropped` list (on the mic, as `me`).
-//! Every stored word keeps the speaker row of its own segment
-//! ([`crate::punct::rebuild::source_run`]: names, colours, merges, `user_N`
-//! rows and reassignments come along exactly) and goes back to the ASR's
+//! [`restore_echo_dropped`] rebuilds the meeting's current run from what the
+//! models heard on it plus the run's `echo_dropped` list (on the mic, as
+//! `me`). Every word keeps its speaker
+//! ([`crate::punct::rebuild::source_run`]) and goes back to the ASR's
 //! text (`raw_text`, else `text`); the channels are punctuated again with
 //! the restored words in place (plan 16 section 3.2: they change the
 //! context and the sentence starts), each channel is segmented on its own
@@ -19,19 +18,20 @@
 //! `restored_words`, `restored_merged`, how many of the restored words the
 //! collapse merged into a loop, and `dropped: 0`), `engine_info.punctuation`
 //! and `engine_info.loops` replaced
-//! and an empty `echo_dropped`; speakers carry over by identity
-//! ([`RunStore::carry_over_identity`]), and the new run becomes current
-//! only while `run` still is ([`RunStore::set_current_run_if`]; otherwise
-//! [`crate::punct::rebuild::MEETING_CHANGED`]). The old run stays:
-//! [`remove_restored_echo`] ("Remove echo words again") makes it current
-//! again. Restoring it once more replaces the earlier restored run, after
-//! the new one is current; a punctuation copy made of a restored run is
-//! never deleted.
+//! and an empty `echo_dropped`; the user's corrections, names and merges are
+//! on it when it is shown, and it is made again if the meeting shows another
+//! run by then (`crate::punct::rebuild`). The old run stays:
+//! [`remove_restored_echo`] ("Remove echo words again") shows it again, with
+//! what was corrected since. Restoring it once more replaces the earlier
+//! restored run, after the new one is shown; a punctuation copy made of a
+//! restored run is never deleted.
 
 use crate::error::{CoreError, Result};
-use crate::punct::rebuild::{rebuild_transcript, run_language, source_run, store_rebuild};
+use crate::punct::rebuild::{
+    rebuild_transcript, run_language, source_run, store_rebuild, until_shown,
+};
 use crate::punct::{punctuate_loaded, PunctSource};
-use crate::store::{CarryOverReport, RunStore, StoreError};
+use crate::store::{Activation, Expect, Operation, RunStore, StoreError, SwitchReport};
 use crate::transcript::loops::{self, collapse_channels_marked};
 use crate::transcript::{SegmentOptions, TranscriptWord, ME_LABEL};
 use crate::types::{Channel, MeetingId, MeetingStatus, RunId};
@@ -49,7 +49,8 @@ pub struct EchoRestore {
     /// Of them, merged into a repeated-token loop by the collapse (plan 16
     /// section 12.3): `restored - merged` show as words of their own.
     pub merged: u64,
-    pub carry_over: CarryOverReport,
+    /// What became of the corrections and names.
+    pub switch: SwitchReport,
 }
 
 fn invalid(message: &str) -> CoreError {
@@ -93,16 +94,31 @@ pub fn restore_echo_dropped(
     punct: &PunctSource,
     run: RunId,
 ) -> Result<EchoRestore> {
-    let old = store.get_run(run)?;
-    let meeting = old.meeting_id;
+    let meeting = store.get_run(run)?.meeting_id;
+    // Asked for on `run`. If that is replaced while this works, the words go
+    // back into the one that is shown then.
+    let mut asked = Some(run);
+    until_shown(|| restore_shown(store, punct, meeting, asked.take()))
+}
+
+/// [`restore_echo_dropped`], once: on the run shown, which must be `asked` if
+/// that is given.
+fn restore_shown(
+    store: &dyn RunStore,
+    punct: &PunctSource,
+    meeting: MeetingId,
+    asked: Option<RunId>,
+) -> Result<Option<EchoRestore>> {
     let detail = store.get_meeting(meeting)?;
     check_idle(detail.meeting.status)?;
-    if detail.current_run.as_ref().map(|r| r.id) != Some(run) {
+    let shown = detail.current_run;
+    let Some(old) = shown.filter(|r| asked.is_none_or(|asked| asked == r.id)) else {
         return Err(invalid(
             "Restore works on the transcript the meeting shows now; reopen the meeting and use \
              its Restore.",
         ));
-    }
+    };
+    let run = old.id;
     if old.engine_info["echo"]["restored"].as_bool() == Some(true) {
         return Err(invalid(
             "The words removed as echo are already back in this transcript.",
@@ -179,8 +195,11 @@ pub fn restore_echo_dropped(
     // Replaced wholesale: the old run's block describes other words.
     info["punctuation"] = punctuation.to_json();
     info["loops"] = loops.to_json();
-    let (new, report) = store_rebuild(store, meeting, run, old.kind, info, Some(&[]), &transcript)?;
-    // Only now that the new run is current: an earlier restore of this run
+    let by = Operation::EchoRestore;
+    let Some((new, switch)) = store_rebuild(store, &old, by, info, Some(&[]), &transcript)? else {
+        return Ok(None);
+    };
+    // Only now that the new run is shown: an earlier restore of this run
     // is replaced. A punctuation copy of one is not a restore (it inherited
     // `restored_from` with the rest of `engine_info`) and stays.
     for r in store.list_runs(meeting)? {
@@ -189,7 +208,12 @@ pub fn restore_echo_dropped(
             && r.engine_info["echo"]["restored_from"].as_i64() == Some(run.0)
             && r.engine_info["punctuation"]["rebuilt_from"].is_null();
         if earlier {
-            if let Err(e) = store.delete_run(r.id) {
+            // It can be the last one that has a speaker the user named.
+            let done = store.needed_as_evidence(r.id).and_then(|needed| {
+                let gone = (!needed).then(|| store.delete_run(r.id));
+                gone.unwrap_or(Ok(()))
+            });
+            if let Err(e) = done {
                 log::warn!(
                     "meeting {meeting}: the earlier restored run {} stays: {e}",
                     r.id
@@ -198,25 +222,30 @@ pub fn restore_echo_dropped(
         }
     }
     log::info!(
-        "meeting {meeting}: {restored} echo words restored into \"me\" as run {new} (from run {run}, kept; {merged} of them merged into repeated-token loops); carry-over {} matched, {} named, {} need review",
-        report.matched.len(),
-        report.named.len(),
-        report.needs_review.len()
+        "meeting {meeting}: {restored} echo words restored into \"me\" as run {new} (from run {run}, kept; {merged} of them merged into repeated-token loops); corrections: {} count, {} to check, {} wait",
+        switch.applied,
+        switch.check,
+        switch.waiting
     );
-    Ok(EchoRestore {
+    Ok(Some(EchoRestore {
         meeting,
         run: new,
         from_run: run,
         restored,
         merged,
-        carry_over: report,
-    })
+        switch,
+    }))
 }
 
-// "Remove echo words again": makes the run that the restored run `run`
-/// was built from current again and returns it. The restored run stays (a
+/// "Remove echo words again": shows the run that the restored run `run`
+/// was built from again and returns it. The restored run stays (a
 /// later Restore replaces it).
 pub fn remove_restored_echo(store: &dyn RunStore, run: RunId) -> Result<RunId> {
+    // If something else is shown by then, the second look says so.
+    until_shown(|| remove_shown_echo(store, run))
+}
+
+fn remove_shown_echo(store: &dyn RunStore, run: RunId) -> Result<Option<RunId>> {
     let r = store.get_run(run)?;
     let detail = store.get_meeting(r.meeting_id)?;
     check_idle(detail.meeting.status)?;
@@ -238,12 +267,15 @@ pub fn remove_restored_echo(store: &dyn RunStore, run: RunId) -> Result<RunId> {
             ))
         }
     }
-    store.set_current_run(r.meeting_id, from)?;
+    let done = store.activate(r.meeting_id, from, Expect::Run(run))?;
+    if let Activation::Refused(_) = done {
+        return Ok(None);
+    }
     log::info!(
         "meeting {}: echo words removed again (run {from} current, run {run} kept)",
         r.meeting_id
     );
-    Ok(from)
+    Ok(Some(from))
 }
 
 #[cfg(test)]
@@ -595,7 +627,7 @@ mod tests {
             (three.own.as_str(), three.name.as_str()),
             ("spk_0", "Alicia")
         );
-        assert_eq!(r.carry_over.created_speakers, []);
+        assert_eq!(r.switch.created, []);
     }
 
     #[test]
@@ -634,6 +666,9 @@ mod tests {
         store.rename_speaker(zoe, "Zoe", None).unwrap();
         // Back to the run without the echo words, and Restore once more.
         assert_eq!(remove_restored_echo(&*store, copy).unwrap(), run);
+        let names = crate::punct::rebuild::testing::rows(&*store, run);
+        let name = &names[&(Channel::Loopback, "spk_0".to_owned())].0;
+        assert_eq!(name.as_deref(), Some("Zoe"), "the name is there, too");
         let again = restore_echo_dropped(&*store, &PunctSource::None, run).unwrap();
         assert!(
             store.get_run(first.run).is_err(),
@@ -651,14 +686,14 @@ mod tests {
             Some("Zoe"),
             "the punctuation copy stays, with its name"
         );
-        // A Restore that loses a race (the copy made current meanwhile)
-        // switches nothing and deletes nothing.
+        // A Restore that loses a race (the copy, which has the words, made
+        // current meanwhile) switches nothing and deletes nothing.
         assert_eq!(remove_restored_echo(&*store, again.run).unwrap(), run);
         let runs = store.list_runs(m).unwrap().len();
         let s = std::sync::Arc::clone(&store);
         let switch = racing(move || s.set_current_run(m, copy).unwrap());
         let err = restore_echo_dropped(&*store, &switch, run).unwrap_err();
-        assert!(crate::punct::rebuild::is_meeting_changed(&err), "{err}");
+        assert!(err.to_string().contains("already back"), "{err}");
         assert!(
             store.get_run(again.run).is_ok(),
             "the earlier restore stays"

@@ -13,7 +13,9 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{App, AppHandle, Manager, Wry};
 
-use crate::live::{self, Phase};
+use diarist_core::live::ToggleVia;
+
+use crate::live::Phase;
 
 const ID_TOGGLE: &str = "tray-toggle";
 const ID_OPEN: &str = "tray-open";
@@ -56,9 +58,9 @@ pub(crate) fn build(app: &App) -> tauri::Result<()> {
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
-            ID_TOGGLE => live::toggle(app, diarist_core::live::ToggleVia::Tray),
+            ID_TOGGLE => crate::commands::toggle_recording(app, ToggleVia::Tray),
             ID_OPEN => show_main(app),
-            ID_QUIT => app.exit(0),
+            ID_QUIT => crate::closing::quit(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {

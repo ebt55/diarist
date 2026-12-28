@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,15 +20,16 @@ use diarist_core::pipeline::{self, CancelOutcome, CancelToken, ImportOptions, Im
 use diarist_core::punct::{self, PunctReason, PunctReport, PunctSource, RebuildReport, RebuildWhy};
 use diarist_core::retention::{self, RetentionAction, RetentionReport, RetentionStatus};
 use diarist_core::settings;
-use diarist_core::store::{RunStore, Store, StoreError};
+use diarist_core::store::{Activation, Expect, NotShown, RunStore, Store, StoreError};
 use diarist_core::types::{
     AudioTrack, EchoDroppedWord, JobId, MeetingId, MeetingStatus, ModelFile, ModelFileId,
-    ModelRole, RunId, SegmentId, Source, SpeakerId, TrackChannel, Word, WordId,
+    ModelRole, RunId, SegmentId, Source, SpeakerId, TrackChannel,
 };
 use diarist_core::views::{
-    DataRootInfo, DownloadItem, DownloadKind, DownloadProgress, EngineStatus, JobEvent,
-    MeetingDetail, MeetingSummary, MoveProgress, MoveResult, SearchHit, SegmentView, Settings,
-    StartupReport, UpdateCheck, Waveform,
+    Corrected, Correction, DataRootInfo, DownloadItem, DownloadKind, DownloadProgress,
+    EngineStatus, JobEvent, MeetingDetail, MeetingSummary, MoveProgress, MoveResult, ReviewList,
+    SearchHit, Settings, ShownAt, SpeakerView, StartupReport, TranscriptPage, TranscriptWords,
+    UpdateCheck, Waveform,
 };
 use diarist_core::CoreError;
 use serde::Serialize;
@@ -36,7 +38,7 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::asset::asset_url;
 use crate::events::{emit_download, emit_job};
-use crate::{demo, AppPaths, AppStore, GpuCache, Jobs, Legacy, Startup};
+use crate::{closing, demo, AppPaths, AppStore, GpuCache, Jobs, Legacy, Startup};
 
 /// How long a `nemo-speech doctor` report (GPU, free VRAM) is reused.
 const DOCTOR_TTL: Duration = Duration::from_secs(20);
@@ -81,24 +83,29 @@ pub async fn get_meeting(store: State<'_, AppStore>, id: MeetingId) -> CmdResult
     with_store(&store, move |s| s.get_meeting(id)).await
 }
 
+/// Lines of the transcript shown, with the run and the revision they are of.
 #[tauri::command(rename_all = "snake_case")]
-pub async fn get_segments(
+pub async fn transcript_page(
     store: State<'_, AppStore>,
-    id: MeetingId,
+    meeting_id: MeetingId,
     offset: u32,
     limit: u32,
-) -> CmdResult<Vec<SegmentView>> {
-    with_store(&store, move |s| s.get_segments(id, offset, limit)).await
+) -> CmdResult<TranscriptPage> {
+    with_store(&store, move |s| {
+        s.transcript_page(meeting_id, offset, limit)
+    })
+    .await
 }
 
+/// The words of the lines `from..to` of the transcript shown, line by line.
 #[tauri::command(rename_all = "snake_case")]
-pub async fn get_words(
+pub async fn transcript_words(
     store: State<'_, AppStore>,
-    id: MeetingId,
-    from_ms: i64,
-    to_ms: i64,
-) -> CmdResult<Vec<Word>> {
-    with_store(&store, move |s| s.get_words(id, from_ms, to_ms)).await
+    meeting_id: MeetingId,
+    from: i64,
+    to: i64,
+) -> CmdResult<TranscriptWords> {
+    with_store(&store, move |s| s.transcript_words(meeting_id, from, to)).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -309,24 +316,100 @@ pub async fn mark_reviewed(store: State<'_, AppStore>, speaker_id: SpeakerId) ->
     with_store(&store, move |s| s.mark_reviewed(speaker_id)).await
 }
 
+// ---- Corrections by hand (docs/plans/22) -----------------------------------------
+
+/// Makes, takes back or decides on a correction, given on what the screen was
+/// showing (`at`). Stale or refused is an answer, not an error. Neither the
+/// correction nor the answer is logged: both say what was said in the meeting.
 #[tauri::command(rename_all = "snake_case")]
-pub async fn reassign_segment(
+pub async fn correct(
     store: State<'_, AppStore>,
-    segment_id: SegmentId,
-    speaker_id: SpeakerId,
-) -> CmdResult<()> {
-    with_store(&store, move |s| s.reassign_segment(segment_id, speaker_id)).await
+    at: ShownAt,
+    change: Correction,
+) -> CmdResult<Corrected> {
+    with_store(&store, move |s| s.correct(&at, &change)).await
 }
 
-/// Splits before `word_id`; returns the new (second) segment.
+/// What the user should look at: corrections and names that wait.
 #[tauri::command(rename_all = "snake_case")]
-pub async fn split_segment(
-    store: State<'_, AppStore>,
-    segment_id: SegmentId,
-    word_id: WordId,
-) -> CmdResult<SegmentId> {
-    with_store(&store, move |s| s.split_segment(segment_id, word_id)).await
+pub async fn review(store: State<'_, AppStore>, meeting_id: MeetingId) -> CmdResult<ReviewList> {
+    with_store(&store, move |s| s.review(meeting_id)).await
 }
+
+/// The speakers a line can be moved to, also those without lines now.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn all_speakers(
+    store: State<'_, AppStore>,
+    meeting_id: MeetingId,
+) -> CmdResult<Vec<SpeakerView>> {
+    with_store(&store, move |s| s.all_speakers(meeting_id)).await
+}
+
+/// Somebody named earlier whom nobody is on the transcript shown
+/// (`ReviewList::names`) is this speaker, who gets the name and the colour.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn give_person(
+    store: State<'_, AppStore>,
+    meeting_id: MeetingId,
+    person: i64,
+    to_speaker: SpeakerId,
+) -> CmdResult<()> {
+    with_store(&store, move |s| {
+        s.give_person(meeting_id, person, to_speaker)
+    })
+    .await
+}
+
+/// They are not asked about any more.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn dismiss_person(
+    store: State<'_, AppStore>,
+    meeting_id: MeetingId,
+    person: i64,
+) -> CmdResult<()> {
+    with_store(&store, move |s| s.dismiss_person(meeting_id, person)).await
+}
+
+/// The finished transcription that could not be shown yet.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn pending_run(
+    store: State<'_, AppStore>,
+    meeting_id: MeetingId,
+) -> CmdResult<Option<RunId>> {
+    with_store(&store, move |s| s.pending_run(meeting_id)).await
+}
+
+/// Shows it. Neither the engine nor the recording is needed.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn show_pending_run(store: State<'_, AppStore>, meeting_id: MeetingId) -> CmdResult<()> {
+    let store = Arc::clone(&store.0);
+    blocking(move || show_pending(store.as_ref(), meeting_id)).await
+}
+
+/// Nothing to do is no error: the page reads the meeting again either way.
+fn show_pending(store: &dyn RunStore, meeting: MeetingId) -> CmdResult<()> {
+    let text = |e: StoreError| user_error(e.into());
+    let Some(run) = store.pending_run(meeting).map_err(text)? else {
+        return Ok(());
+    };
+    let shown = store.get_meeting(meeting).map_err(text)?.current_run;
+    let expect = shown.map_or(Expect::Nothing, |r| Expect::Run(r.id));
+    match store.activate(meeting, run, expect).map_err(text)? {
+        Activation::Shown(r) => {
+            log::info!(
+                "meeting {meeting}: waiting run {run} shown; {} corrections, {} to check, {} wait, {} names without a speaker",
+                r.applied, r.check, r.waiting, r.unresolved
+            );
+            Ok(())
+        }
+        Activation::Refused(NotShown::Busy) => {
+            Err("this meeting is still being recorded or finalized".into())
+        }
+        Activation::Refused(_) => Err("the transcript changed at the same moment".into()),
+    }
+}
+
+// ---- The meeting ---------------------------------------------------------------
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn set_meeting_title(
@@ -453,11 +536,7 @@ async fn render_export(
 }
 
 fn write_export(id: MeetingId, format: ExportFormat, path: &Path, text: &str) -> CmdResult<()> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
-    }
-    std::fs::write(path, text).map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
+    export::write_file(path, text).map_err(|e| e.to_string())?;
     log::info!("exported meeting {id} as {format:?} to {}", path.display());
     Ok(())
 }
@@ -1326,12 +1405,50 @@ pub async fn data_root_info(paths: State<'_, AppPaths>) -> CmdResult<DataRootInf
     Ok(info)
 }
 
+/// Set while the data folder is moved, and then until the restart: what is
+/// written meanwhile would stay behind in the old folder. The page is covered
+/// (`MoveCover`), so only the tray, the shortcut and the window's X have to ask.
+#[derive(Default)]
+pub(crate) struct Moving(AtomicBool);
+
+pub(crate) fn is_moving(app: &AppHandle) -> bool {
+    app.state::<Moving>().0.load(Ordering::SeqCst)
+}
+
+/// Record and Stop from the tray or the shortcut. During a move they open the
+/// window instead, which says what is going on.
+pub(crate) fn toggle_recording(app: &AppHandle, via: diarist_core::live::ToggleVia) {
+    if is_moving(app) {
+        crate::tray::show_main(app);
+    } else {
+        crate::live::toggle(app, via);
+    }
+}
+
 /// "Move data folder": copies the database (backup API), audio, engine and
 /// models to `to`, verifies them, points the registry at it and returns;
 /// the UI then restarts the app, and the next launch deletes the old copy
 /// (`diarist_core::models::relocate`). Progress arrives as `data:move_progress`.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn move_data_root(
+    app: AppHandle,
+    store: State<'_, AppStore>,
+    paths: State<'_, AppPaths>,
+    jobs: State<'_, Jobs>,
+    to: String,
+) -> CmdResult<MoveResult> {
+    // Before the checks: no recording can begin between them and the copy.
+    if app.state::<Moving>().0.swap(true, Ordering::SeqCst) {
+        return Err("The data folder is being moved already.".into());
+    }
+    let moved = copy_data_root(app.clone(), store, paths, jobs, to).await;
+    app.state::<Moving>()
+        .0
+        .store(moved.is_ok(), Ordering::SeqCst);
+    moved
+}
+
+async fn copy_data_root(
     app: AppHandle,
     store: State<'_, AppStore>,
     paths: State<'_, AppPaths>,
@@ -1349,6 +1466,9 @@ pub async fn move_data_root(
     }
     if jobs.0.running().is_some() || !jobs.0.queued().is_empty() {
         return Err("Wait until the queued transcriptions have finished.".into());
+    }
+    if closing::has_unsaved_text(&app) {
+        return Err(closing::REFUSED.into());
     }
     let to = PathBuf::from(to.trim());
     let from = paths.paths.root.clone();
@@ -1488,13 +1608,11 @@ pub async fn start_fresh(paths: State<'_, AppPaths>, legacy: State<'_, Legacy>) 
     .await
 }
 
-/// Restarts the app (after a data-folder move or an update).
+/// Restarts the app (after a data-folder move or an update). Asks first if a
+/// text is not saved, like Quit.
 #[tauri::command]
 pub async fn restart_app(app: AppHandle) -> CmdResult<()> {
-    log::info!("restarting");
-    // The new process must not find this one's single-instance lock.
-    tauri_plugin_single_instance::destroy(&app);
-    app.request_restart();
+    closing::restart(&app);
     Ok(())
 }
 
@@ -1658,6 +1776,9 @@ fn update_blocker(app: &AppHandle) -> Option<String> {
     if crate::live::handle(app).is_recording() {
         return Some("Stop the recording before updating.".into());
     }
+    if closing::has_unsaved_text(app) {
+        return Some(closing::REFUSED.into());
+    }
     let jobs = &app.state::<Jobs>().0;
     let running = jobs
         .running()
@@ -1671,14 +1792,14 @@ fn update_blocker(app: &AppHandle) -> Option<String> {
 }
 
 /// Downloads and installs the available update (signature-checked by the
-/// updater), then restarts. Refused while recording or while the job queue
-/// is busy.
+/// updater), then restarts. The answer is why it was refused: while recording,
+/// while the job queue is busy or a text is not saved.
 #[tauri::command]
-pub async fn install_update(app: AppHandle) -> CmdResult<()> {
+pub async fn install_update(app: AppHandle) -> CmdResult<Option<String>> {
     use tauri_plugin_updater::UpdaterExt;
     if let Some(why) = update_blocker(&app) {
         log::info!("update refused: {why}");
-        return Err(why);
+        return Ok(Some(why));
     }
     let update = app
         .updater()
@@ -1688,13 +1809,17 @@ pub async fn install_update(app: AppHandle) -> CmdResult<()> {
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "No update is available.".to_owned())?;
     log::info!("installing update {}", update.version);
-    update
-        .download_and_install(|_, _| {}, || {})
-        .await
-        .map_err(|e| format!("Update failed: {e}"))?;
+    let failed = |e| format!("Update failed: {e}");
+    let installer = update.download(|_, _| {}, || {}).await.map_err(failed)?;
+    // The installer ends the app, and the download took a while.
+    if let Some(why) = update_blocker(&app) {
+        log::info!("update refused: {why}");
+        return Ok(Some(why));
+    }
+    update.install(installer).map_err(failed)?;
     tauri_plugin_single_instance::destroy(&app);
     app.request_restart();
-    Ok(())
+    Ok(None)
 }
 
 // ---- Diagnostics: copy and startup report -----------------------------------------------
@@ -2431,20 +2556,14 @@ pub async fn punctuation_backfill(
                 out.cancelled = true;
                 break;
             }
-            // A meeting that changed while it ran (an edit finished first)
-            // gets one more try.
-            let mut r = punct::rebuild_run_with(s, &mut loaded, m, RebuildWhy::Add, &cancel);
-            if r.as_ref().is_err_and(punct::rebuild::is_meeting_changed) && loaded.is_ok() {
-                r = punct::rebuild_run_with(s, &mut loaded, m, RebuildWhy::Add, &cancel);
-            }
-            match r {
+            match punct::rebuild_run_with(s, &mut loaded, m, RebuildWhy::Add, &cancel) {
                 Ok(rep) => out.outcomes.push(PunctOutcome::of(rep)),
                 Err(CoreError::Cancelled) => {
                     out.cancelled = true;
                     break;
                 }
                 Err(e) if punct::rebuild::is_meeting_changed(&e) => {
-                    log::info!("punctuation for meeting {m} skipped: it changed meanwhile, twice");
+                    log::info!("punctuation for meeting {m} skipped: it kept changing meanwhile");
                     out.outcomes.push(PunctOutcome::changed(m, RebuildWhy::Add));
                 }
                 Err(e) => {
@@ -2681,6 +2800,9 @@ pub async fn recommended_downloads_notice(
 
 #[cfg(test)]
 mod tests {
+    use diarist_core::store::MemoryStore;
+    use diarist_core::types::RunKind;
+
     use super::*;
 
     #[test]
@@ -2705,6 +2827,31 @@ mod tests {
         assert!(update_busy_message(None, 3)
             .unwrap()
             .starts_with("3 jobs wait in the queue"));
+    }
+
+    #[test]
+    fn a_waiting_transcript_is_shown_once_the_meeting_is_idle() {
+        let store = MemoryStore::demo();
+        let done = |m: &MeetingSummary| m.status == MeetingStatus::Done;
+        let m = store.list_meetings().unwrap().into_iter().find(done);
+        let m = m.unwrap().id;
+        let shown = || store.get_meeting(m).unwrap().current_run.unwrap().id;
+        let before = shown();
+        show_pending(&store, m).unwrap();
+        assert_eq!(shown(), before, "nothing waits");
+
+        let info = serde_json::json!({});
+        let run = store.create_run(m, RunKind::PostPass, info).unwrap().id;
+        store.complete_run(m, run, Expect::Nothing).unwrap();
+        assert_eq!(store.pending_run(m).unwrap(), Some(run));
+        store
+            .set_meeting_status(m, MeetingStatus::Processing)
+            .unwrap();
+        assert!(show_pending(&store, m).unwrap_err().contains("finalized"));
+        assert_eq!(shown(), before);
+        store.set_meeting_status(m, MeetingStatus::Done).unwrap();
+        show_pending(&store, m).unwrap();
+        assert_eq!((shown(), store.pending_run(m).unwrap()), (run, None));
     }
 
     fn report(reason: PunctReason) -> PunctReport {

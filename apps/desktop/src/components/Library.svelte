@@ -7,6 +7,9 @@
   import type { MeetingSummary } from "../lib/generated/MeetingSummary";
   import type { JobStage } from "../lib/generated/JobStage";
   import { SORT_OPTIONS, parseSort, sortsByAdded } from "../lib/librarySort";
+  import { OPEN_UNSAVED, UNSAVED_MARK } from "../lib/correctionText";
+  import { drafts } from "../lib/drafts.svelte";
+  import type { MeetingId } from "../lib/generated/MeetingId";
   import { live } from "../lib/live.svelte";
   import { punctJobStage } from "../lib/punctuation";
   import { app } from "../lib/state.svelte";
@@ -137,6 +140,7 @@
       y,
       items: [
         { kind: "item", label: "Open", hint: "Enter", run: () => app.open(m.id) },
+        ...(isMarked(m.id) ? [{ kind: "item", label: OPEN_UNSAVED, run: () => drafts.openUnsaved(m.id) } as MenuItem] : []),
         { kind: "item", label: m.audio_keep ? "Unpin audio" : "Pin audio", run: () => void togglePin(m) },
         { kind: "separator" },
         { kind: "item", label: "Delete…", hint: "Delete", danger: true, run: () => deleteMeeting(m) },
@@ -241,7 +245,29 @@
       }
     }
   }
+
+  /** Not for the edit box on screen, which shows it itself; a text that could not be saved may be in none. */
+  function isMarked(id: MeetingId): boolean {
+    const isShown = id === app.openId && app.route === "library";
+    return isShown ? drafts.unsaved.get(id) === true : drafts.unsaved.has(id);
+  }
 </script>
+
+<!-- No tab stop: the row is an option, and has the same in its menu. -->
+{#snippet unsaved(id: MeetingId)}
+  {#if isMarked(id)}
+    <button
+      type="button"
+      tabindex="-1"
+      class="chip badge-new"
+      title="You typed a text into a line here and have not saved it. Click to open it."
+      onclick={(e) => {
+        e.stopPropagation();
+        drafts.openUnsaved(id);
+      }}>{UNSAVED_MARK}</button
+    >
+  {/if}
+{/snippet}
 
 <aside class="sidebar" aria-label="Library">
   <header class="side-head">
@@ -410,7 +436,10 @@
           }}
           onkeydown={() => {}}
         >
-          <div class="row-title">{hit.meeting_title || "Untitled meeting"}</div>
+          <div class="row-top">
+            <span class="row-title">{hit.meeting_title || "Untitled meeting"}</span>
+            {@render unsaved(hit.meeting_id)}
+          </div>
           <div class="row-meta">
             <span>{formatShortDate(hit.meeting_started_at)}</span>
             <span class="mono">{formatClock(hit.start_ms)}</span>
@@ -422,7 +451,7 @@
         </div>
       {:else}
         {#if !searching && searchedQuery}
-          <p class="empty">No matches. Every word must appear in the same segment.</p>
+          <p class="empty">No matches. Every word must appear in the same line.</p>
         {/if}
       {/each}
     </div>
@@ -468,6 +497,8 @@
           <div class="row-top">
             <span class="row-title">{m.title || "Untitled meeting"}</span>
             {#if m.audio_keep}<span class="pin" title="Audio pinned"><Icon name="pin" size={12} /></span>{/if}
+            {@render unsaved(m.id)}
+            {#if isMarked(m.id)}<span class="sr-only">Shift F10, then {OPEN_UNSAVED}, shows it</span>{/if}
             {#if m.status !== "done"}
               <span class="chip status-{m.status}"
                 >{m.status === "processing" && m.source === "live" ? "finalizing" : m.status}</span

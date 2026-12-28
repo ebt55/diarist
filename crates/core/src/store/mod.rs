@@ -16,31 +16,62 @@
 //!   [`StoreError::Invalid`]; writes that would break an invariant (a second
 //!   transcript into the same run) are [`StoreError::Conflict`].
 
-mod carry_over;
+#[cfg(test)]
+mod carried_tests;
+mod commands;
+#[cfg(test)]
+mod commands_tests;
+mod corrections;
+#[cfg(test)]
+mod corrections_tests;
 mod live;
 mod memory;
+mod names;
+#[cfg(test)]
+mod names_model_tests;
+#[cfg(test)]
+mod names_tests;
+#[cfg(test)]
+mod plain_model_tests;
+#[cfg(test)]
+mod rebuild_tests;
+#[cfg(test)]
+mod repair_tests;
 mod seed;
 mod sqlite;
+mod switch;
+#[cfg(test)]
+mod switch_tests;
+#[cfg(test)]
+pub(crate) mod watched;
 
-pub use carry_over::CarryOverReport;
 pub use memory::MemoryStore;
 pub use seed::SeedOptions;
 pub use sqlite::SqliteStore;
+pub use switch::{
+    Activation, CarryOverReport, Completion, Expect, NotShown, Operation, SwitchReport,
+};
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::corrections::{Base, BaseWord};
 use crate::protocol::EngineWord;
 use crate::transcript::SegmentOptions;
 use crate::types::{
-    AudioFormat, AudioTrack, Channel, ClockAnchor, EchoDroppedWord, Edit, LiveUtterance, Meeting,
-    MeetingId, MeetingStatus, ModelCapabilities, ModelFile, ModelRole, ModelSource, RunId, RunKind,
-    RunStatus, Segment, SegmentId, Source, Speaker, SpeakerId, TrackChannel, TrackId,
+    AudioFormat, AudioTrack, Channel, ClockAnchor, EchoDroppedWord, EditRun, LiveUtterance,
+    Meeting, MeetingId, MeetingStatus, ModelCapabilities, ModelFile, ModelRole, ModelSource, RunId,
+    RunKind, RunStatus, Segment, SegmentId, Source, Speaker, SpeakerId, TrackChannel, TrackId,
     TranscriptRun, Word, WordId,
 };
-use crate::views::{MeetingDetail, MeetingSummary, SearchHit, SegmentView, Settings};
+use crate::views::{
+    Corrected, Correction, MeetingDetail, MeetingSummary, ReviewList, SearchHit, SegmentView,
+    Settings, ShownAt, SpeakerView, TranscriptPage, TranscriptWords,
+};
 
 /// Errors returned by [`Store`] methods.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -54,6 +85,14 @@ pub enum StoreError {
     /// The write would break an invariant.
     #[error("conflict: {0}")]
     Conflict(String),
+    /// What the models heard on this run is damaged, or in a format of a later
+    /// version. The lines can still be read.
+    #[error(
+        "this transcript cannot be corrected any more: what was stored of it is damaged. \
+         Process again makes a new one and keeps names and corrections; \
+         an imported file has to be imported again (run {0})"
+    )]
+    Unreadable(RunId),
     /// The storage backend failed (SQLite error, poisoned lock, I/O).
     #[error("storage error: {0}")]
     Backend(String),
@@ -65,6 +104,11 @@ impl StoreError {
             what,
             id: id.into(),
         }
+    }
+
+    /// Another program had the database for longer than the store waits.
+    pub fn is_locked(&self) -> bool {
+        matches!(self, StoreError::Backend(why) if why.contains("database is locked"))
     }
 }
 
@@ -111,6 +155,32 @@ pub struct NewTranscript {
     pub words: Vec<NewWord>,
 }
 
+impl NewTranscript {
+    /// The same without the lines that have no words. No correction could be
+    /// made on a run with one: there is nothing to name in it.
+    fn without_empty_lines(&self) -> Cow<'_, Self> {
+        let mut has_words = vec![false; self.segments.len()];
+        for w in &self.words {
+            has_words[w.segment] = true;
+        }
+        if has_words.iter().all(|has| *has) {
+            return Cow::Borrowed(self);
+        }
+        // The number each line has then.
+        let mut numbers = Vec::with_capacity(has_words.len());
+        let mut out = self.clone();
+        out.segments.clear();
+        for (line, has) in self.segments.iter().zip(has_words) {
+            numbers.push(out.segments.len());
+            out.segments.extend(has.then(|| line.clone()));
+        }
+        for w in &mut out.words {
+            w.segment = numbers[w.segment];
+        }
+        Cow::Owned(out)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewSpeaker {
     pub channel: Channel,
@@ -125,6 +195,8 @@ pub struct NewSpeaker {
 pub struct NewSegment {
     /// Index into [`NewTranscript::speakers`].
     pub speaker: usize,
+    /// Where it was recorded, if that is not the channel of the speaker.
+    pub channel: Option<Channel>,
     pub start_ms: i64,
     pub end_ms: i64,
     pub text: String,
@@ -145,6 +217,18 @@ pub struct NewWord {
     /// (punctuation, plan 16 section 3.5); `None` when they are the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_text: Option<String>,
+}
+
+/// What the corrected lines of a transcript were before
+/// ([`RunStore::original_words`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OriginalWords {
+    /// As in [`TranscriptPage`].
+    pub run_id: Option<RunId>,
+    pub rev: i64,
+    /// The words of the model by the number of the line
+    /// ([`SegmentView::seq`]), in order.
+    pub lines: BTreeMap<i64, Vec<BaseWord>>,
 }
 
 /// One file as found by the model scanner, before it has a row.
@@ -202,8 +286,9 @@ pub trait Store: Send + Sync {
 
     /// Sets the display name (trimmed); a blank name restores the default.
     /// `anchor_segment` is the segment the rename was invoked from: its time
-    /// range is stored as the name anchor used by carry-over. `None` (rename
-    /// from the legend) keeps the anchor an earlier rename set; a blank name
+    /// range is stored as the name anchor, which a new transcription follows.
+    /// `None` (rename from the legend), or a line where the model heard
+    /// somebody else, keeps the anchor an earlier rename set; a blank name
     /// clears both.
     fn rename_speaker(
         &self,
@@ -216,8 +301,8 @@ pub trait Store: Send + Sync {
     /// anchor given as a time range (meeting ms) instead of a segment: for
     /// renames made while recording, when the live run has no segments yet
     /// (the UI passes the range of the utterance the rename was invoked on).
-    /// Carry-over gives the name to whoever speaks in that range in the next
-    /// run, however little the old speaker said. `Invalid` when `end_ms <
+    /// A new transcription gives the name to whoever speaks in that range
+    /// there, however little the old speaker said. `Invalid` when `end_ms <
     /// start_ms`; a blank name restores the default and clears the anchor.
     fn rename_speaker_at(
         &self,
@@ -241,14 +326,15 @@ pub trait Store: Send + Sync {
     /// Clears `needs_review` (the "new label" badge) on one speaker row.
     fn mark_reviewed(&self, id: SpeakerId) -> StoreResult<()>;
 
-    /// Gives the whole segment to `to` (a speaker of the same run) and records
-    /// a time-ranged `reassign` edit so the change survives new runs.
+    /// Gives a line of the run shown to `to` (a speaker of the same run):
+    /// [`RunStore::correct`] for a caller without a screen, which also works
+    /// while the meeting is processed. `Conflict` for a line of another run.
     fn reassign_segment(&self, segment: SegmentId, to: SpeakerId) -> StoreResult<()>;
 
-    /// Splits a segment before `at_word` (which must be one of its words, not
-    /// the first). The second half becomes a new segment with the same
-    /// speaker, inserted right after; later `seq` values shift by one.
-    /// Returns the new segment's id.
+    /// Splits a line of the run shown before `at_word` (which must be one of
+    /// its words, not the first), like [`Store::reassign_segment`]. The second
+    /// half becomes a new segment with the same speaker, inserted right after;
+    /// later `seq` values shift by one. Returns the new segment's id.
     fn split_segment(&self, segment: SegmentId, at_word: WordId) -> StoreResult<SegmentId>;
 
     fn set_meeting_title(&self, id: MeetingId, title: &str) -> StoreResult<()>;
@@ -314,13 +400,15 @@ pub trait Store: Send + Sync {
     /// Marks a run finished with `status` (`done` or `failed`).
     fn finish_run(&self, run: RunId, status: RunStatus) -> StoreResult<()>;
 
-    /// Makes `run` (which must belong to `meeting`) the one the UI shows.
+    /// Makes `run` (which must belong to `meeting`) the one the UI shows, with
+    /// every name and correction of the meeting: [`RunStore::activate`],
+    /// whatever is shown now.
     fn set_current_run(&self, meeting: MeetingId, run: RunId) -> StoreResult<()>;
 }
 
 /// Run-level operations beyond [`Store`]: runs, live utterances and their
-/// materialisation, carry-over between runs, clock anchors, uid lookup and
-/// backups. The live recorder, the post-pass and the desktop app take
+/// materialisation, the switch from one to another, corrections by hand, clock
+/// anchors, uid lookup and backups. The live recorder, the post-pass and the desktop app take
 /// `&dyn RunStore` (which upcasts to `&dyn Store`).
 pub trait RunStore: Store {
     fn get_run(&self, run: RunId) -> StoreResult<TranscriptRun>;
@@ -335,24 +423,76 @@ pub trait RunStore: Store {
     /// Every speaker row of a run, by id.
     fn run_speakers(&self, run: RunId) -> StoreResult<Vec<Speaker>>;
 
-    /// Time-ranged user edits of a meeting in replay order (`created_at`, id).
-    fn list_edits(&self, meeting: MeetingId) -> StoreResult<Vec<Edit>>;
+    /// What the models heard on `run` and whom they gave it to. What is made
+    /// from a run is made from this: the lines and words stored have what the
+    /// user corrected, and speakers can have come since. Moves from before
+    /// corrections had places are part of it.
+    fn heard(&self, run: RunId) -> StoreResult<Base>;
 
-    /// Carries display names, colours, global ids and `reassign` edits from
-    /// `from_run` (normally the meeting's current run) to `to_run` (a newer
-    /// run of the same meeting), atomically. Does not change the current run.
-    /// Rules: `docs/02-data-model.md`, "Carry-over from the previous current run".
+    /// What became of each correction on `run`, by edit id. The run shown has a
+    /// row for every one of its meeting; another run gets them when it is
+    /// shown.
+    fn edit_runs(&self, run: RunId) -> StoreResult<Vec<EditRun>>;
+
+    /// The one way to change the run a meeting shows (docs/plans/22, section
+    /// 5), in one transaction: every person and every correction of the
+    /// meeting is looked for on `run`, its lines are made anew from what the
+    /// models heard and what the user did, and it is shown. Another run than
+    /// expected is an answer, not an error, and changes nothing. A run that is
+    /// shown already stays as it is.
+    ///
+    /// A waiting run that is older goes when another transcription is shown.
+    /// `Invalid` for a run of another meeting.
+    fn activate(&self, meeting: MeetingId, run: RunId, expect: Expect) -> StoreResult<Activation>;
+
+    /// Marks `run` done and shows it, in one transaction. If it cannot be
+    /// shown it is done all the same, and waits: a finished transcription is
+    /// not lost over a failed switch, also one that failed on a full disk. A
+    /// rebuild of a run that is not shown any more is of no use, so it is
+    /// deleted.
+    ///
+    /// An error is the one that happened first. A transcription is still
+    /// running then, and nothing else has changed.
+    fn complete_run(
+        &self,
+        meeting: MeetingId,
+        run: RunId,
+        expect: Expect,
+    ) -> StoreResult<Completion>;
+
+    /// The finished transcription that waits to be shown
+    /// ([`Completion::Pending`]): [`RunStore::activate`] finishes the switch.
+    fn pending_run(&self, meeting: MeetingId) -> StoreResult<Option<RunId>>;
+
+    /// Records what made `run`, and from which run of the meeting. It decides
+    /// which runs are of one transcription.
+    fn set_run_origin(
+        &self,
+        run: RunId,
+        operation: Operation,
+        parent: Option<RunId>,
+    ) -> StoreResult<()>;
+
+    /// Whether clean-up must keep `run`: it is shown, it waits to be shown, or
+    /// nothing else is left to find somebody by whose name has no speaker on
+    /// the run shown, or one that is only a guess.
+    fn needed_as_evidence(&self, run: RunId) -> StoreResult<bool>;
+
+    /// The user says that somebody named earlier who was not found
+    /// ([`ReviewList::names`]) is this speaker of the run shown, who gets the
+    /// name and the colour. Lines that were moved to them go there too.
+    fn give_person(&self, meeting: MeetingId, person: i64, to: SpeakerId) -> StoreResult<()>;
+
+    /// The user does not want to be asked about them any more.
+    fn dismiss_person(&self, meeting: MeetingId, person: i64) -> StoreResult<()>;
+
+    /// What [`RunStore::activate`] will say of `to_run`: a real one that is
+    /// taken back. Writes nothing. Goes away with its last caller, who then
+    /// reads the answer of the switch itself; which run is shown decides who
+    /// is looked for, not `from_run`.
     fn carry_over(&self, from_run: RunId, to_run: RunId) -> StoreResult<CarryOverReport>;
 
-    /// Carries speakers from `from_run` to `to_run` by identity: `to_run`
-    /// was rebuilt from `from_run`'s words, every word under the speaker row
-    /// of its own source segment, with every source speaker row present
-    /// (punctuation added or removed, echo words restored, the promoted live
-    /// run; `punct::rebuild`). Speaker rows match by `(channel,
-    /// engine_label)` and keep name, colour, global id, merge (mapped to the
-    /// new run's rows), `needs_review` and name anchor. No `reassign` edit is
-    /// replayed: the per-word speakers already carry them. Atomic; does not
-    /// change the current run.
+    /// The same. Goes away, too.
     fn carry_over_identity(&self, from_run: RunId, to_run: RunId) -> StoreResult<CarryOverReport>;
 
     /// The segments of a run, current or not, in `seq` order; `speaker_id`
@@ -363,18 +503,69 @@ pub trait RunStore: Store {
     /// The words of a run, current or not, by `(start_ms, id)`.
     fn run_words(&self, run: RunId) -> StoreResult<Vec<Word>>;
 
-    /// Makes `run` (which must belong to `meeting`) current only while the
-    /// meeting's current run is still `expected` and the meeting is `done`
-    /// or `failed`, in one step: the compare-and-set a rebuild or Restore
-    /// ends with, so a slower one never hides the run a faster one made
-    /// current, and never switches a meeting that records or is being
-    /// finalized. `Ok(false)`: nothing changed.
+    /// The words of the lines `from_seq..to_seq` of a run, line by line and in
+    /// the order they stand in each: a line's text is these words. By time
+    /// ([`RunStore::run_words`]) words with equal starts could change places.
+    fn line_words(&self, run: RunId, from_seq: i64, to_seq: i64) -> StoreResult<Vec<Word>>;
+
+    /// `limit` lines of the run shown from line `offset` on, with the run and
+    /// the revision they are from, all of one state. A caller that reads
+    /// several pages starts again when one says another run or revision than
+    /// the first.
+    fn transcript_page(
+        &self,
+        meeting: MeetingId,
+        offset: u32,
+        limit: u32,
+    ) -> StoreResult<TranscriptPage>;
+
+    /// The words of the lines `from_seq..to_seq` of the run shown, with the
+    /// run and the revision they are from. They go with a
+    /// [`RunStore::transcript_page`] that says the same.
+    fn transcript_words(
+        &self,
+        meeting: MeetingId,
+        from_seq: i64,
+        to_seq: i64,
+    ) -> StoreResult<TranscriptWords>;
+
+    /// For every corrected line of the run shown ([`SegmentView::corrected`])
+    /// the words of the model that "Restore original text" gives back to it.
+    /// Where what was typed reaches over several lines, each has those that
+    /// stand in it, if any: no word is there twice, and with the words of the
+    /// other lines they are all the model heard.
+    ///
+    /// A corrected line that is missing here cannot be told.
+    /// [`StoreError::Unreadable`]: none can.
+    fn original_words(&self, meeting: MeetingId) -> StoreResult<OriginalWords>;
+
+    /// Every speaker of the run shown, for the dialog that moves a line: also
+    /// those the user made that have no lines now, which
+    /// [`MeetingDetail::speakers`] leaves out.
+    fn all_speakers(&self, meeting: MeetingId) -> StoreResult<Vec<SpeakerView>>;
+
+    /// Makes, takes back or decides on a correction by hand, in one
+    /// transaction (docs/plans/22, section 7). Not applied is an answer, not
+    /// an error, and writes nothing: `Stale` when the meeting shows another
+    /// run or revision than `at` says, `Refused` with the reason otherwise,
+    /// also while the meeting is recorded or processed.
+    fn correct(&self, at: &ShownAt, change: &Correction) -> StoreResult<Corrected>;
+
+    /// What the user should look at on the run shown: corrections that wait or
+    /// are marked, and names without a speaker.
+    fn review(&self, meeting: MeetingId) -> StoreResult<ReviewList>;
+
+    /// [`RunStore::activate`] while `expected` is shown on a meeting that is
+    /// `done` or `failed`; whether it was.
     fn set_current_run_if(
         &self,
         meeting: MeetingId,
         expected: RunId,
         run: RunId,
-    ) -> StoreResult<bool>;
+    ) -> StoreResult<bool> {
+        let done = self.activate(meeting, run, Expect::Run(expected))?;
+        Ok(matches!(done, Activation::Shown(_)))
+    }
 
     /// Appends one revision of a live utterance (append-only; a later `rev`
     /// of the same `(channel, utt)` supersedes earlier ones). Word times are

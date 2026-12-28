@@ -10,8 +10,19 @@ export type SegmentView = { id: SegmentId, seq: number, start_ms: number, end_ms
 /**
  * Resolved (root) speaker.
  */
-speaker_id: SpeakerId, speaker_name: string, speaker_color: string, channel: Channel, 
+speaker_id: SpeakerId, speaker_name: string, speaker_color: string, 
+/**
+ * The channel the line was recorded on, also when it was given to a
+ * speaker of the other one. (In one rebuilt by an older version since:
+ * that speaker's.)
+ */
+channel: Channel, 
 /**
  * The resolved speaker needs review.
  */
-needs_review: boolean, };
+needs_review: boolean, 
+/**
+ * The user's text counts in this line, also if they only deleted words:
+ * "Restore original text" does something here.
+ */
+corrected: boolean, };

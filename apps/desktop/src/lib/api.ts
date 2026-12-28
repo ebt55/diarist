@@ -5,6 +5,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { AudioDevice } from "./generated/AudioDevice";
+import type { Corrected } from "./generated/Corrected";
+import type { Correction } from "./generated/Correction";
 import type { DataRootInfo } from "./generated/DataRootInfo";
 import type { DownloadItem } from "./generated/DownloadItem";
 import type { EchoDroppedWord } from "./generated/EchoDroppedWord";
@@ -22,23 +24,25 @@ import type { ModelFileId } from "./generated/ModelFileId";
 import type { ModelRole } from "./generated/ModelRole";
 import type { MoveResult } from "./generated/MoveResult";
 import type { Readiness } from "./generated/Readiness";
+import type { ReviewList } from "./generated/ReviewList";
 import type { RunId } from "./generated/RunId";
 import type { RuntimePackage } from "./generated/RuntimePackage";
 import type { RuntimeRelease } from "./generated/RuntimeRelease";
 import type { SearchHit } from "./generated/SearchHit";
 import type { SegmentId } from "./generated/SegmentId";
-import type { SegmentView } from "./generated/SegmentView";
 import type { Settings } from "./generated/Settings";
 import type { SetupStatus } from "./generated/SetupStatus";
+import type { ShownAt } from "./generated/ShownAt";
 import type { SpeakerId } from "./generated/SpeakerId";
+import type { SpeakerView } from "./generated/SpeakerView";
 import type { StartRequest } from "./generated/StartRequest";
 import type { StartupReport } from "./generated/StartupReport";
 import type { StopSummary } from "./generated/StopSummary";
 import type { TrackChannel } from "./generated/TrackChannel";
+import type { TranscriptPage } from "./generated/TranscriptPage";
+import type { TranscriptWords } from "./generated/TranscriptWords";
 import type { UpdateCheck } from "./generated/UpdateCheck";
 import type { Waveform } from "./generated/Waveform";
-import type { Word } from "./generated/Word";
-import type { WordId } from "./generated/WordId";
 import type { WordsUpdate } from "./generated/WordsUpdate";
 import type { BackfillOutcome, DownloadsNotice, PunctOutcome, PunctStatus } from "./punctuation";
 
@@ -57,10 +61,12 @@ export function errorText(e: unknown): string {
 export const api = {
   listMeetings: () => invoke<MeetingSummary[]>("list_meetings"),
   getMeeting: (id: MeetingId) => invoke<MeetingDetail>("get_meeting", { id }),
-  getSegments: (id: MeetingId, offset: number, limit: number) =>
-    invoke<SegmentView[]>("get_segments", { id, offset, limit }),
-  getWords: (id: MeetingId, from_ms: number, to_ms: number) =>
-    invoke<Word[]>("get_words", { id, from_ms, to_ms }),
+  /** Lines of the transcript shown, with the run and revision they are of (lib/transcriptPages.ts). */
+  transcriptPage: (meeting_id: MeetingId, offset: number, limit: number) =>
+    invoke<TranscriptPage>("transcript_page", { meeting_id, offset, limit }),
+  /** The words of the lines `from` up to, not including, `to`. */
+  transcriptWords: (meeting_id: MeetingId, from: number, to: number) =>
+    invoke<TranscriptWords>("transcript_words", { meeting_id, from, to }),
   search: (query: string, limit: number) => invoke<SearchHit[]>("search", { query, limit }),
 
   importFile: (path: string, title: string | null = null) =>
@@ -78,10 +84,20 @@ export const api = {
     invoke<void>("merge_speakers", { from, into }),
   unmergeSpeaker: (speaker_id: SpeakerId) => invoke<void>("unmerge_speaker", { speaker_id }),
   markReviewed: (speaker_id: SpeakerId) => invoke<void>("mark_reviewed", { speaker_id }),
-  reassignSegment: (segment_id: SegmentId, speaker_id: SpeakerId) =>
-    invoke<void>("reassign_segment", { segment_id, speaker_id }),
-  splitSegment: (segment_id: SegmentId, word_id: WordId) =>
-    invoke<SegmentId>("split_segment", { segment_id, word_id }),
+  /** A correction by hand, given on what was on screen (`shownAt`); `takeAnswer` puts the answer in. */
+  correct: (at: ShownAt, change: Correction) => invoke<Corrected>("correct", { at, change }),
+  /** The corrections and names that wait for the user. */
+  review: (meeting_id: MeetingId) => invoke<ReviewList>("review", { meeting_id }),
+  /** `person` (`UnresolvedName.person`) is this speaker, who gets the name and the colour. */
+  givePerson: (meeting_id: MeetingId, person: number, to_speaker: SpeakerId) =>
+    invoke<void>("give_person", { meeting_id, person, to_speaker }),
+  /** Not asked about any more. */
+  dismissPerson: (meeting_id: MeetingId, person: number) => invoke<void>("dismiss_person", { meeting_id, person }),
+  /** The finished transcript that could not be shown yet; null: there is none. */
+  pendingRun: (meeting_id: MeetingId) => invoke<RunId | null>("pending_run", { meeting_id }),
+  showPendingRun: (meeting_id: MeetingId) => invoke<void>("show_pending_run", { meeting_id }),
+  /** For the Move dialog: also speakers without lines, and those merged into another (`merged_into`). */
+  allSpeakers: (meeting_id: MeetingId) => invoke<SpeakerView[]>("all_speakers", { meeting_id }),
   setMeetingTitle: (id: MeetingId, title: string) =>
     invoke<void>("set_meeting_title", { id, title }),
   setAudioKeep: (id: MeetingId, keep: boolean) => invoke<void>("set_audio_keep", { id, keep }),
@@ -124,12 +140,17 @@ export const api = {
   dataRootInfo: () => invoke<DataRootInfo>("data_root_info"),
   moveDataRoot: (to: string) => invoke<MoveResult>("move_data_root", { to }),
   restartApp: () => invoke<void>("restart_app"),
+  /** Whether there is text that closing the app would lose. The app then sends `app:closing` first. */
+  setUnsavedText: (unsaved: boolean) => invoke<void>("set_unsaved_text", { unsaved }),
+  /** The answer to `app:closing`; "asking" at once, as the app closes when it hears nothing. */
+  answerClosing: (answer: "asking" | "close" | "stay") => invoke<void>("answer_closing", { answer }),
   migrateLegacyData: () => invoke<MoveResult>("migrate_legacy_data"),
   startFresh: () => invoke<void>("start_fresh"),
   getAutostart: () => invoke<boolean>("get_autostart"),
   setAutostart: (enabled: boolean) => invoke<boolean>("set_autostart", { enabled }),
   checkForUpdate: () => invoke<UpdateCheck>("check_for_update"),
-  installUpdate: () => invoke<void>("install_update"),
+  /** The answer: why it was refused. */
+  installUpdate: () => invoke<string | null>("install_update"),
 
   listAudioDevices: () => invoke<AudioDevice[]>("list_audio_devices"),
   prepareRecording: () => invoke<void>("prepare_recording"),

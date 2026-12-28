@@ -111,7 +111,7 @@ export function echoLine(e: EchoInfo | null): EchoLine | null {
   return {
     text: `${detected(e)}: ${words(e.dropped)} removed from "me".`,
     action: "restore",
-    actionLabel: "Restore",
+    actionLabel: "Restore echo words",
     aec: e.aec,
   };
 }

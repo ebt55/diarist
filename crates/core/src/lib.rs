@@ -9,10 +9,13 @@
 //! GPU [`pipeline::JobQueue`]). The engine contract is [`engine`] over the
 //! data types in [`protocol`]. [`store::SqliteStore`] persists everything;
 //! [`audio`] decodes files, [`transcript`] builds segments, [`fusion`] tags
-//! words with diarization segments, [`export`] writes transcripts out and
-//! [`models`] finds, selects and downloads engines and models.
+//! words with diarization segments, [`corrections`] puts the user's changes on
+//! a transcript and finds them again on another one, [`export`] writes
+//! transcripts out and [`models`] finds, selects and downloads engines and
+//! models.
 
 pub mod audio;
+pub mod corrections;
 pub mod crash;
 pub mod db;
 pub mod diagnostics;

@@ -12,6 +12,7 @@ import type { JobStage } from "./generated/JobStage";
 import type { MeetingId } from "./generated/MeetingId";
 import type { MeetingSummary } from "./generated/MeetingSummary";
 import type { MissingPart } from "./generated/MissingPart";
+import type { MoveProgress } from "./generated/MoveProgress";
 import type { PostPassView } from "./generated/PostPassView";
 import type { RerunAudio } from "./generated/RerunAudio";
 import { againEndText } from "./processAgain";
@@ -19,6 +20,7 @@ import type { SegmentId } from "./generated/SegmentId";
 import type { Settings } from "./generated/Settings";
 import type { StartupReport } from "./generated/StartupReport";
 import { SETTING_DEFAULTS, type SettingKey } from "./generated/settingDefaults";
+import { kept } from "./toasts";
 import {
   BACKFILL_JOB_NAME,
   PUNCT_PROGRESS_EVENT,
@@ -50,7 +52,8 @@ export type Theme = "system" | "light" | "dark";
 
 export interface ToastAction {
   label: string;
-  run: () => void;
+  /** false: it could not be done now, and the message stays. */
+  run: () => unknown;
   /** The meeting the action opens (the toast goes when that meeting is deleted). */
   meetingId?: MeetingId;
 }
@@ -60,6 +63,8 @@ export interface Toast {
   kind: "info" | "success" | "error";
   message: string;
   action?: ToastAction;
+  /** Until it is dismissed (`kept`). */
+  stays?: boolean;
 }
 
 export interface Job {
@@ -91,6 +96,10 @@ export interface ConfirmRequest {
   message: string;
   confirmLabel: string;
   danger: boolean;
+  /** Enter means Cancel, for a question the user did not ask for. */
+  cancelFirst?: boolean;
+  /** Instead of "Cancel". */
+  cancelLabel?: string;
   resolve: (ok: boolean) => void;
 }
 
@@ -120,6 +129,8 @@ class AppState {
   toasts = $state<Toast[]>([]);
   jobs = $state<Job[]>([]);
   confirmRequest = $state.raw<ConfirmRequest | null>(null);
+  /** The data folder is being moved ("done": it waits for the restart). Nothing may be changed meanwhile (`MoveCover`). */
+  moving = $state.raw<MoveProgress | "done" | null>(null);
   helpOpen = $state(false);
   /** A Settings field to scroll to when Settings opens (`set-<name>`), from a checklist fix. */
   settingsAnchor = $state<string | null>(null);
@@ -295,10 +306,12 @@ class AppState {
 
   // ---- Toasts and dialogs --------------------------------------------------
 
-  toast(kind: Toast["kind"], message: string, action?: ToastAction): void {
+  /** `ms`: how long it stays; null: until it is dismissed (with the id this returns). */
+  toast(kind: Toast["kind"], message: string, action?: ToastAction, ms: number | null = TOAST_MS[kind]): number {
     const id = ++this.#toastId;
-    this.toasts = [...this.toasts.slice(-3), { id, kind, message, action }];
-    setTimeout(() => this.dismiss(id), TOAST_MS[kind]);
+    this.toasts = kept([...this.toasts, { id, kind, message, action, stays: ms === null }]);
+    if (ms !== null) setTimeout(() => this.dismiss(id), ms);
+    return id;
   }
 
   dismiss(id: number): void {
@@ -323,13 +336,15 @@ class AppState {
     return CPU_NOTICE;
   }
 
-  /** Error toast with a "Show log" action that opens Diagnostics. */
-  error(message: string): void {
+  /** Error toast with a "Show log" action that opens Diagnostics. `shown`: with names, which do not go into the log. */
+  error(message: string, shown = message): void {
     void api.log("error", message);
-    this.toast("error", message, { label: "Show log", run: () => (this.route = "diagnostics") });
+    this.toast("error", shown, { label: "Show log", run: () => (this.route = "diagnostics") });
   }
 
   confirm(opts: Omit<ConfirmRequest, "resolve">): Promise<boolean> {
+    // The one it takes the place of would wait for its answer for ever.
+    this.confirmRequest?.resolve(false);
     return new Promise((resolve) => {
       this.confirmRequest = {
         ...opts,
@@ -510,7 +525,7 @@ class AppState {
       });
       return;
     }
-    void this.refreshMeetings();
+    const refreshed = this.refreshMeetings();
     if (e.type === "cancelled") {
       this.toast("info", `Import of ${name} cancelled`);
     } else if (e.message === UNKNOWN_TOKENS_NOTICE && e.meeting_id !== null) {
@@ -520,8 +535,16 @@ class AppState {
       void api.log("warn", `import of ${name}: ${e.message}`);
       this.toast("error", `${name}: ${e.message}`, { label: "Open", run: () => this.open(id), meetingId: id });
     } else {
-      if (e.meeting_id !== null) this.#noteFailure(e.meeting_id, e.message);
-      this.error(`Import of ${name} failed: ${e.message}`);
+      const id = e.meeting_id;
+      if (id !== null) this.#noteFailure(id, e.message);
+      void refreshed.then(() => {
+        const m = this.meetings.find((m) => m.id === id);
+        if (m?.status !== "done") return this.error(`Import of ${name} failed: ${e.message}`);
+        // The transcript is there, only not on screen yet: the page of the meeting offers it.
+        void api.log("warn", `import: ${e.message}`);
+        const open = { label: "Open", run: () => this.open(m.id), meetingId: m.id };
+        this.toast("info", `"${m.title || name}" is transcribed, but the transcript could not be shown yet`, open);
+      });
     }
   }
 
@@ -677,7 +700,7 @@ class AppState {
 export const app = new AppState();
 
 /** True when a key event should be left to a text field. */
-export function isTyping(e: KeyboardEvent): boolean {
+export function isTyping(e: Event): boolean {
   const t = e.target as HTMLElement | null;
   if (!t) return false;
   if (t.isContentEditable) return true;

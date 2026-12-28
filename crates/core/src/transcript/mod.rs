@@ -236,14 +236,20 @@ pub fn segment(words: &[TranscriptWord], opts: &SegmentOptions) -> Vec<SegmentDr
 
 /// Joins word texts with single spaces, skipping empty words.
 pub fn join_text<'a>(words: impl Iterator<Item = &'a str>) -> String {
+    join_line(words.map(|w| (w, None)))
+}
+
+/// [`join_text`] for words that say what stands before them (`None`: one
+/// space; `words.sep`). Nothing stands before the first.
+pub fn join_line<'a>(words: impl Iterator<Item = (&'a str, Option<&'a str>)>) -> String {
     let mut s = String::new();
-    for w in words {
+    for (w, sep) in words {
         let w = w.trim();
         if w.is_empty() {
             continue;
         }
         if !s.is_empty() {
-            s.push(' ');
+            s.push_str(sep.unwrap_or(" "));
         }
         s.push_str(w);
     }
@@ -311,6 +317,7 @@ impl TranscriptBuilder {
         let si = t.segments.len();
         t.segments.push(NewSegment {
             speaker,
+            channel: None,
             start_ms: d.start_ms,
             end_ms: d.end_ms,
             text: d.text.clone(),

@@ -282,6 +282,7 @@ impl MemoryStore {
                 t += rng.range(150, 1_500);
                 let id = SegmentId(st.alloc());
                 let first_id = st.alloc_range(n_words);
+                let channel = st.speakers[&speaker].channel;
                 st.segments.insert(
                     id,
                     SegRow {
@@ -294,8 +295,10 @@ impl MemoryStore {
                             end_ms: t + len,
                             text,
                             seq: seq as i64,
+                            channel,
                         },
                         words: Words::Synthetic { first_id },
+                        corrected: false,
                     },
                 );
                 seg_ids.push(id);

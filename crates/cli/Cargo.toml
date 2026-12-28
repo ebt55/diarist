@@ -38,4 +38,6 @@ hound = "3.5"
 
 [dev-dependencies]
 hound = "3.5"
+# A database as an earlier release left it (tests/corrected.rs).
+rusqlite = { version = "0.40", features = ["bundled"] }
 tempfile = "3"

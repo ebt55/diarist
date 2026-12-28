@@ -1,7 +1,28 @@
 <script lang="ts">
-  import { onMount, untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { api, errorText, type ExportFormat, type Waveform } from "../lib/api";
+  import {
+    CLOSE_TEXT,
+    TYPE_AGAIN,
+    checkedText,
+    draftNote,
+    editedText,
+    inMeeting,
+    joinDialog,
+    mergedText,
+    otherDraftText,
+    refusalText,
+    restoreDialog,
+    restoredText,
+    staleText,
+    usedNewText,
+    type ReplacedText,
+  } from "../lib/correctionText";
+  import { Corrector } from "../lib/corrector";
+  import { drafts } from "../lib/drafts.svelte";
   import { echoInfo, echoLine, echoReasonText } from "../lib/echo";
+  import { editKey, isPlainLetter, type KeyFocus } from "../lib/editKeys";
+  import { focusMark, isUnfocused } from "../lib/focus";
   import { formatClock, formatDate, formatDuration } from "../lib/format";
   import type { EchoDroppedWord } from "../lib/generated/EchoDroppedWord";
   import type { MeetingDetail } from "../lib/generated/MeetingDetail";
@@ -9,19 +30,45 @@
   import type { ModelFile } from "../lib/generated/ModelFile";
   import type { RerunCheck } from "../lib/generated/RerunCheck";
   import type { SegmentId } from "../lib/generated/SegmentId";
-  import type { SegmentView } from "../lib/generated/SegmentView";
   import type { SpeakerId } from "../lib/generated/SpeakerId";
   import type { SpeakerView } from "../lib/generated/SpeakerView";
+  import type { TranscriptWords } from "../lib/generated/TranscriptWords";
+  import type { Word } from "../lib/generated/Word";
   import { SPEAKER_PALETTE as PALETTE } from "../lib/generated/palette";
   import { isAuto, languageLabel } from "../lib/languages";
+  import { joinsWith, lineNear } from "../lib/lineCursor";
+  import { cutAt } from "../lib/lineDialog";
+  import {
+    editLine,
+    followDrafts,
+    isEdited,
+    leaveDraft,
+    openIn,
+    reopen,
+    setAside,
+    setOpen,
+    sharing,
+    startOver,
+    typeAgain,
+    type Drafts,
+  } from "../lib/lineDraft";
   import { live } from "../lib/live.svelte";
   import { Player } from "../lib/player.svelte";
   import { parseVolume, playbackGain } from "../lib/playerGain";
   import { punctLine, punctMode, punctModel, punctReport } from "../lib/punctuation";
   import { app, isTyping } from "../lib/state.svelte";
+  import { ReviewState } from "../lib/review.svelte";
+  import { heardAt, type Decision } from "../lib/review";
+  import { decisionDialog, exportText, giveDialog } from "../lib/reviewText";
+  import { show, withWords, type Line, type Shown } from "../lib/transcript";
+  import { TranscriptLoader } from "../lib/transcriptPages";
+  import { isStillSo, type Seen } from "../lib/turn";
   import AudioBar from "./AudioBar.svelte";
   import Icon from "./Icon.svelte";
+  import LineDialog, { type LineRequest } from "./LineDialog.svelte";
+  import type { LineActions } from "./LineEditor.svelte";
   import LiveView from "./LiveView.svelte";
+  import ReviewPanel from "./ReviewPanel.svelte";
   import Menu, { type MenuItem } from "./Menu.svelte";
   import SpeakerLegend from "./SpeakerLegend.svelte";
   import Transcript from "./Transcript.svelte";
@@ -31,10 +78,35 @@
     /** Visible and receiving shortcuts (false while Settings is open). */
     active: boolean;
   }
-  let { meetingId, active }: Props = $props();
+  let { meetingId: shownId, active }: Props = $props();
+  // The view is made anew for every meeting. What it still waits for when it is
+  // left must not find the next meeting here.
+  // svelte-ignore state_referenced_locally
+  const meetingId = shownId;
+  /** The user went to another meeting, or away from this one and back. */
+  let isLeft = false;
 
-  const FIRST_PAGE = 300;
-  const PAGE = 2000;
+  /** A message about this meeting; left, it says which one that is. Errors go into the log, without the title. */
+  function say(kind: "info" | "success" | "error", text: string) {
+    const title = () => app.meetings.find((m) => m.id === meetingId)?.title ?? "";
+    const own = isLeft ? inMeeting(title(), text) : text;
+    if (kind === "error") app.error(text, own);
+    else app.toast(kind, own);
+  }
+
+  function focusLines() {
+    if (isLive) liveView?.focus();
+    else transcript?.focus();
+  }
+
+  /** Gives the lines the focus once `done`, unless the user has gone on: the button of it may be gone by then. */
+  async function thenList(done: Promise<unknown>) {
+    const mayMove = focusMark();
+    await done;
+    await tick();
+    if (!isLeft && mayMove()) focusLines();
+  }
+
   const EXPORTS: { format: ExportFormat; label: string }[] = [
     { format: "md", label: "Markdown (.md)" },
     { format: "txt", label: "Plain text (.txt)" },
@@ -57,9 +129,8 @@
   let liveView: ReturnType<typeof LiveView> | undefined = $state();
 
   let detail = $state.raw<MeetingDetail | null>(null);
-  let segments = $state.raw<SegmentView[]>([]);
-  let loaded = $state(false);
-  let fullyLoaded = $state(false);
+  /** The transcript with its speakers; null until it was read. */
+  let shown = $state.raw<Shown | null>(null);
   let loadError = $state<string | null>(null);
   let waveform = $state.raw<Waveform | null>(null);
   let noAudio = $state<string | null>(null);
@@ -75,7 +146,7 @@
   let now = $state(Date.now());
 
   const meeting = $derived(detail?.meeting ?? null);
-  const speakers = $derived(detail?.speakers ?? []);
+  const speakers = $derived(shown?.speakers ?? []);
   const roots = $derived(speakers.filter((s) => s.merged_into === null));
   const stereo = $derived(
     waveform ? waveform.channels === 2 : meeting?.source === "live" && player.ready,
@@ -105,21 +176,20 @@
   async function echoAction() {
     const run = detail?.current_run;
     const line = echo;
+    const n = echoData?.dropped ?? 0;
     if (!run || !line?.action || echoBusy) return;
     echoBusy = true;
     try {
       if (line.action === "restore") {
-        await api.restoreEchoDropped(run.id);
-        const n = echoData?.dropped ?? 0;
-        app.toast("success", `${n} far-end word${n === 1 ? " is" : "s are"} back in "me". Remove echo words again switches back.`);
+        await corrector.names(() => api.restoreEchoDropped(run.id));
+        say("success", `${n} far-end word${n === 1 ? " is" : "s are"} back in "me". Remove echo words again switches back.`);
       } else {
-        await api.removeRestoredEcho(run.id);
-        app.toast("info", `The echo words are out of "me" again; Restore puts them back.`);
+        await corrector.names(() => api.removeRestoredEcho(run.id));
+        say("info", `The echo words are out of "me" again; Restore echo words puts them back.`);
       }
       removed = null;
-      await reload();
     } catch (e) {
-      app.error(`${line.actionLabel} did not work (${errorText(e)}); reopen the meeting and try again`);
+      say("error", `${line.actionLabel} did not work (${errorText(e)}); reopen the meeting and try again`);
     } finally {
       echoBusy = false;
     }
@@ -252,7 +322,12 @@
         speakerFetch = undefined;
         api
           .getMeeting(meetingId)
-          .then((d) => (detail = d))
+          .then((d) => {
+            // After Stop the transcript is read, with everybody in it.
+            if (!isLive) return;
+            detail = d;
+            shown = shown && { ...shown, speakers: d.speakers };
+          })
           .catch(() => {});
       }, 300);
     }
@@ -276,7 +351,7 @@
   $effect(() => {
     const p = pendingScroll;
     const t = transcript;
-    if (!t || p === null || segments.length === 0) return;
+    if (!t || p === null || !shown?.lines.length) return;
     untrack(() => {
       pendingScroll = null;
       t.scrollTo(p);
@@ -286,6 +361,13 @@
   onMount(() => {
     if (audioEl) player.attach(audioEl);
     void load();
+    // F5 and Ctrl+R.
+    const refresh = () => {
+      if (!active) return;
+      if (shown) void reload();
+      else void load();
+    };
+    window.addEventListener("app:refresh", refresh);
     void loadModelFiles();
     const offPunct = app.onPunctuated((id) => {
       if (id !== meetingId) return;
@@ -297,6 +379,8 @@
       if (e.type === "done" && e.meeting_id === meetingId) {
         const t0 = performance.now();
         void refreshAll(transcript?.anchorMs() ?? null).then(() => {
+          // It could not be shown: the banner says so.
+          if (review.pending !== null) return;
           void api.log(
             "info",
             `meeting ${meetingId}: post-pass run shown ${Math.round(performance.now() - t0)} ms after job:done`,
@@ -308,6 +392,9 @@
       }
     });
     return () => {
+      isLeft = true;
+      app.dismiss(wayBack);
+      window.removeEventListener("app:refresh", refresh);
       off();
       offPunct();
       clearTimeout(speakerFetch);
@@ -315,37 +402,77 @@
     };
   });
 
+  // ---- Reading the transcript ------------------------------------------------
+
+  const loader = new TranscriptLoader<MeetingDetail>({
+    meeting: () => api.getMeeting(meetingId),
+    page: (offset, limit) => api.transcriptPage(meetingId, offset, limit),
+    show: (read, d) => {
+      if (d) detail = d;
+      put(show(shown, meetingId, read, d?.speakers ?? shown?.speakers ?? []));
+    },
+  });
+
+  /** Shows other lines, or another state of them. A text being typed goes along. */
+  function put(next: Shown) {
+    const before = shown;
+    shown = next;
+    // However it came to be here.
+    if (next.complete) loadError = null;
+    // Left and opened again, the new view does that: its lines may be ahead.
+    if (!isLeft || app.openId !== meetingId) drafts.set(meetingId, followDrafts(drafts.of(meetingId), next));
+    if (!isLeft) review.follow(before, next);
+  }
+
   async function load() {
-    const id = meetingId;
+    // Changes from before the meeting was left: their answers go to the view that sent them.
+    void drafts.queue(meetingId).rest?.then(() => (isLeft ? undefined : reload()));
+    const mayMove = focusMark();
     try {
-      const [d, first] = await Promise.all([api.getMeeting(id), api.getSegments(id, 0, FIRST_PAGE)]);
-      detail = d;
-      segments = first;
-      loaded = true;
-      if (d.meeting.status === "recording" || d.meeting.status === "processing") {
-        noAudio = d.meeting.status === "recording" ? "Recording…" : "Playback is ready when finalizing finishes.";
-      } else {
-        void loadAudio(id);
-      }
-      let all = first;
-      let page = first;
-      let limit = FIRST_PAGE;
-      while (page.length === limit) {
-        limit = PAGE;
-        page = await api.getSegments(id, all.length, PAGE);
-        all = all.concat(page);
-      }
-      if (all.length !== first.length) segments = all;
-      fullyLoaded = true;
+      await loader.open();
+      readReview();
+      if (isLeft || drafts.asked) return;
+      // A text that is not saved yet, from the last time; also one whose edit box was closed before that was known.
+      const texts = drafts.of(meetingId);
+      // The user came for a search hit: the text waits at its mark in the list, unless it is on that very line.
+      const hit = app.focus?.segmentId ?? hitShown;
+      if (hit !== null && openIn(texts)?.line !== hit) return drafts.set(meetingId, setAside(texts));
+      const line = openIn(texts)?.line;
+      const lost = texts.find((d) => d.failed);
+      if (line != null) void tick().then(() => transcript?.select(line));
+      // It takes the focus. If he has gone on to something else meanwhile, it waits as well.
+      else if (lost && active && mayMove()) drafts.open(lost);
     } catch (e) {
       loadError = errorText(e);
-      loaded = true;
     }
+  }
+
+  // Playback does not wait for the rest of a long transcript.
+  const opened = $derived(shown !== null);
+  $effect(() => {
+    if (opened) untrack(preparePlayback);
+  });
+
+  function preparePlayback() {
+    const status = detail?.meeting.status;
+    if (status === "recording") noAudio = "Recording…";
+    else if (status === "processing") noAudio = "Playback is ready when finalizing finishes.";
+    else void loadAudio(meetingId);
+  }
+
+  /** The words of the lines on screen, from the list. */
+  function takeWords(from: number, to: number, words: TranscriptWords) {
+    if (!shown) return;
+    const next = withWords(shown, from, to, words);
+    if (next !== shown) shown = next;
+    // The transcript was changed and nobody said so (the bulk punctuation, the command line).
+    else if (!loader.isReading) void reload();
   }
 
   async function loadAudio(id: MeetingId) {
     try {
       const url = await api.getAudioUrl(id);
+      if (isLeft) return;
       noAudio = null;
       player.error = null;
       player.url = url;
@@ -367,47 +494,52 @@
     );
   }
 
+  function readReview() {
+    if (!isLeft) void review.read();
+  }
+
   async function reload(focus?: SegmentId) {
-    if (focus !== undefined) transcript?.setPendingFocus(focus);
     try {
-      const [d, segs] = await Promise.all([
-        api.getMeeting(meetingId),
-        api.getSegments(meetingId, 0, 1_000_000),
-      ]);
-      detail = d;
-      segments = segs;
+      await loader.again();
+      readReview();
+      if (focus !== undefined) transcript?.select(focus);
     } catch (e) {
-      app.error(`Could not reload the meeting (${errorText(e)}); press F5 to try again`);
+      if (!isLeft) app.error(`Could not reload the meeting (${errorText(e)}); press F5 to try again`);
     }
   }
+
+  // Back from Settings: the box is still open, and the keys are for it.
+  let wasActive = true;
+  $effect(() => {
+    const isBack = active && !wasActive;
+    wasActive = active;
+    if (isBack) untrack(() => draft && void tick().then(() => isUnfocused() && transcript?.focusBox()));
+  });
 
   /**
    * Refetches everything (after Stop, a finished post-pass, a retry) and
    * scrolls to `scroll`: a meeting time, the end, or nowhere in particular.
    */
   async function refreshAll(scroll: number | "end" | null) {
+    if (isLeft) return void app.refreshMeetings();
     try {
-      const [d, segs] = await Promise.all([api.getMeeting(meetingId), api.getSegments(meetingId, 0, 1_000_000)]);
-      detail = d;
-      segments = segs;
-      fullyLoaded = true;
+      await loader.again();
+      if (isLeft) return void app.refreshMeetings();
       pendingScroll = scroll;
       void app.refreshMeetings();
-      if (d.meeting.status === "processing") {
-        noAudio = "Playback is ready when finalizing finishes.";
-      } else if (d.meeting.status !== "recording") {
-        void loadAudio(meetingId);
-      }
+      preparePlayback();
+      await review.read();
     } catch (e) {
-      app.error(`Could not reload the meeting (${errorText(e)}); press F5 to try again`);
+      say("error", `Could not reload the meeting (${errorText(e)}); press F5 to try again`);
     }
   }
 
   async function retryPostPass() {
     retrying = true;
+    const title = meeting?.title ?? "";
     try {
       const job = await api.rerunPostPass(meetingId);
-      app.trackPostPass(job, meetingId, meeting?.title ?? "");
+      app.trackPostPass(job, meetingId, title);
       await refreshAll(transcript?.anchorMs() ?? null);
     } catch (e) {
       app.error(`Retry failed (${errorText(e)}); Diagnostics, Why isn't it working, shows what is missing`);
@@ -417,13 +549,15 @@
   }
 
   // Open-at-segment requests (search hits).
+  let hitShown: number | null = null;
   $effect(() => {
     const f = app.focus;
-    if (!f || f.meetingId !== meetingId || !fullyLoaded) return;
+    if (!f || f.meetingId !== meetingId || !shown?.complete) return;
     untrack(() => {
-      transcript?.reveal(f.segmentId);
+      transcript?.reveal(f.segmentId, f.startMs);
       player.seek(f.startMs);
       app.focus = null;
+      hitShown = f.segmentId;
     });
   });
 
@@ -432,13 +566,15 @@
   async function commitTitle() {
     if (!titleEl || !meeting) return;
     const title = titleEl.value.trim();
-    if (title === meeting.title) return;
+    const before = meeting.title;
+    if (title === before) return;
     try {
-      await api.setMeetingTitle(meeting.id, title);
+      await api.setMeetingTitle(meetingId, title);
       detail = detail && { ...detail, meeting: { ...detail.meeting, title } };
-      app.patchMeeting(meeting.id, { title });
+      app.patchMeeting(meetingId, { title });
     } catch (e) {
-      titleEl.value = meeting.title;
+      // Leaving the meeting takes the focus from the title as well.
+      if (titleEl) titleEl.value = before;
       app.error(`Could not rename the meeting (${errorText(e)}); try again, or restart Diarist if it keeps failing`);
     }
   }
@@ -472,9 +608,10 @@
 
   async function exportAs(format: ExportFormat) {
     if (!meeting) return;
+    const waiting = review.waiting.length;
     try {
-      const path = await api.exportMeeting(meeting.id, format);
-      if (path) app.toast("success", `Exported to ${path}`);
+      const path = await api.exportMeeting(meetingId, format);
+      if (path) app.toast("success", `Exported to ${path}${exportText(waiting)}`);
     } catch (e) {
       app.error(`Export failed (${errorText(e)}); choose a folder you can write to and try again`);
     }
@@ -503,45 +640,48 @@
     renaming = { speakerId, anchor, range };
   }
 
-  async function commitRename(name: string) {
+  async function commitRename(name: string, isEnter: boolean) {
     const r = renaming;
-    renaming = null;
+    closeRename();
     if (!r) return;
     const sp = speakers.find((s) => s.id === r.speakerId);
-    if (sp && name.trim() === (sp.display_name ?? "")) {
-      refocus(r.anchor);
-      return;
-    }
+    // Enter on the name that is there says that it is right, if somebody has to look.
+    const isAnswer = isEnter && sp?.needs_review && sp.display_name;
+    if (sp && name.trim() === (sp.display_name ?? "") && !isAnswer) return;
     try {
-      if (r.range) {
-        // While recording there are no segments: the live line's range is the anchor.
-        await api.renameSpeakerAt(r.speakerId, name, r.range.start_ms, r.range.end_ms);
-      } else {
-        await api.renameSpeaker(r.speakerId, name, r.anchor);
-      }
-      await reload(r.anchor ?? undefined);
+      await corrector.names(async () => {
+        if (r.range) {
+          // While recording there are no segments: the live line's range is the anchor.
+          await api.renameSpeakerAt(r.speakerId, name, r.range.start_ms, r.range.end_ms);
+        } else {
+          await api.renameSpeaker(r.speakerId, name, r.anchor);
+        }
+      });
     } catch (e) {
-      app.error(`Rename failed (${errorText(e)}); try again, or restart Diarist if it keeps failing`);
+      say("error", `Rename failed (${errorText(e)}); try again, or restart Diarist if it keeps failing`);
     }
-    refocus(r.anchor);
   }
 
-  function refocus(anchor: SegmentId | null) {
-    if (isLive) liveView?.focus();
-    else if (anchor !== null) transcript?.focus();
+  /** The focus goes to the lines at once, and not only with the answer. A click elsewhere has taken it already. */
+  function closeRename() {
+    renaming = null;
+    if (document.activeElement?.matches(".legend .rename")) focusLines();
   }
 
-  async function edit(what: string, fn: () => Promise<void>) {
+  async function edit(what: string, fn: () => Promise<void>, seen?: Seen) {
     try {
-      await fn();
-      await reload();
+      await corrector.names(fn, seen);
     } catch (e) {
-      app.error(`${what} failed (${errorText(e)}); try again, or restart Diarist if it keeps failing`);
+      say("error", `${what} failed (${errorText(e)}); try again, or restart Diarist if it keeps failing`);
     }
   }
 
   function markReviewed(sp: SpeakerView) {
-    void edit("Mark reviewed", () => api.markReviewed(sp.id));
+    void thenList(edit("Taking the mark away", () => api.markReviewed(sp.id)));
+  }
+
+  function unmerge(sp: SpeakerView) {
+    void thenList(edit("Unmerge", () => api.unmergeSpeaker(sp.id)));
   }
 
   /** A speaker's next or previous line, from the header: starts at the playhead, or the cursor before any playback. */
@@ -553,7 +693,7 @@
     const others = roots.filter((r) => r.id !== sp.id);
     // While recording there is no transcript to move in.
     const jumps: MenuItem[] =
-      isLive || segments.length === 0
+      isLive || !shown?.lines.length
         ? []
         : [
             { kind: "item", label: "Next line", hint: "L", run: () => jumpSpeaker(sp, 1) },
@@ -563,7 +703,7 @@
       ...jumps,
       { kind: "item", label: `Rename ${sp.name}…`, hint: "R", run: () => startRename(sp.id, null) },
       ...(sp.needs_review
-        ? [{ kind: "item", label: "Mark reviewed", run: () => markReviewed(sp) } as MenuItem]
+        ? [{ kind: "item", label: checkedText(sp), run: () => markReviewed(sp) } as MenuItem]
         : []),
       {
         kind: "swatches",
@@ -573,6 +713,9 @@
         pick: (c) => void edit("Colour change", () => api.setSpeakerColor(sp.id, c)),
       },
     ];
+    for (const s of speakers.filter((s) => s.merged_into === sp.id)) {
+      items.push({ kind: "item", label: `Unmerge ${mergedText(s, sp.name)}`, run: () => unmerge(s) });
+    }
     if (others.length > 0) {
       items.push({ kind: "header", label: `Merge ${sp.name} into` });
       for (const r of others) {
@@ -580,23 +723,314 @@
           kind: "item",
           label: r.name,
           color: r.color,
-          run: () => void edit("Merge", () => api.mergeSpeakers(sp.id, r.id)),
+          run: () => void thenList(edit("Merge", () => api.mergeSpeakers(sp.id, r.id))),
         });
       }
     }
     menu = { items, x, y, label: `Actions for ${sp.name}` };
   }
 
+  // ---- Corrections by hand (docs/plans/22, section 8) -------------------------
+
+  /** The text in the edit box, if one is open here. */
+  const draft = $derived(openIn(drafts.of(meetingId)));
+  /** What came of saving it, until the user types on. */
+  let note = $state<string | null>(null);
+  /** The key that opened the edit box may still be down. */
+  let opening = false;
+  let dialog = $state.raw<LineRequest | null>(null);
+
+  const corrector = new Corrector(
+    {
+      shown: () => shown,
+      show: (next) => {
+        put(next);
+        readReview();
+      },
+      isOnScreen: () => !isLeft,
+      drafts: () => drafts.of(meetingId),
+      setDrafts: (d) => drafts.set(meetingId, d),
+      cursor: () => transcript?.current()?.id ?? null,
+      select: (line) => transcript?.select(line),
+      send: (at, change) => api.correct(at, change),
+      reload: () => reload(),
+      mustWait: (...lines) => !isLeft && mustWait(...lines),
+      askJoin: ({ line, next, between }) => app.confirm({ ...joinDialog(line, next, between), danger: false }),
+      askRestore: (line, also) => app.confirm({ ...restoreDialog(line, also), danger: false }),
+      tell: (text, where) => {
+        if (where === "box") note = text;
+        else say(where === "toast" ? "info" : "error", text);
+      },
+      tellNotSaved: (d, why) => drafts.tellNotSaved(d, why),
+    },
+    drafts.queue(meetingId),
+  );
+
+  /** Whether the line waits for something: its edit box, or the end of a job. Says so. */
+  function mustWait(...lines: Line[]): boolean {
+    const isOpen = draft && isEdited(drafts.of(meetingId), ...lines.map((l) => l.id));
+    const why = finalizing ? refusalText("busy", "move") : isOpen ? editedText(draft.start_ms) : null;
+    if (why) app.toast("info", why);
+    return why !== null;
+  }
+
+  /** What E and the buttons that bring a text back do. `next` null: another one is open and not saved; false then. */
+  function openBox(next: Drafts | null): boolean {
+    const before = openIn(drafts.of(meetingId));
+    if (!next && before) {
+      app.toast("info", (before.line === null && draftNote(before)) || otherDraftText(before.start_ms));
+      if (before.line !== null) transcript?.select(before.line);
+    }
+    if (!next) return false;
+    const now = openIn(next);
+    if (now?.key !== before?.key) note = null;
+    drafts.set(meetingId, next);
+    if (now?.line == null) return true;
+    transcript?.select(now.line);
+    void tick().then(() => transcript?.focusBox());
+    return true;
+  }
+
+  // "Open it" on a text that could not be saved, also from another meeting.
+  $effect(() => {
+    const asked = drafts.asked;
+    if (asked?.meetingId !== meetingId || !shown?.complete || !transcript) return;
+    untrack(() => {
+      drafts.asked = null;
+      const all = drafts.of(meetingId);
+      if (all.some((d) => d.key === asked.key)) openBox(reopen(all, asked.key));
+    });
+  });
+
+  /** The words of the user's that were replaced, the latest first, until they are in an edit box or the meeting is left. */
+  let replaced: { text: string; was: readonly Line[] }[] = [];
+  /** The one message that brings them back, one line after the other. */
+  let wayBack = -1;
+
+  /** Says that the words of these lines, as they were, are replaced. Those of the one the user was on come back first. */
+  function sayReplaced(text: ReplacedText, lines: readonly Line[], first?: SegmentId) {
+    if (isLeft || !shown) return;
+    if (lines.length === 0) return void app.toast("success", text(null, 0));
+    // With the message closed the user has given the earlier ones up.
+    if (!app.toasts.some((t) => t.id === wayBack)) replaced = [];
+    const hasFirst = (part: Line[]) => Number(part.some((l) => l.id === first));
+    const parts = sharing(shown, lines).sort((a, b) => hasFirst(b) - hasFirst(a));
+    replaced = [...parts.map((was, n) => ({ text: text(was[0]!.start_ms, parts.length - n - 1), was })), ...replaced];
+    offerWayBack();
+  }
+
+  function offerWayBack() {
+    app.dismiss(wayBack);
+    const next = replaced[0];
+    if (!next) return;
+    const run = () => {
+      app.route = "library";
+      if (!shown || !openBox(typeAgain(drafts.of(meetingId), shown, next.was))) return false;
+      replaced = replaced.filter((r) => r !== next);
+      offerWayBack();
+    };
+    wayBack = app.toast("success", next.text, { label: TYPE_AGAIN, meetingId, run }, null);
+  }
+
+  async function openSpeakerDialog(request: Omit<LineRequest, "speakers">) {
+    try {
+      const all = (await api.allSpeakers(meetingId)).filter((s) => s.merged_into === null);
+      // The user has not waited for it.
+      if (isLeft || mustWait(request.line)) return;
+      if (!shown || !isStillSo(request, shown)) return void app.toast("info", staleText(request.kind));
+      // As on the list and its number keys; then those who have no line now.
+      const others = all.filter((s) => !roots.some((r) => r.id === s.id));
+      dialog = { ...request, speakers: [...roots, ...others] } as LineRequest;
+    } catch (e) {
+      app.error(`Could not list the speakers (${errorText(e)}); try again, or restart Diarist if it keeps failing`);
+    }
+  }
+
+  const lineActions: LineActions = {
+    key: correctionKey,
+    edit: (line) => {
+      if (shown && !(finalizing && mustWait())) openBox(editLine(drafts.of(meetingId), shown, line));
+    },
+    move: (line) => {
+      if (!mustWait(line)) void openSpeakerDialog({ kind: "move", line });
+    },
+    moveTo: (line, speaker) => {
+      if (!mustWait(line)) void corrector.run({ type: "move", line: line.id, to: { speaker } }, { line });
+    },
+    split: (line, word) => {
+      if (!mustWait(line)) void openSplit(line, word);
+    },
+    join: (line) => void corrector.join(line.id),
+    restore: async (line) => {
+      const lines = mustWait(line) ? null : await corrector.restore(line);
+      if (lines) sayReplaced(restoredText, lines, line.id);
+    },
+    type: (text) => {
+      note = null;
+      if (draft) drafts.set(meetingId, setOpen(drafts.of(meetingId), { ...draft, text }));
+    },
+    save: (over) => {
+      if (!draft?.save) note = null;
+      void corrector.save(over);
+    },
+    leave: () => {
+      note = null;
+      drafts.set(meetingId, leaveDraft(drafts.of(meetingId)));
+    },
+    startOver: () => {
+      if (draft) drafts.set(meetingId, setOpen(drafts.of(meetingId), startOver(draft)));
+    },
+    play: () => {
+      // In the edit box: this line, if the playhead is somewhere else.
+      const isOutside = draft && (player.currentMs < draft.start_ms || player.currentMs >= draft.end_ms);
+      if (isOutside && !player.playing) player.seek(draft.start_ms);
+      void player.toggle();
+    },
+  };
+
+  function copyDraft() {
+    if (!draft) return;
+    navigator.clipboard.writeText(draft.text).then(
+      () => app.toast("info", "Copied your text"),
+      (e) => app.error(`Could not copy your text (${errorText(e)}); select it and press Ctrl+C`),
+    );
+  }
+
+  /** The words of a line, also of one that was just scrolled to. */
+  async function wordsOf(line: Line): Promise<readonly Word[]> {
+    if (shown && !shown.words.has(line.id)) {
+      const n = shown.lines.findIndex((l) => l.id === line.id);
+      try {
+        takeWords(n, n + 1, await api.transcriptWords(meetingId, n, n + 1));
+      } catch {
+        // As without words.
+      }
+    }
+    return shown?.words.get(line.id) ?? [];
+  }
+
+  async function openSplit(line: Line, at: Word | null) {
+    const words = await wordsOf(line);
+    if (words.length < 2) return app.toast("info", refusalText("edge", "split"));
+    await openSpeakerDialog({ kind: "split", line, words, cut: cutAt(words, at) } as Omit<LineRequest, "speakers">);
+  }
+
+  // ---- Review (docs/plans/22, section 7) ----------------------------------------
+
+  let panel: ReturnType<typeof ReviewPanel> | undefined = $state();
+
+  const review = new ReviewState({
+    meetingId: () => meetingId,
+    shown: () => shown,
+    run: async (change) => {
+      if (change.type === "place_here") {
+        const lines = shown?.lines ?? [];
+        const n = lines.findIndex((l) => l.id === change.line);
+        const next = review.placing?.item.kind === "join" ? joinsWith(lines, n) : -1;
+        if (mustWait(...[lines[n], lines[next]].filter((l) => l !== undefined))) return;
+      }
+      await corrector.run(change, { list: review.list ?? undefined });
+    },
+    wordsOf,
+    reveal: (w) => {
+      const [lines, at] = [shown?.lines ?? [], heardAt(w)];
+      const line = lines.find((l) => l.id === w.item?.line) ?? (at && lineNear(lines, at));
+      if (line) transcript?.reveal(line.id, line.start_ms);
+    },
+    focus: (where) => (where === "panel" ? void tick().then(() => panel?.focus()) : transcript?.focus()),
+  });
+
+  async function onDecide(decision: Decision) {
+    const item = review.current?.item;
+    const list = review.list;
+    if (!item || !list) return;
+    const line = shown?.lines.find((l) => l.id === item.line);
+    if (mustWait(...(line ? [line] : []))) return;
+    if (decision === "place_here") return review.startPlacing(item);
+    const question = decisionDialog(decision, item);
+    if (question && !(await app.confirm(question))) return panel?.focus();
+    await review.decide(async () => {
+      const lines = await corrector.run({ type: decision, edit: item.edit }, { list, line });
+      if (lines && decision === "use_model" && item.kind === "text") sayReplaced(usedNewText, lines);
+    });
+  }
+
+  async function onGive(to: SpeakerView | null) {
+    const name = review.current?.name;
+    const list = review.list;
+    if (!name || !list || mustWait()) return;
+    if (to?.display_name && !(await app.confirm(giveDialog(name.name, to.name)))) return panel?.focus();
+    await review.decide(() =>
+      to
+        ? edit("Naming the speaker", () => api.givePerson(meetingId, name.person, to.id), { list })
+        : edit("Taking the name off the list", () => api.dismissPerson(meetingId, name.person), { list }),
+    );
+  }
+
+  let showingPending = $state(false);
+
+  /** The finished transcript that could not be shown yet ("Finish the switch"). */
+  async function showPending() {
+    showingPending = true;
+    try {
+      await drafts.queue(meetingId).add(() => api.showPendingRun(meetingId));
+      say("success", "This is the new transcript now");
+    } catch (e) {
+      say("error", `Could not show the new transcript (${errorText(e)}); it is kept, try again, or restart Diarist if it keeps failing`);
+    }
+    await refreshAll(transcript?.anchorMs() ?? null);
+    showingPending = false;
+  }
+
+  function correctionKey(e: KeyboardEvent, focus: KeyFocus): boolean {
+    const line = transcript?.current() ?? null;
+    const action = editKey(e, {
+      focus,
+      overlay: isCovered(),
+      recording: isLive,
+      line: line !== null,
+      opening,
+    });
+    if (focus === "editor" && !e.repeat) opening = false;
+    if (action === null) return false;
+    e.stopPropagation();
+    if (action !== "text") e.preventDefault();
+    if (action === "undo") void corrector.undo();
+    else if (action === "save") lineActions.save();
+    else if (action === "leave") lineActions.leave();
+    else if (action === "play") lineActions.play();
+    else if (line && action === "edit") {
+      opening = true;
+      lineActions.edit(line);
+    } else if (line && action === "split") lineActions.split(line, transcript?.playheadWord(line) ?? null);
+    else if (line && action === "join") lineActions.join(line);
+    return true;
+  }
+
   // ---- Keyboard --------------------------------------------------------------
 
+  /** A menu, a dialog or the box for a name is open: the keys are theirs. */
+  function isCovered(): boolean {
+    return !!(menu || dialog || renaming || app.confirmRequest || app.helpOpen || live.sheetOpen);
+  }
+
+  /** While a place is chosen, a letter is nobody's shortcut, wherever the focus is. The list and the panel see to theirs. */
+  function onkeydowncapture(e: KeyboardEvent) {
+    if (!active || !review.placing || isCovered() || isTyping(e) || !isPlainLetter(e)) return;
+    if ((e.target as Element).closest?.("#transcript, #review")) return;
+    e.preventDefault();
+    e.stopPropagation();
+  }
+
   function onkeydown(e: KeyboardEvent) {
-    if (!active || e.defaultPrevented || menu || renaming || app.confirmRequest || app.helpOpen || live.sheetOpen) {
-      return;
-    }
+    if (!active || e.defaultPrevented || isCovered()) return;
+    const onPage = e.target === document.body || (e.target as HTMLElement).closest?.(".meeting");
+    if (correctionKey(e, isTyping(e) ? "field" : onPage ? "meeting" : "elsewhere")) return;
     const key = e.key;
     if (e.ctrlKey && !e.shiftKey && !e.altKey) {
       if ((key === "e" || key === "E") && !isLive) exportMenu();
-      else if (key === "Delete" && !isLive) void deleteMeeting();
+      // In a text field, the title for example, it deletes a word.
+      else if (key === "Delete" && !isLive && !isTyping(e)) void deleteMeeting();
       else if (key === "2") (isLive ? liveView : transcript)?.focus();
       else return;
       e.preventDefault();
@@ -637,6 +1071,13 @@
         break;
       case ".":
         transcript?.revealPlayhead();
+        break;
+      case "v":
+      case "V":
+        // At the line of the cursor, if it has something to look at.
+        if (review.waiting.length > 0) review.open(review.marks.get(transcript?.current()?.id ?? -1));
+        else if (review.isOpen) panel?.focus();
+        else app.toast("info", "Nothing is waiting for you in Review");
         break;
       case "g":
       case "G":
@@ -724,15 +1165,15 @@
   }
 </script>
 
-<svelte:window {onkeydown} />
+<svelte:window {onkeydowncapture} {onkeydown} />
 
 <!-- svelte-ignore a11y_media_has_caption -->
 <audio bind:this={audioEl} crossorigin="anonymous" preload="metadata" src={player.url ?? undefined}></audio>
 
-<section class="meeting" aria-label={meeting?.title || "Meeting"}>
+<section class="meeting" class:reviewing={review.isOpen} aria-label={meeting?.title || "Meeting"}>
   {#if loadError}
     <p class="state error" role="alert">Could not open this meeting: {loadError}. Press F5 to try again.</p>
-  {:else if !loaded || !meeting}
+  {:else if !shown || !meeting}
     <p class="state">Loading…</p>
   {:else}
     <header class="m-head">
@@ -774,6 +1215,24 @@
           {#if labelsFull}<span class="chip warn">All 8 speaker labels in use</span>{/if}
         </div>
         <div class="actions">
+          {#if review.waiting.length > 0 && !isLive}
+            {@const n = review.waiting.length}
+            <button
+              type="button"
+              class="btn waits"
+              aria-expanded={review.isOpen}
+              aria-label="{n} to review"
+              onclick={() => (review.isOpen ? review.close() : review.open())}
+              title="Corrections and names Diarist is not sure about (V)"
+            >
+              {n}<span class="btn-label">to review</span>
+            </button>
+          {/if}
+          {#if shown.undo.label && !isLive}
+            <button type="button" class="btn" onclick={() => thenList(corrector.undo())} title="{shown.undo.label} (Ctrl+Z)">
+              <Icon name="undo" /><span class="btn-label">{shown.undo.label}</span>
+            </button>
+          {/if}
           <button
             type="button"
             class="btn"
@@ -865,14 +1324,10 @@
       speakers={shownSpeakers}
       renaming={renaming?.speakerId ?? null}
       oncommit={commitRename}
-      oncancel={() => {
-        const r = renaming;
-        renaming = null;
-        refocus(r?.anchor ?? null);
-      }}
+      oncancel={closeRename}
       onstartrename={(id) => startRename(id, null)}
       onmenu={speakerMenu}
-      onunmerge={(sp) => void edit("Unmerge", () => api.unmergeSpeaker(sp.id))}
+      onunmerge={unmerge}
       onreviewed={markReviewed}
       onjump={isLive ? undefined : jumpSpeaker}
     />
@@ -916,23 +1371,76 @@
           </div>
         </div>
       {/if}
-      <Transcript
-        bind:this={transcript}
-        {meetingId}
-        {segments}
-        {roots}
-        {player}
-        complete={fullyLoaded}
-        onchanged={reload}
-        onrename={startRename}
-      />
+      {#if review.pending !== null && !finalizing}
+        <div class="banner info" role="status">
+          <div class="b-main">
+            <strong>{shown.runId === null ? "The transcript is finished." : "A new transcript is ready."}</strong>
+            <span>
+              It could not be shown when it was finished.{shown.runId === null ? "" : " Your corrections and names go with it."}
+            </span>
+          </div>
+          <button type="button" class="btn btn-primary" disabled={showingPending} onclick={() => thenList(showPending())}>
+            {showingPending ? "Working…" : "Show the new transcript"}
+          </button>
+        </div>
+      {/if}
+      {#if draft?.line === null}
+        <div class="lost" role="status">
+          <p>{draftNote(draft)}</p>
+          <p class="lost-text">{draft.text}</p>
+          <button type="button" class="btn" onclick={copyDraft}>Copy text</button>
+          <button
+            type="button"
+            class="btn"
+            onclick={() => {
+              lineActions.leave();
+              transcript?.focus();
+            }}>{CLOSE_TEXT}</button
+          >
+        </div>
+      {/if}
+      {#if review.isOpen}
+        <ReviewPanel bind:this={panel} {review} {shown} {roots} {player} ondecide={(d) => void onDecide(d)} ongive={(to) => void onGive(to)} />
+      {/if}
+      {#if shown.runId === null && review.pending !== null}
+        <!-- There is one, as the banner says. -->
+        <div class="state"></div>
+      {:else}
+        <Transcript
+          bind:this={transcript}
+          {shown}
+          {roots}
+          {player}
+          {draft}
+          {note}
+          actions={lineActions}
+          {review}
+          onwords={takeWords}
+          onrename={startRename}
+        />
+      {/if}
     {/if}
   {/if}
 
   {#if !isLive}
-    <AudioBar {player} {waveform} {stereo} noAudio={loaded ? noAudio : null} fallbackMs={meeting?.duration_ms ?? 0} />
+    <AudioBar {player} {waveform} {stereo} noAudio={shown || loadError ? noAudio : null} fallbackMs={meeting?.duration_ms ?? 0} />
   {/if}
 </section>
+
+{#if dialog}
+  {@const { line } = dialog}
+  {#key dialog}
+    <LineDialog
+      request={dialog}
+      numbered={roots.length}
+      ondo={(change) => void corrector.run(change, { line })}
+      onclose={() => {
+        dialog = null;
+        void tick().then(() => transcript?.focus());
+      }}
+    />
+  {/key}
+{/if}
 
 {#if menu}
   <Menu items={menu.items} x={menu.x} y={menu.y} label={menu.label} onclose={() => (menu = null)} />
@@ -1000,8 +1508,19 @@
     color: var(--fg-muted);
     font-size: 12px;
   }
+  .waits {
+    border-color: var(--warning-border);
+    background: var(--warning-bg);
+    color: var(--warning-fg);
+  }
   @container meeting (max-width: 620px) {
     .btn-label {
+      display: none;
+    }
+  }
+  /* In a low window Review needs the room. */
+  @media (max-height: 560px) {
+    .reviewing :global(.legend) {
       display: none;
     }
   }
@@ -1034,6 +1553,32 @@
   .rw {
     margin-right: 10px;
     white-space: nowrap;
+  }
+  /* A typed text whose line is gone. */
+  .lost {
+    display: flex;
+    flex: none;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    align-items: center;
+    margin: 0 14px 8px;
+    padding: 8px 12px;
+    border: 1px solid var(--warning-border);
+    border-radius: var(--radius);
+    background: var(--warning-bg);
+  }
+  .lost p {
+    flex: 1 1 100%;
+    margin: 0;
+  }
+  .lost .lost-text {
+    max-height: 96px;
+    padding: 6px 8px;
+    overflow-y: auto;
+    border-radius: 4px;
+    background: var(--bg);
+    overflow-wrap: anywhere;
+    user-select: text;
   }
   .banner {
     display: flex;

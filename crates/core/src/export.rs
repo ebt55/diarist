@@ -1,22 +1,33 @@
 //! Transcript export: Markdown, plain text, JSON, SRT, WebVTT and RTTM.
 //!
-//! [`ExportDoc::from_store`] reads a meeting's current run through the
-//! [`Store`] trait (speakers resolved through merges, so exports show what
-//! the UI shows); [`render`] turns it into one of the [`ExportFormat`]s.
-//! RTTM is for the eval harness: one line per segment with the speaker's
-//! engine label (no spaces), times in seconds. [`file_name`] and
-//! [`ExportFormat::filter_name`] serve the desktop save dialog; the format
-//! crosses the Tauri boundary as its extension (`"md"`, `"txt"`, ...).
+//! [`ExportDoc::from_store`] reads what a meeting shows now, all of one state
+//! (speakers resolved through merges, corrections as on screen); [`render`]
+//! turns it into one of the [`ExportFormat`]s. RTTM is for the eval harness:
+//! one line per segment with a label for the speaker (no spaces), times in
+//! seconds. [`file_name`] and [`ExportFormat::filter_name`] serve the desktop
+//! save dialog; the format crosses the Tauri boundary as its extension
+//! (`"md"`, `"txt"`, ...).
+//!
+//! JSON says more than the screen. These fields are only there when there is
+//! something to say (docs/02-data-model.md, "JSON export"):
+//!
+//! - a word: `edited`, the user typed it;
+//! - a segment: `corrected`, its text was corrected by hand, and what the
+//!   model heard there as `original_text` and `original_words`;
+//! - a speaker: `needs_review`, the screen asks to check who this is.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::corrections::BaseWord;
 use crate::error::{CoreError, Result};
-use crate::store::Store;
-use crate::types::{Meeting, MeetingId, SegmentId, Word};
+use crate::store::{RunStore, StoreError};
+use crate::transcript::{join_line, join_text};
+use crate::types::{Meeting, MeetingId, SegmentId, SpeakerId, Word};
 use crate::views::{SegmentView, SpeakerView};
 
 /// Output formats of [`render`]. Serialized as the file extension.
@@ -115,37 +126,76 @@ pub struct ExportDoc {
     pub meeting: Meeting,
     pub speakers: Vec<SpeakerView>,
     pub segments: Vec<SegmentView>,
+    /// Line by line, in the order they stand in.
     pub words: Vec<Word>,
+    /// The model's words for each corrected line, by its `seq`
+    /// ([`RunStore::original_words`]).
+    pub originals: BTreeMap<i64, Vec<BaseWord>>,
 }
 
+/// So often a transcript is read that changes while it is read.
+const TRIES: usize = 5;
+
 impl ExportDoc {
-    /// Reads the meeting's current run (empty when it has none).
-    pub fn from_store(store: &dyn Store, id: MeetingId) -> Result<Self> {
-        let detail = store.get_meeting(id)?;
-        let mut segments = Vec::new();
-        loop {
-            let page = store.get_segments(id, segments.len() as u32, 5_000)?;
-            let n = page.len();
-            segments.extend(page);
-            if n < 5_000 {
-                break;
+    /// Reads the meeting's current run (empty when it has none). All parts are
+    /// of one run and revision: when a correction, a name or another run comes
+    /// between two reads, it starts again.
+    pub fn from_store(store: &dyn RunStore, id: MeetingId) -> Result<Self> {
+        for _ in 0..TRIES {
+            if let Some(doc) = Self::read_once(store, id)? {
+                return Ok(doc);
             }
         }
-        let words = store.get_words(id, i64::MIN, i64::MAX)?;
-        Ok(Self {
+        let why = "the transcript changed while it was read, again and again; try once more";
+        Err(StoreError::Conflict(why.into()).into())
+    }
+
+    /// `None`: something changed meanwhile.
+    fn read_once(store: &dyn RunStore, id: MeetingId) -> Result<Option<Self>> {
+        let shown = store.transcript_page(id, 0, u32::MAX)?;
+        let state = (shown.run_id, shown.rev);
+        let segments = shown.lines;
+        let detail = store.get_meeting(id)?;
+        let mut originals = BTreeMap::new();
+        if segments.iter().any(|s| s.corrected) {
+            originals = match store.original_words(id) {
+                Ok(o) => o.lines,
+                // What is on screen can still be exported.
+                Err(StoreError::Unreadable(_)) => BTreeMap::new(),
+                Err(e) => return Err(e.into()),
+            };
+        }
+        let words = store.transcript_words(id, 0, i64::MAX)?;
+        // Every change of what a meeting shows raises its revision, and none
+        // takes it back: what was read between the first and the last is of
+        // the same one if they are.
+        if (words.run_id, words.rev) != state {
+            return Ok(None);
+        }
+        Ok(Some(Self {
             meeting: detail.meeting,
             speakers: detail.speakers,
             segments,
-            words,
-        })
+            words: words.words,
+            originals,
+        }))
     }
 
-    fn label_of(&self, speaker: crate::types::SpeakerId) -> &str {
-        self.speakers
-            .iter()
-            .find(|s| s.id == speaker)
-            .map(|s| s.engine_label.as_str())
-            .unwrap_or("spk_unknown")
+    /// Who speaks, for whoever goes by the label alone: the one of the
+    /// speaker's row, and with the channel where somebody on the other one has
+    /// the same.
+    fn labels(&self) -> HashMap<SpeakerId, String> {
+        let heard: HashSet<SpeakerId> = self.segments.iter().map(|s| s.speaker_id).collect();
+        let speakers = || self.speakers.iter().filter(|s| heard.contains(&s.id));
+        let mut count: HashMap<&str, usize> = HashMap::new();
+        for s in speakers() {
+            *count.entry(&s.engine_label).or_default() += 1;
+        }
+        let label = |s: &SpeakerView| match count[&*s.engine_label] {
+            1 => s.engine_label.clone(),
+            _ => format!("{}_{}", s.engine_label, s.channel.as_str()),
+        };
+        speakers().map(|s| (s.id, label(s))).collect()
     }
 
     /// Distinct resolved speaker names in order of first appearance.
@@ -216,14 +266,97 @@ pub fn utc_datetime(ms: i64) -> String {
     )
 }
 
-/// Escapes what a Markdown renderer would take as HTML: `&` and `<`.
+/// What was typed or pasted can have line breaks. In a format that goes by
+/// lines each would start something new, so they become spaces.
+fn one_line(s: &str) -> Cow<'_, str> {
+    let is_break = |c: char| (c.is_control() && c != '\t') || matches!(c, '\u{2028}' | '\u{2029}');
+    if s.contains(is_break) {
+        Cow::Owned(join_text(s.split(is_break)))
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+/// Text that Markdown shows as it is. What it would take as HTML, emphasis,
+/// code or a link is escaped, and nothing else: the file is read as it is, too.
 fn md_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;")
+    let s = one_line(s);
+    let has_links = s.contains("](") || s.contains("]:");
+    let mut out = String::with_capacity(s.len());
+    let mut before = None;
+    for (i, c) in s.char_indices() {
+        let rest = &s[i + c.len_utf8()..];
+        let next = rest.chars().next();
+        let both = |is: fn(char) -> bool| before.is_some_and(is) && next.is_some_and(is);
+        let is_syntax = match c {
+            '`' => true,
+            '[' => has_links,
+            '*' => !both(char::is_whitespace),
+            '_' => !both(char::is_whitespace) && !both(char::is_alphanumeric),
+            // One that could end what an earlier one begins: some viewers
+            // strike out between two single ones, too.
+            '~' => s[..i].contains('~') && before.is_some_and(|c| !c.is_whitespace()),
+            '\\' => next.is_none_or(|c| c.is_ascii_punctuation()),
+            _ => false,
+        };
+        if is_syntax {
+            out.push('\\');
+        }
+        match c {
+            '&' if is_entity(rest) => out.push_str("&amp;"),
+            '<' if next.is_some_and(|c| c.is_ascii_alphabetic() || "/!?".contains(c)) => {
+                out.push_str("&lt;")
+            }
+            c => out.push(c),
+        }
+        before = Some(c);
+    }
+    out
+}
+
+/// `amp;`, `#38;` or `#x26;`, right after a `&`.
+fn is_entity(rest: &str) -> bool {
+    let name = rest.strip_prefix('#').unwrap_or(rest);
+    let end = name.trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+    end.len() < name.len() && end.starts_with(';')
+}
+
+/// [`md_escape`] for a paragraph, which could also start a heading, a quote or
+/// a list, or be a rule.
+fn md_line(s: &str) -> String {
+    let mut out = md_escape(s);
+    let ends = |rest: &str| rest.is_empty() || rest.starts_with(char::is_whitespace);
+    let without = |marker: fn(char) -> bool| {
+        let rest = out.trim_start_matches(marker);
+        (out.len() - rest.len(), rest)
+    };
+    let (hashes, heading) = without(|c| c == '#');
+    let (digits, number) = without(|c| c.is_ascii_digit());
+    let is_heading = (1..=6).contains(&hashes) && ends(heading);
+    let is_bullet = out.strip_prefix(['-', '+']).is_some_and(ends);
+    let is_rule = out.starts_with('-') && out.chars().all(|c| c == '-' || c.is_whitespace());
+    let is_number = (1..=9).contains(&digits) && number.strip_prefix(['.', ')']).is_some_and(ends);
+    if is_heading || is_bullet || is_rule || out.starts_with('>') {
+        out.insert(0, '\\');
+    } else if is_number {
+        out.insert(digits, '\\');
+    }
+    out
+}
+
+/// [`md_escape`] for a heading: `#`s at its end are not shown.
+fn md_heading(s: &str) -> String {
+    let mut out = md_escape(s);
+    let text = out.trim_end_matches('#');
+    if text.len() < out.len() && (text.is_empty() || text.ends_with(char::is_whitespace)) {
+        out.insert(out.len() - 1, '\\');
+    }
+    out
 }
 
 /// Markdown: title, a facts list, then the transcript with a speaker heading
 /// at every change of speaker. Text, names and the title are escaped so
-/// transcript content never renders as HTML.
+/// transcript content never renders as HTML or as formatting.
 pub fn to_markdown(doc: &ExportDoc) -> String {
     let m = &doc.meeting;
     let mut out = String::new();
@@ -232,7 +365,7 @@ pub fn to_markdown(doc: &ExportDoc) -> String {
     } else {
         m.title.trim()
     };
-    let _ = writeln!(out, "# {}\n", md_escape(title));
+    let _ = writeln!(out, "# {}\n", md_heading(title));
     let _ = writeln!(out, "- Date: {}", utc_datetime(m.started_at));
     if let Some(d) = m.duration_ms {
         let _ = writeln!(out, "- Duration: {}", hms(d, false));
@@ -256,7 +389,7 @@ pub fn to_markdown(doc: &ExportDoc) -> String {
         } else {
             out.push('\n');
         }
-        let _ = writeln!(out, "{}", md_escape(&s.text));
+        let _ = writeln!(out, "{}", md_line(&s.text));
     }
     out
 }
@@ -269,8 +402,8 @@ pub fn to_text(doc: &ExportDoc) -> String {
             out,
             "[{}] {}: {}",
             hms(s.start_ms, true),
-            s.speaker_name,
-            s.text
+            one_line(&s.speaker_name),
+            one_line(&s.text)
         );
     }
     out
@@ -304,6 +437,13 @@ struct JsonSpeaker<'a> {
     merged_into: Option<i64>,
     talk_ms: i64,
     segment_count: u32,
+    /// The screen asks to check who this is.
+    #[serde(skip_serializing_if = "is_false")]
+    needs_review: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
 }
 
 #[derive(Serialize)]
@@ -314,7 +454,17 @@ struct JsonSegment<'a> {
     speaker_id: i64,
     speaker: &'a str,
     text: &'a str,
+    /// The text was corrected by hand.
+    #[serde(skip_serializing_if = "is_false")]
+    corrected: bool,
+    /// What the model heard in a corrected line. Where what was typed reaches
+    /// over several lines each word of the model is in one of them only, so
+    /// this can be empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    original_text: Option<String>,
     words: Vec<JsonWord<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    original_words: Option<Vec<JsonWord<'a>>>,
 }
 
 #[derive(Serialize)]
@@ -327,6 +477,33 @@ struct JsonWord<'a> {
     /// The ASR's text where `text` was punctuated (additive, plan 16).
     #[serde(skip_serializing_if = "Option::is_none")]
     raw_text: Option<&'a str>,
+    /// The user typed it.
+    #[serde(skip_serializing_if = "is_false")]
+    edited: bool,
+}
+
+impl<'a> JsonWord<'a> {
+    fn shown(w: &'a Word) -> Self {
+        JsonWord {
+            start_ms: w.start_ms,
+            end_ms: w.end_ms,
+            text: &w.text,
+            raw_label: w.raw_label.as_deref(),
+            raw_text: w.raw_text.as_deref(),
+            edited: w.edited,
+        }
+    }
+
+    fn original(w: &'a BaseWord) -> Self {
+        JsonWord {
+            start_ms: w.start_ms,
+            end_ms: w.end_ms,
+            text: &w.text,
+            raw_label: w.raw_label.as_deref(),
+            raw_text: w.raw_text.as_deref(),
+            edited: false,
+        }
+    }
 }
 
 /// Pretty JSON with meeting facts, speakers, and segments with their words.
@@ -358,32 +535,28 @@ pub fn to_json(doc: &ExportDoc) -> String {
                 merged_into: s.merged_into.map(|m| m.0),
                 talk_ms: s.talk_ms,
                 segment_count: s.segment_count,
+                needs_review: s.needs_review && s.merged_into.is_none(),
             })
             .collect(),
         segments: doc
             .segments
             .iter()
-            .map(|s| JsonSegment {
-                seq: s.seq,
-                start_ms: s.start_ms,
-                end_ms: s.end_ms,
-                speaker_id: s.speaker_id.0,
-                speaker: &s.speaker_name,
-                text: &s.text,
-                words: words_by_seg
-                    .get(&s.id)
-                    .map(|ws| {
-                        ws.iter()
-                            .map(|w| JsonWord {
-                                start_ms: w.start_ms,
-                                end_ms: w.end_ms,
-                                text: &w.text,
-                                raw_label: w.raw_label.as_deref(),
-                                raw_text: w.raw_text.as_deref(),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+            .map(|s| {
+                let words = words_by_seg.get(&s.id).into_iter().flatten();
+                let original = doc.originals.get(&s.seq);
+                JsonSegment {
+                    seq: s.seq,
+                    start_ms: s.start_ms,
+                    end_ms: s.end_ms,
+                    speaker_id: s.speaker_id.0,
+                    speaker: &s.speaker_name,
+                    text: &s.text,
+                    corrected: s.corrected,
+                    original_text: original
+                        .map(|ws| join_line(ws.iter().map(|w| (&*w.text, w.sep.as_deref())))),
+                    words: words.map(|w| JsonWord::shown(w)).collect(),
+                    original_words: original.map(|ws| ws.iter().map(JsonWord::original).collect()),
+                }
             })
             .collect(),
     };
@@ -392,25 +565,46 @@ pub fn to_json(doc: &ExportDoc) -> String {
     s
 }
 
+/// How long a line without a duration is shown: words typed between two that
+/// touch have no time of their own.
+const SHORT_CUE_MS: i64 = 500;
+
+/// The lines, and from when to when each is shown. The lines come in the order
+/// of their starts, but nothing here promises it. The cues must: whoever sorts
+/// them by time would turn them round.
+fn cues(doc: &ExportDoc) -> impl Iterator<Item = (&SegmentView, i64, i64)> {
+    let mut from = 0;
+    doc.segments.iter().map(move |s| {
+        from = s.start_ms.max(from);
+        let to = if s.end_ms > from {
+            s.end_ms
+        } else {
+            from + SHORT_CUE_MS
+        };
+        (s, from, to)
+    })
+}
+
 /// SubRip: one cue per segment, `Name: text`.
 pub fn to_srt(doc: &ExportDoc) -> String {
     let mut out = String::new();
-    for (i, s) in doc.segments.iter().enumerate() {
+    for (i, (s, from, to)) in cues(doc).enumerate() {
         let _ = write!(
             out,
             "{}\n{} --> {}\n{}: {}\n\n",
             i + 1,
-            cue_time(s.start_ms, ','),
-            cue_time(s.end_ms.max(s.start_ms), ','),
-            s.speaker_name,
-            s.text
+            cue_time(from, ','),
+            cue_time(to, ','),
+            one_line(&s.speaker_name),
+            one_line(&s.text)
         );
     }
     out
 }
 
 fn vtt_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
+    one_line(s)
+        .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
@@ -418,13 +612,13 @@ fn vtt_escape(s: &str) -> String {
 /// WebVTT: one cue per segment with a `<v Name>` voice span.
 pub fn to_vtt(doc: &ExportDoc) -> String {
     let mut out = String::from("WEBVTT\n\n");
-    for (i, s) in doc.segments.iter().enumerate() {
+    for (i, (s, from, to)) in cues(doc).enumerate() {
         let _ = write!(
             out,
             "{}\n{} --> {}\n<v {}>{}\n\n",
             i + 1,
-            cue_time(s.start_ms, '.'),
-            cue_time(s.end_ms.max(s.start_ms), '.'),
+            cue_time(from, '.'),
+            cue_time(to, '.'),
             vtt_escape(&s.speaker_name),
             vtt_escape(&s.text)
         );
@@ -434,6 +628,7 @@ pub fn to_vtt(doc: &ExportDoc) -> String {
 
 /// RTTM (NIST): `SPEAKER <uid> 1 <start> <dur> <NA> <NA> <label> <NA> <NA>`.
 pub fn to_rttm(doc: &ExportDoc) -> String {
+    let labels = doc.labels();
     let mut out = String::new();
     for s in &doc.segments {
         let dur = (s.end_ms - s.start_ms).max(0);
@@ -443,11 +638,16 @@ pub fn to_rttm(doc: &ExportDoc) -> String {
             doc.meeting.uid,
             s.start_ms as f64 / 1_000.0,
             dur as f64 / 1_000.0,
-            doc.label_of(s.speaker_id)
+            labels.get(&s.speaker_id).map_or("spk_unknown", |l| l)
         );
     }
     out
 }
+
+#[cfg(test)]
+mod corrected_tests;
+mod file;
+pub use file::write_file;
 
 #[cfg(test)]
 mod tests {
@@ -501,6 +701,7 @@ mod tests {
                 speaker_color: String::new(),
                 channel: Channel::Source,
                 needs_review: false,
+                corrected: false,
             }
         };
         let segments = vec![
@@ -550,6 +751,8 @@ mod tests {
                 "start?" => Some("start".into()),
                 _ => None,
             },
+            edited: false,
+            sep: None,
         })
         .collect();
         ExportDoc {
@@ -557,6 +760,7 @@ mod tests {
             speakers,
             segments,
             words,
+            originals: BTreeMap::new(),
         }
     }
 
@@ -639,14 +843,25 @@ mod tests {
         assert_eq!(file_name("  ", ExportFormat::Markdown), "meeting.md");
         assert_eq!(file_name("a/b.", ExportFormat::Json), "a-b.json");
         let md = to_markdown(&doc());
-        assert!(md.contains("Yes &lt;finally> &amp; fast"), "{md}");
+        assert!(md.contains("Yes &lt;finally> & fast"), "{md}");
         assert!(!md.contains("<finally>"));
+    }
+
+    /// The screen asks about the speakers it lists, not about a voice that was
+    /// merged into one.
+    #[test]
+    fn json_marks_no_merged_speaker() {
+        let mut doc = doc();
+        doc.speakers[1].needs_review = true;
+        assert!(to_json(&doc).contains("\"needs_review\": true"));
+        doc.speakers[1].merged_into = Some(doc.speakers[0].id);
+        assert!(!to_json(&doc).contains("needs_review"));
     }
 
     #[test]
     fn from_store_reads_the_current_run() {
         use crate::store::{
-            MemoryStore, NewMeeting, NewSegment, NewSpeaker, NewTranscript, NewWord,
+            MemoryStore, NewMeeting, NewSegment, NewSpeaker, NewTranscript, NewWord, Store,
         };
         use crate::types::RunKind;
         let store = MemoryStore::new();
@@ -674,6 +889,7 @@ mod tests {
             }],
             segments: vec![NewSegment {
                 speaker: 0,
+                channel: None,
                 start_ms: 0,
                 end_ms: 500,
                 text: "hi there".into(),

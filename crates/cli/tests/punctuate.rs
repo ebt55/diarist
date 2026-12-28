@@ -60,6 +60,7 @@ fn meeting(root: &Path) -> MeetingId {
                 }],
                 segments: vec![NewSegment {
                     speaker: 0,
+                    channel: None,
                     start_ms: 0,
                     end_ms: 1_100,
                     text: "so we start".into(),

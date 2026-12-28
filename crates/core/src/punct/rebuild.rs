@@ -3,19 +3,18 @@
 //! `diarist-cli punctuate`; and the parts every rebuild shares with Restore
 //! and the promoted live run.
 //!
-//! A rebuild never changes a word's speaker. [`source_run`] reads the run's
-//! words with the speaker row of each word's own segment (not the merge
-//! root the views show), so the engine's defaults, `user_N` rows made by a
-//! reassign and the reassignments themselves all come along as stored;
-//! [`rebuild_transcript`] segments the words again (sentence ends now split
-//! segments) without ever joining two source speakers in one segment, and
-//! adds every source speaker row that got no word; then
-//! [`RunStore::carry_over_identity`] copies each row's name, colour, global
-//! id, merge, review flag and anchor by `(channel, engine_label)`. The new
-//! run becomes current through [`RunStore::set_current_run_if`] only while
-//! the run it was built from is still current; otherwise it is deleted
-//! (nobody saw it, it holds nothing found nowhere else) and the caller gets
-//! [`MEETING_CHANGED`].
+//! A rebuild never changes a word's speaker, and it reads what the models
+//! heard, not what the user made of it ([`RunStore::heard`]): what was typed
+//! must never get to a model, the loop rule or the echo step. [`source_run`]
+//! gives the words with the speaker they had, [`rebuild_transcript`] segments
+//! them again (sentence ends now split segments) without ever joining two
+//! speakers in one segment, and adds every speaker that got no word.
+//! Corrections, names, colours and merges come back when the new run is
+//! shown ([`RunStore::complete_run`]), also those made while the model was at
+//! work. A new run is shown only instead of the one it was made from. If the
+//! meeting shows another by then, the new one is gone (nobody saw it, it
+//! holds nothing found nowhere else) and is made again from that, three times
+//! in all; then the caller gets [`MEETING_CHANGED`].
 //!
 //! [`rebuild_run`] works on the current run, back to the ASR's text
 //! (`raw_text`, else `text`), punctuated (or not, for [`RebuildWhy::Remove`]
@@ -31,27 +30,25 @@
 //! older meeting collapses its loops too; `engine_info.loops` is replaced
 //! (its counts include the current run's).
 //!
-//! A crash between creating such a run and switching to it leaves a
-//! non-current run in `running`; [`sweep_interrupted_rebuilds`] deletes
-//! those at launch.
-
-use std::collections::{BTreeMap, HashMap, HashSet};
+//! A crash before the new run is shown leaves it in `running`;
+//! [`sweep_interrupted_rebuilds`] deletes those at launch.
 
 use super::{punctuate_loaded, Loaded, PunctReason, PunctReport, PunctSource, RunLanguage};
+use crate::corrections::{Base, SpeakerKey};
 use crate::error::{CoreError, Result};
 use crate::live::{check_idle, segment_options};
-use crate::store::{CarryOverReport, NewSpeaker, NewTranscript, RunStore, StoreError};
+use crate::store::{
+    Completion, Expect, NewSpeaker, NewTranscript, Operation, RunStore, StoreError, SwitchReport,
+};
 use crate::transcript::loops::{self, collapse_channels};
 use crate::transcript::{build_transcript_channels, SegmentOptions, TranscriptWord};
 use crate::types::{
-    Channel, EchoDroppedWord, MeetingId, MeetingStatus, RunId, RunKind, RunStatus, SegmentId,
-    Speaker, TranscriptRun,
+    Channel, EchoDroppedWord, Meeting, MeetingId, MeetingStatus, RunId, RunStatus, TranscriptRun,
 };
 
 /// The message of the `Store(Conflict)` that [`rebuild_run`] and Restore
-/// return when the meeting's current run changed while they ran (another
-/// rebuild, a Restore, a re-run of the post-pass) or the meeting started
-/// processing: nothing was switched and the run they built is gone.
+/// return when the meeting showed another run each time one was ready:
+/// nothing was switched and the runs they built are gone.
 pub const MEETING_CHANGED: &str = "This meeting's transcript changed while this ran (another \
      change to it finished first); nothing was switched. Try again.";
 
@@ -60,7 +57,7 @@ pub fn meeting_changed() -> CoreError {
     StoreError::Conflict(MEETING_CHANGED.into()).into()
 }
 
-/// Whether `e` is [`meeting_changed`] (worth one more try).
+/// Whether `e` is [`meeting_changed`].
 pub fn is_meeting_changed(e: &CoreError) -> bool {
     matches!(e, CoreError::Store(StoreError::Conflict(m)) if m == MEETING_CHANGED)
 }
@@ -82,14 +79,15 @@ pub struct RebuildReport {
     /// The new current run; `None` when nothing would have changed (no run
     /// was made).
     pub run: Option<RunId>,
-    /// The run that was current (kept).
+    /// The run it was made from (kept).
     pub from_run: RunId,
     /// The run the current one was ultimately built from
     /// (`punctuation.rebuilt_from` of the new run).
     pub root: RunId,
     /// `engine_info.punctuation` of the new run (or what it would have been).
     pub punctuation: PunctReport,
-    pub carry_over: Option<CarryOverReport>,
+    /// What became of the corrections and names.
+    pub switch: Option<SwitchReport>,
 }
 
 fn invalid(message: &str) -> CoreError {
@@ -145,16 +143,26 @@ pub fn descends_from(store: &dyn RunStore, run: &TranscriptRun, ancestor: RunId)
 #[derive(Debug, Clone)]
 pub struct SourceRun {
     pub run: TranscriptRun,
-    /// Every speaker row of the run, `user_N` rows and rows without words
-    /// included.
-    pub speakers: Vec<Speaker>,
-    /// The words by channel (the channel of their segment's own speaker
-    /// row; mic first), in `(start_ms, id)` order. `speaker` is that row's
-    /// engine label, which is unique per channel within a run, so
-    /// segmenting the words again keeps every word with its row. `text`,
-    /// `raw_text`, `raw_label`, `confidence`, `margin` and `overlap` are as
-    /// stored; [`super::punctuate_channels`] starts from the ASR's text.
+    /// Every speaker the run was made with, those without words included.
+    pub speakers: Vec<SpeakerKey>,
+    /// The words by the channel they were recorded on (mic first), in time
+    /// order. `speaker` is the engine label of their speaker, which is unique
+    /// per channel within a run, so segmenting the words again keeps every
+    /// word with its speaker. `text`, `raw_text`, `raw_label`, `confidence`,
+    /// `margin` and `overlap` are the pipeline's;
+    /// [`super::punctuate_channels`] starts from the ASR's text.
     pub channels: Vec<(Channel, Vec<TranscriptWord>)>,
+}
+
+/// What stands for `speaker` on the words recorded on `channel`: the engine's
+/// label. A line that was given to a speaker of the other channel before
+/// corrections had places gets a label no engine writes, and
+/// [`rebuild_transcript`] finds the speaker by it.
+fn label_on(channel: Channel, speaker: &SpeakerKey) -> String {
+    match speaker.channel == channel {
+        true => speaker.label.clone(),
+        false => format!("{}/{}", speaker.channel, speaker.label),
+    }
 }
 
 /// Every word's text, by channel.
@@ -165,131 +173,139 @@ pub(crate) fn texts_of(channels: &[(Channel, Vec<TranscriptWord>)]) -> Vec<Vec<S
         .collect()
 }
 
-/// Reads `run` (current or not) for a rebuild: [`SourceRun`]. A word or
-/// segment that belongs to no speaker of the run is an error (rather than a
-/// word left out).
+/// Reads `run` (current or not) for a rebuild: [`SourceRun`].
 pub fn source_run(store: &dyn RunStore, run: RunId) -> Result<SourceRun> {
     let run = store.get_run(run)?;
-    let speakers = store.run_speakers(run.id)?;
-    let rows: HashMap<_, (Channel, String)> = speakers
-        .iter()
-        .map(|s| (s.id, (s.channel, s.engine_label.clone())))
-        .collect();
-    let mut owner: HashMap<SegmentId, (Channel, String)> = HashMap::new();
-    for seg in store.run_segments(run.id)? {
-        let row = rows.get(&seg.speaker_id).ok_or_else(|| {
-            invalid(&format!(
-                "segment {} of run {} belongs to no speaker of that run",
-                seg.id, run.id
-            ))
-        })?;
-        owner.insert(seg.id, row.clone());
-    }
-    let mut by_channel: BTreeMap<Channel, Vec<TranscriptWord>> = BTreeMap::new();
-    for w in store.run_words(run.id)? {
-        let (channel, label) = owner.get(&w.segment_id).cloned().ok_or_else(|| {
-            invalid(&format!(
-                "word {} of run {} belongs to no segment of that run",
-                w.id, run.id
-            ))
-        })?;
-        by_channel.entry(channel).or_default().push(TranscriptWord {
-            channel,
-            start_ms: w.start_ms,
-            end_ms: w.end_ms,
-            text: w.text,
-            confidence: w.confidence,
-            speaker: label,
-            raw_label: w.raw_label,
-            raw_text: w.raw_text,
-            margin: w.margin,
-            overlap: w.overlap,
-        });
-    }
+    let Base { speakers, channels } = store.heard(run.id)?;
+    let channels = channels.into_iter().map(|heard| {
+        let channel = heard.channel;
+        let labels: Vec<String> = speakers.iter().map(|s| label_on(channel, s)).collect();
+        let mut words = heard.words.into_iter();
+        let mut out = Vec::with_capacity(words.len());
+        for line in heard.lines {
+            let of_line = words.by_ref().take(line.words.len());
+            out.extend(of_line.map(|w| TranscriptWord {
+                channel,
+                start_ms: w.start_ms,
+                end_ms: w.end_ms,
+                text: w.text,
+                confidence: w.confidence,
+                speaker: labels[line.speaker].clone(),
+                raw_label: w.raw_label,
+                raw_text: w.raw_text,
+                margin: w.margin,
+                overlap: w.overlap,
+            }));
+        }
+        // Lines of two speakers can overlap in time.
+        out.sort_by_key(|w| w.start_ms);
+        (channel, out)
+    });
+    let channels = channels.collect();
     Ok(SourceRun {
         run,
         speakers,
-        // BTreeMap order puts the mic first (equal start times: mic first,
-        // as the post-pass).
-        channels: by_channel.into_iter().collect(),
+        channels,
     })
 }
 
 /// The transcript of a rebuild of `source`: `channels` (its words,
 /// punctuated again, plus any words Restore puts back) segmented with
 /// `segment`, each word under its `speaker` label, so a segment never spans
-/// two source speakers; then every speaker row of `source` that got no word
-/// (`user_N` rows, rows whose words the echo gate took), so
-/// [`RunStore::carry_over_identity`] finds every row by `(channel,
-/// engine_label)`.
+/// two source speakers; then every speaker of `source` that got no word (one
+/// made by the user, or whose words the echo gate took), so each of them is
+/// there by `(channel, engine_label)`.
 pub fn rebuild_transcript(
     source: &SourceRun,
     channels: Vec<(Channel, Vec<TranscriptWord>)>,
     segment: &SegmentOptions,
 ) -> NewTranscript {
     let mut t = build_transcript_channels(channels, segment);
-    let have: HashSet<(Channel, String)> = t
-        .speakers
-        .iter()
-        .map(|s| (s.channel, s.engine_label.clone()))
-        .collect();
-    for s in &source.speakers {
-        if !have.contains(&(s.channel, s.engine_label.clone())) {
-            t.speakers.push(NewSpeaker {
-                channel: s.channel,
-                engine_label: s.engine_label.clone(),
+    let mut speakers: Vec<NewSpeaker> = Vec::new();
+    let mut number = |channel: Channel, label: &str| {
+        let is = |s: &NewSpeaker| s.channel == channel && s.engine_label == label;
+        speakers.iter().position(is).unwrap_or_else(|| {
+            speakers.push(NewSpeaker {
+                channel,
+                engine_label: label.to_owned(),
                 display_name: None,
                 color: None,
                 needs_review: false,
             });
+            speakers.len() - 1
+        })
+    };
+    // The speaker of each label, and where the lines were recorded if that is
+    // the other channel.
+    let owners = t.speakers.iter().map(|s| {
+        let mut others = source.speakers.iter().filter(|o| o.channel != s.channel);
+        match others.find(|o| label_on(s.channel, o) == s.engine_label) {
+            Some(other) => (number(other.channel, &other.label), Some(s.channel)),
+            None => (number(s.channel, &s.engine_label), None),
         }
+    });
+    let owners: Vec<(usize, Option<Channel>)> = owners.collect();
+    for line in &mut t.segments {
+        (line.speaker, line.channel) = owners[line.speaker];
     }
+    for s in &source.speakers {
+        number(s.channel, &s.label);
+    }
+    t.speakers = speakers;
     t
 }
 
-/// Stores a rebuild of `from` (a run of `meeting`) as a new run and makes it
-/// current: `create_run`, `echo_dropped` (when given), the transcript, the
-/// identity carry, `finish_run`, then [`RunStore::set_current_run_if`] with
-/// `from` expected. A failure before the switch deletes the new run; a
-/// meeting that changed meanwhile deletes it too and returns
-/// [`meeting_changed`]. Returns the new run and the carry report.
+/// Runs `make` until its run is shown, three times at most. It gives `None`
+/// when the meeting showed another run by then, and starts from that one the
+/// next time.
+pub(crate) fn until_shown<T>(mut make: impl FnMut() -> Result<Option<T>>) -> Result<T> {
+    for _ in 0..3 {
+        if let Some(done) = make()? {
+            return Ok(done);
+        }
+    }
+    Err(meeting_changed())
+}
+
+/// Stores a rebuild of `from` as a new run and shows it instead. `None` if
+/// the meeting shows another run by now, or records or is processed: nothing
+/// is left of the new run then, nor after an error.
 pub(crate) fn store_rebuild(
     store: &dyn RunStore,
-    meeting: MeetingId,
-    from: RunId,
-    kind: RunKind,
+    from: &TranscriptRun,
+    by: Operation,
     engine_info: serde_json::Value,
     echo_dropped: Option<&[EchoDroppedWord]>,
     transcript: &NewTranscript,
-) -> Result<(RunId, CarryOverReport)> {
-    let new = store.create_run(meeting, kind, engine_info)?;
-    let built = (|| -> Result<CarryOverReport> {
+) -> Result<Option<(RunId, SwitchReport)>> {
+    let meeting = from.meeting_id;
+    let new = store.create_run(meeting, from.kind, engine_info)?.id;
+    let done = (|| {
+        store.set_run_origin(new, by, Some(from.id))?;
         if let Some(dropped) = echo_dropped {
-            store.set_echo_dropped(new.id, dropped)?;
+            store.set_echo_dropped(new, dropped)?;
         }
-        store.insert_transcript(new.id, transcript)?;
-        let carry = store.carry_over_identity(from, new.id)?;
-        store.finish_run(new.id, RunStatus::Done)?;
-        Ok(carry)
+        store.insert_transcript(new, transcript)?;
+        store.complete_run(meeting, new, Expect::Run(from.id))
     })();
-    let carry = match built {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = store.delete_run(new.id);
-            return Err(e);
+    match done {
+        Ok(Completion::Shown(switch)) => Ok(Some((new, switch))),
+        Ok(Completion::Deleted(why) | Completion::Pending(why)) => {
+            log::warn!(
+                "meeting {meeting}: run {new}, made from run {}, came too late: {why:?}",
+                from.id
+            );
+            Ok(None)
         }
-    };
-    // A store error here leaves the run as it is: it may have become
-    // current, and deleting a current run would empty the meeting.
-    if store.set_current_run_if(meeting, from, new.id)? {
-        Ok((new.id, carry))
-    } else {
-        log::warn!(
-            "meeting {meeting}: run {from} stopped being current (or the meeting started processing) while run {} was built from it; that run is deleted and nothing switched",
-            new.id
-        );
-        let _ = store.delete_run(new.id);
-        Err(meeting_changed())
+        Err(e) => {
+            // An error takes all of `complete_run` back, so nothing can need
+            // it; the store is asked all the same. If it cannot be deleted
+            // now, the next start does it.
+            if let Ok(false) = store.needed_as_evidence(new) {
+                let _ = store.delete_run(new);
+            }
+            Err(e.into())
+        }
     }
 }
 
@@ -311,7 +327,7 @@ pub fn run_language(meeting_language: &str, engine_info: &serde_json::Value) -> 
 /// the meeting's current run as a new current run (see the module docs).
 /// Refuses (`Store(Conflict)`) a meeting that records or is processing,
 /// and (`Store(Invalid)`) one without a transcript; [`meeting_changed`]
-/// when the current run changed while it ran.
+/// when the meeting showed another run every time the new one was ready.
 pub fn rebuild_run(
     store: &dyn RunStore,
     source: &PunctSource,
@@ -337,12 +353,42 @@ pub fn rebuild_run_with(
     why: RebuildWhy,
     cancel: &dyn Fn() -> bool,
 ) -> Result<RebuildReport> {
+    until_shown(|| rebuild_shown(store, loaded, meeting, why, cancel))
+}
+
+/// [`rebuild_run_with`], once.
+fn rebuild_shown(
+    store: &dyn RunStore,
+    loaded: &mut Loaded,
+    meeting: MeetingId,
+    why: RebuildWhy,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Option<RebuildReport>> {
     let detail = store.get_meeting(meeting)?;
     check_idle(detail.meeting.status)?;
     let current = detail
         .current_run
         .ok_or_else(|| invalid("This meeting has no transcript to punctuate."))?;
-    let root = root_run(store, &current);
+    let done = rebuild_from(store, loaded, &detail.meeting, &current, why, cancel);
+    let is_gone = || matches!(store.get_run(current.id), Err(StoreError::NotFound { .. }));
+    if matches!(done, Err(CoreError::Store(_))) && is_gone() {
+        // Restore replaces an earlier restored run, also this one meanwhile.
+        return Ok(None);
+    }
+    done
+}
+
+/// [`rebuild_shown`], from the run shown then.
+fn rebuild_from(
+    store: &dyn RunStore,
+    loaded: &mut Loaded,
+    of: &Meeting,
+    current: &TranscriptRun,
+    why: RebuildWhy,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Option<RebuildReport>> {
+    let meeting = of.id;
+    let root = root_run(store, current);
     let source = source_run(store, current.id)?;
     let mut channels = source.channels.clone();
     let before = texts_of(&channels);
@@ -353,7 +399,7 @@ pub fn rebuild_run_with(
     let collapsed = loops.words_removed;
     let loops = loops.on_top_of(&current.engine_info);
     let segment = segment_options(&current.engine_info);
-    let lang = run_language(&detail.meeting.language, &current.engine_info);
+    let lang = run_language(&of.language, &current.engine_info);
     let mut report = match why {
         RebuildWhy::Add => punctuate_loaded(loaded, &mut channels, &segment, &lang, cancel),
         RebuildWhy::Remove => {
@@ -382,14 +428,14 @@ pub fn rebuild_run_with(
             report.reason.as_str(),
             current.id
         );
-        return Ok(RebuildReport {
+        return Ok(Some(RebuildReport {
             meeting,
             run: None,
             from_run: current.id,
             root,
             punctuation: report,
-            carry_over: None,
-        });
+            switch: None,
+        }));
     }
     let transcript = rebuild_transcript(&source, channels, &segment);
     let mut info = current.engine_info.clone();
@@ -399,15 +445,14 @@ pub fn rebuild_run_with(
     info["punctuation"] = report.to_json();
     info["loops"] = loops.to_json();
     let dropped = store.echo_dropped(current.id)?;
-    let (new, carry) = store_rebuild(
-        store,
-        meeting,
-        current.id,
-        current.kind,
-        info,
-        dropped.as_deref(),
-        &transcript,
-    )?;
+    let by = match why {
+        RebuildWhy::Add => Operation::Punctuate,
+        RebuildWhy::Remove => Operation::Unpunctuate,
+    };
+    let shown = store_rebuild(store, current, by, info, dropped.as_deref(), &transcript)?;
+    let Some((new, switch)) = shown else {
+        return Ok(None);
+    };
     log::info!(
         "meeting {meeting}: punctuation {why:?} as run {new} from run {} (root {root}, kept): {} ({} marks, {} capitals; {collapsed} words of repeated-token loops collapsed)",
         current.id,
@@ -415,14 +460,14 @@ pub fn rebuild_run_with(
         report.marks_added.unwrap_or(0),
         report.case_upgrades.unwrap_or(0)
     );
-    Ok(RebuildReport {
+    Ok(Some(RebuildReport {
         meeting,
         run: Some(new),
         from_run: current.id,
         root,
         punctuation: report,
-        carry_over: Some(carry),
-    })
+        switch: Some(switch),
+    }))
 }
 
 /// Meetings whose current run has no applied punctuation and that are
@@ -600,7 +645,7 @@ mod tests {
     use crate::punct::{Mark, WordLabel};
     use crate::store::{MemoryStore, NewMeeting, SqliteStore, Store};
     use crate::transcript::{SegmentOptions, ME_LABEL};
-    use crate::types::{EchoDroppedWord, RunKind, Source, SpeakerId};
+    use crate::types::{EchoDroppedWord, RunKind, SegmentId, Source, SpeakerId};
 
     fn word(channel: Channel, start: i64, text: &str, spk: Option<&str>) -> TranscriptWord {
         tw(channel, start, text, spk.unwrap_or(ME_LABEL), spk)
@@ -986,6 +1031,46 @@ mod tests {
         both(diarized_mic);
     }
 
+    /// Two lines on one channel that overlap: the words are read in time
+    /// order, each with its speaker.
+    fn overlapping_lines(store: &dyn RunStore) {
+        let m = new_meeting(store, Source::Live, false);
+        let line = |label: &str, at: [i64; 3]| {
+            let words = at.map(|at| tw(Channel::Loopback, at, "so", label, None));
+            let words = vec![(Channel::Loopback, words.to_vec())];
+            build_transcript_channels(words, &SegmentOptions::default())
+        };
+        let (mut t, other) = (
+            line("spk_0", [0, 1_000, 2_000]),
+            line("spk_1", [500, 1_500, 2_500]),
+        );
+        t.speakers.extend(other.speakers);
+        t.segments.extend(other.segments);
+        t.segments[1].speaker = 1;
+        t.words.extend(other.words);
+        t.words[3..].iter_mut().for_each(|w| w.segment = 1);
+        let run = add_run(store, m, RunKind::PostPass, &t);
+        let source = source_run(store, run).unwrap();
+        let words = source.channels[0].1.iter();
+        let words: Vec<_> = words.map(|w| (w.start_ms, w.speaker.as_str())).collect();
+        assert_eq!(
+            words,
+            [
+                (0, "spk_0"),
+                (500, "spk_1"),
+                (1_000, "spk_0"),
+                (1_500, "spk_1"),
+                (2_000, "spk_0"),
+                (2_500, "spk_1")
+            ]
+        );
+    }
+
+    #[test]
+    fn overlapping_lines_are_read_in_time_order() {
+        both(overlapping_lines);
+    }
+
     /// A `user_N` row (made by an earlier re-run's reassign replay) with a
     /// merge into it, a row without words, a review flag, and the fusion
     /// fields of the words.
@@ -1005,7 +1090,9 @@ mod tests {
             .iter()
             .position(|s| s.engine_label == "user_1")
             .unwrap();
+        // Nobody has looked yet: a name that is typed takes the flag away.
         t.speakers[user].needs_review = true;
+        t.speakers[user].display_name = Some("Dana".into());
         // A speaker whose words all went (the echo gate, a reassign).
         t.speakers.push(NewSpeaker {
             channel: Channel::Loopback,
@@ -1018,11 +1105,10 @@ mod tests {
         t.words[3].overlap = true;
         let first = add_run(store, m, RunKind::PostPass, &t);
         let id = |label: &str| speaker(store, first, Channel::Loopback, label);
-        store.rename_speaker(id("user_1"), "Dana", None).unwrap();
         store.merge_speakers(id("spk_1"), id("user_1")).unwrap();
-        store
-            .rename_speaker(id("spk_2"), "Eve", Some(segment_at(store, m, 0)))
-            .unwrap();
+        // From a time: no line has words of hers.
+        let end = store.get_segments(m, 0, 1).unwrap()[0].end_ms;
+        store.rename_speaker_at(id("spk_2"), "Eve", 0, end).unwrap();
         store.set_speaker_color(id("spk_2"), "#abcdef").unwrap();
 
         let added = add(store, m);
@@ -1090,7 +1176,7 @@ mod tests {
         assert_eq!(names, ["Alice", "Alice", "Robert", "Robert", "Robert"]);
         assert_eq!(rows(store, added).len(), 2, "no user_N row");
         let r = rebuild_run(store, &periods(), m, RebuildWhy::Remove, &|| false).unwrap();
-        assert_eq!(r.carry_over.unwrap().created_speakers, []);
+        assert_eq!(r.switch.unwrap().created, []);
         assert_identity(store, first, r.run.unwrap());
     }
 
@@ -1149,9 +1235,9 @@ mod tests {
         let runs = store.list_runs(m).unwrap().len();
         let s = Arc::clone(&store);
         let switch = racing(move || s.set_current_run(m, other).unwrap());
-        let err = rebuild_run(&*store, &switch, m, RebuildWhy::Add, &|| false).unwrap_err();
-        assert!(is_meeting_changed(&err), "{err}");
-        assert_eq!(err.to_string(), format!("conflict: {MEETING_CHANGED}"));
+        let r = rebuild_run(&*store, &switch, m, RebuildWhy::Add, &|| false).unwrap();
+        // Made again from the newer one, where nothing is left to add.
+        assert_eq!((r.run, r.from_run), (None, other));
         // The newer current run stays; the run built from the old one is gone.
         assert_eq!(store.get_meeting(m).unwrap().current_run.unwrap().id, other);
         assert_eq!(store.list_runs(m).unwrap().len(), runs);
@@ -1160,7 +1246,7 @@ mod tests {
         let s = Arc::clone(&store);
         let busy = racing(move || s.set_meeting_status(m, MeetingStatus::Processing).unwrap());
         let err = rebuild_run(&*store, &busy, m, RebuildWhy::Add, &|| false).unwrap_err();
-        assert!(is_meeting_changed(&err));
+        assert!(err.to_string().contains("still being finalized"), "{err}");
         assert_eq!(store.get_meeting(m).unwrap().current_run.unwrap().id, first);
         assert_eq!(store.list_runs(m).unwrap().len(), runs);
     }

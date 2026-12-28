@@ -12,7 +12,9 @@ use crate::error::{CoreError, Result};
 use crate::models::{free_disk_bytes, languages, DataPaths};
 use crate::punct::{punctuate_loaded, PunctSource, RunLanguage};
 use crate::settings;
-use crate::store::{NewAudioTrack, NewMeeting, RunStore};
+use crate::store::{
+    Completion, Expect, NewAudioTrack, NewMeeting, Operation, RunStore, StoreResult,
+};
 use crate::transcript::{
     build_transcript, loops, words_from_engine, SegmentOptions, UNKNOWN_LABEL,
 };
@@ -103,14 +105,17 @@ fn mtime_ms(path: &Path) -> Option<i64> {
 ///    (`opts.punct`, plan 16 section 3.2; the report
 ///    goes to the run's `engine_info.punctuation` through
 ///    `set_run_engine_info`), build speakers, segments (`transcript`
-///    module) and words; `store.insert_transcript`, `finish_run(done)`,
-///    `set_current_run`,
+///    module) and words; `store.insert_transcript`, `complete_run`,
 ///    status `done`; delete the 16 kHz intermediate unless kept.
 ///    Words that are mostly unknown-token markers are not stored: the job
 ///    fails with [`CoreError::UnknownTokens`] (the model cannot transcribe
 ///    the language, [`languages::unknown_token_output`]).
 /// 5. On failure: `finish_run(failed)`, status `failed` (the meeting and
-///    its playback track stay), `JobEvent::Error`.
+///    its playback track stay), `JobEvent::Error`. Once the transcript is
+///    stored nothing is `failed` any more. A run that cannot be shown waits
+///    ([`RunStore::pending_run`]), and the import is done. If even that cannot
+///    be written the error is [`CoreError::NotShownYet`]. Either way the next
+///    start shows it ([`super::recover_interrupted_imports`]).
 ///    On cancellation: the meeting is deleted (folder included) and
 ///    `JobEvent::Cancelled` is sent (with the meeting id only if the delete
 ///    failed and a `failed` row is left).
@@ -205,10 +210,14 @@ pub fn import_file(
             Ok(meeting.id)
         }
         Err(e) => {
-            if let Some(run) = run {
+            let status = match e {
+                CoreError::NotShownYet(_) => MeetingStatus::Done,
+                _ => MeetingStatus::Failed,
+            };
+            if let (Some(run), MeetingStatus::Failed) = (run, status) {
                 let _ = store.finish_run(run, RunStatus::Failed);
             }
-            let _ = store.set_meeting_status(meeting.id, MeetingStatus::Failed);
+            let _ = store.set_meeting_status(meeting.id, status);
             if matches!(e, CoreError::Cancelled) {
                 // The user did not want this meeting; keep a failed row only
                 // when it cannot be removed.
@@ -321,6 +330,7 @@ fn run_import(
         }),
     )?;
     *run_out = Some(run.id);
+    store.set_run_origin(run.id, Operation::Import, None)?;
     progress(JobStage::Transcribing, 0, total_ms);
     let rx = engine.transcribe_file(FileJob {
         job_id: job_id.clone(),
@@ -388,7 +398,8 @@ fn run_import(
         )?;
     }
 
-    // 4. Segments, speakers and words in one transaction.
+    // 4. Segments, speakers and words in one transaction: a run with words
+    // has all of them.
     progress(JobStage::Saving, audio_ms, total_ms);
     let default_label = if req.diarize { UNKNOWN_LABEL } else { "spk_0" };
     let mut words = Vec::new();
@@ -437,14 +448,39 @@ fn run_import(
     }
     info["punctuation"] = punctuation.to_json();
     info["loops"] = loops.to_json();
-    store.set_run_engine_info(run.id, info)?;
+    insist(|| store.set_run_engine_info(run.id, info.clone()))?;
     let transcript = build_transcript(&words, &opts.segment);
-    store.insert_transcript(run.id, &transcript)?;
-    store.finish_run(run.id, RunStatus::Done)?;
-    store.set_current_run(meeting, run.id)?;
-    store.set_meeting_status(meeting, MeetingStatus::Done)?;
-    Ok(())
+    insist(|| store.insert_transcript(run.id, &transcript))?;
+    let show = || store.complete_run(meeting, run.id, Expect::Nothing);
+    // Once more: without it the meeting would not say that it has a transcript.
+    let done = show().or_else(|_| show());
+    if let Ok(Completion::Pending(why) | Completion::Deleted(why)) = &done {
+        log::warn!(
+            "meeting {meeting}: run {} is finished and waits to be shown: {why:?}",
+            run.id
+        );
+    }
+    // The next start knows a finished run by its status or by its words.
+    let is_kept = done.is_ok() || !transcript.words.is_empty();
+    let done = done.and_then(|_| store.set_meeting_status(meeting, MeetingStatus::Done));
+    done.map_err(|e| match is_kept {
+        true => CoreError::NotShownYet(e.to_string()),
+        false => e.into(),
+    })
 }
+
+/// What took an hour to make is not given up because another program has the
+/// database for a while. The store waits some seconds each time.
+fn insist(write: impl Fn() -> StoreResult<()>) -> StoreResult<()> {
+    for _ in 1..TRIES {
+        match write() {
+            Err(e) if e.is_locked() => log::warn!("the transcript is not stored yet: {e}"),
+            done => return done,
+        }
+    }
+    write()
+}
+const TRIES: usize = 6;
 
 #[cfg(test)]
 mod tests {
@@ -453,9 +489,11 @@ mod tests {
     use crate::audio::DecoderKind;
     use crate::engine::nemo_cli::{engine_words, file_events, parse_transcribe_json};
     use crate::engine::{EngineInfo, ErrorCode};
-    use crate::store::{RunStore, SqliteStore, Store};
+    use crate::pipeline::recover_interrupted_imports;
+    use crate::store::watched::Watched;
+    use crate::store::{MemoryStore, SqliteStore, Store, StoreError};
     use crate::types::JobId;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{channel, Receiver};
     use std::sync::{Arc, Mutex};
 
@@ -491,6 +529,8 @@ mod tests {
         UnknownTokens,
         /// A decoder loop: six copies of one word in one frame.
         Loop,
+        /// Nobody says anything.
+        Silent,
     }
 
     struct FakeEngine {
@@ -596,6 +636,20 @@ mod tests {
                         tx.send(ev).unwrap();
                     }
                 }
+                Mode::Silent => {
+                    let took = Duration::from_secs(1);
+                    let events = file_events(
+                        &job.job_id,
+                        Channel::Source,
+                        Vec::new(),
+                        300_032_000,
+                        took,
+                        Vec::new(),
+                    );
+                    for ev in events {
+                        tx.send(ev).unwrap();
+                    }
+                }
                 Mode::Fail => tx
                     .send(EngineEvent::Error {
                         job_id: job.job_id,
@@ -684,6 +738,9 @@ mod tests {
         );
         assert_eq!(d.speakers.len(), 4);
         assert_eq!(store.get_words(id, 0, i64::MAX).unwrap().len(), 464);
+        let db = rusqlite::Connection::open(dir.path().join("diarist.db")).unwrap();
+        let by = db.query_row("SELECT operation FROM transcript_runs", [], |r| r.get(0));
+        assert_eq!(by, Ok("import".to_owned()));
         let segs = store.get_segments(id, 0, 10_000).unwrap();
         assert!(segs.len() > 20);
         assert!(!store.search("project", 5).unwrap().is_empty());
@@ -958,6 +1015,195 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// The disk is full at one write, or from one write on until the next
+    /// start. Once the transcript is stored it is never lost: it is shown at
+    /// the next start, and until then nobody is told to import it again.
+    fn a_write_fails(db: &dyn Fn() -> Box<dyn RunStore>, silent: bool, for_good: bool) {
+        for failed in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            let src = input(dir.path());
+            let db = db();
+            let writes = Mutex::new(Vec::new());
+            let store = Watched::new(&*db, |write| {
+                let mut writes = writes.lock().unwrap();
+                writes.push(write);
+                if writes.len() == failed + 1 || (for_good && writes.len() > failed) {
+                    return Err(StoreError::Backend("the disk is full".into()));
+                }
+                Ok(())
+            });
+            let events = Mutex::new(Vec::new());
+            let opts = ImportOptions {
+                min_free_bytes: 0,
+                ..ImportOptions::new(&DataPaths::at(dir.path()), &Settings::default())
+            };
+            let done = import_file(
+                &store,
+                &FakeEngine::new(if silent { Mode::Silent } else { Mode::Loop }),
+                &FakeDecoder,
+                request(&src),
+                &opts,
+                &CancelToken::default(),
+                &|e| events.lock().unwrap().push(e),
+            );
+            drop(store);
+            let writes = writes.into_inner().unwrap();
+            if let Ok(id) = done {
+                let now = db.get_meeting(id).unwrap();
+                assert_eq!(now.meeting.status, MeetingStatus::Done);
+                assert!(now.current_run.is_some());
+                if let Some(write) = writes.get(failed) {
+                    // Only this one is tried again.
+                    assert_eq!((*write, for_good), ("complete_run", false));
+                    continue;
+                }
+                assert!(failed >= 8, "{writes:?}");
+                return;
+            }
+            let about = format!("silent {silent}, for good {for_good}, {writes:?}");
+            let message = match events.into_inner().unwrap().pop() {
+                Some(JobEvent::Error { message, .. }) => message,
+                other => panic!("{about}: ends with {other:?}"),
+            };
+            assert!(message.contains("the disk is full"), "{about}: {message}");
+            let Some(m) = db.list_meetings().unwrap().pop() else {
+                assert_eq!(writes, ["create_meeting"]);
+                continue;
+            };
+            let is_kept = matches!(done, Err(CoreError::NotShownYet(_)));
+            assert_eq!(message.contains("finished and kept"), is_kept, "{about}");
+            assert!(!is_kept || !message.contains("mport"), "{about}: {message}");
+            let is_stored = writes[..failed].contains(&"insert_transcript");
+            // A transcript without words cannot be told from none if even the
+            // word that it is finished could not be written.
+            let is_marked = !for_good || writes[..failed].contains(&"complete_run");
+            assert_eq!(is_kept, is_stored && (!silent || is_marked), "{about}");
+
+            // The next start.
+            let was = m.status;
+            assert!(!is_kept || was != MeetingStatus::Failed, "{about}");
+            let failed_now = recover_interrupted_imports(&*db).unwrap();
+            let now = db.get_meeting(m.id).unwrap();
+            let shown = now.current_run.is_some();
+            let status = now.meeting.status;
+            if is_kept {
+                assert_eq!((status, shown), (MeetingStatus::Done, true), "{about}");
+                let words = db.get_words(m.id, i64::MIN, i64::MAX).unwrap();
+                assert_eq!(words.len(), if silent { 0 } else { 7 }, "{about}");
+                assert!(failed_now.is_empty(), "{about}");
+            } else {
+                assert_eq!((status, shown), (MeetingStatus::Failed, false), "{about}");
+                let is_news = was == MeetingStatus::Processing;
+                assert_eq!(failed_now.len(), usize::from(is_news), "{about}");
+            }
+            // The one after it.
+            let all = || format!("{:?}", (db.get_meeting(m.id), db.list_runs(m.id)));
+            let before = all();
+            assert!(recover_interrupted_imports(&*db).unwrap().is_empty());
+            assert_eq!(all(), before, "{about}");
+        }
+    }
+
+    #[test]
+    fn a_finished_transcript_survives_a_write_that_fails() {
+        for (silent, for_good) in [(false, false), (false, true), (true, false), (true, true)] {
+            let sqlite = || Box::new(SqliteStore::open_in_memory().unwrap()) as Box<dyn RunStore>;
+            a_write_fails(&sqlite, silent, for_good);
+            a_write_fails(&|| Box::new(MemoryStore::new()), silent, for_good);
+        }
+    }
+
+    /// Another program has the database when the transcript is to be stored.
+    #[test]
+    fn a_locked_database_does_not_cost_a_transcript() {
+        for (write, times) in [
+            ("set_run_engine_info", TRIES - 1),
+            ("insert_transcript", TRIES - 1),
+            ("insert_transcript", TRIES),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = input(dir.path());
+            let db = MemoryStore::new();
+            let tried = AtomicUsize::new(0);
+            let store = Watched::new(&db, |name| {
+                if name == write && tried.fetch_add(1, Ordering::SeqCst) < times {
+                    return Err(StoreError::Backend("database is locked".into()));
+                }
+                Ok(())
+            });
+            let opts = ImportOptions {
+                min_free_bytes: 0,
+                ..ImportOptions::new(&DataPaths::at(dir.path()), &Settings::default())
+            };
+            let done = import_file(
+                &store,
+                &FakeEngine::new(Mode::Loop),
+                &FakeDecoder,
+                request(&src),
+                &opts,
+                &CancelToken::default(),
+                &|_| {},
+            );
+            assert_eq!(done.is_ok(), times < TRIES, "{write} {times}");
+            assert_eq!(tried.load(Ordering::SeqCst), TRIES.min(times + 1));
+        }
+    }
+
+    /// The meeting shows something else when the import is ready.
+    fn the_transcript_waits(store: &dyn RunStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let src = input(dir.path());
+        let other = Mutex::new(None);
+        let watched = Watched::new(store, |write| {
+            if write == "complete_run" {
+                let m = store.list_meetings()?[0].id;
+                let run = store.create_run(m, RunKind::File, serde_json::json!({}))?;
+                store.set_current_run(m, run.id)?;
+                *other.lock().unwrap() = Some(run.id);
+            }
+            Ok(())
+        });
+        let events = Mutex::new(Vec::new());
+        let opts = ImportOptions {
+            min_free_bytes: 0,
+            ..ImportOptions::new(&DataPaths::at(dir.path()), &Settings::default())
+        };
+        let m = import_file(
+            &watched,
+            &FakeEngine::new(Mode::Loop),
+            &FakeDecoder,
+            request(&src),
+            &opts,
+            &CancelToken::default(),
+            &|e| events.lock().unwrap().push(e),
+        )
+        .unwrap();
+        drop(watched);
+        let last = events.into_inner().unwrap().pop();
+        assert!(matches!(last, Some(JobEvent::Done { .. })), "{last:?}");
+        let status = || store.get_meeting(m).unwrap().meeting.status;
+        assert_eq!(status(), MeetingStatus::Done);
+        let run = store.pending_run(m).unwrap().expect("it waits");
+        assert_eq!(store.get_run(run).unwrap().status, RunStatus::Done);
+        assert_eq!(store.run_words(run).unwrap().len(), 7);
+
+        // The other one is gone: the next start shows it.
+        store
+            .delete_run(other.into_inner().unwrap().unwrap())
+            .unwrap();
+        assert!(recover_interrupted_imports(store).unwrap().is_empty());
+        let shown = store.get_meeting(m).unwrap().current_run.map(|r| r.id);
+        assert_eq!((shown, status()), (Some(run), MeetingStatus::Done));
+        assert_eq!(store.get_words(m, i64::MIN, i64::MAX).unwrap().len(), 7);
+        assert_eq!(store.pending_run(m).unwrap(), None);
+    }
+
+    #[test]
+    fn a_transcript_that_waits_to_be_shown_is_no_failure() {
+        the_transcript_waits(&SqliteStore::open_in_memory().unwrap());
+        the_transcript_waits(&MemoryStore::new());
     }
 
     #[test]

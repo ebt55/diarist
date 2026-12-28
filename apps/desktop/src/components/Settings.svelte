@@ -52,6 +52,7 @@
   import LanguageField from "./LanguageField.svelte";
   import { live } from "../lib/live.svelte";
   import { app, type Theme } from "../lib/state.svelte";
+  import { drafts } from "../lib/drafts.svelte";
   import { updateBlocker } from "../lib/updateBlocker";
   import Icon from "./Icon.svelte";
 
@@ -148,7 +149,6 @@
   let devicesError = $state<string | null>(null);
   let items = $state.raw<DownloadItem[] | null>(null);
   let root = $state.raw<DataRootInfo | null>(null);
-  let moving = $state<MoveProgress | null>(null);
   let retention = $state.raw<RetentionStatus | null>(null);
   /** Everything past the limit now: what Free up now deletes. */
   const reclaim = $derived(retention?.due ?? null);
@@ -158,8 +158,10 @@
   let checkingUpdate = $state(false);
   let installingUpdate = $state(false);
   let version = $state("");
-  /** Why Install and restart waits (a recording, an import or a post-pass). */
-  const updateWait = $derived(updateBlocker(live.active || live.phase === "starting", app.jobs));
+  /** Why Install and restart waits (a recording, an import, a post-pass or a text that is not saved). */
+  const updateWait = $derived(
+    updateBlocker(live.active || live.phase === "starting", app.jobs) ?? drafts.waitText("update"),
+  );
 
   const required = $derived(items?.filter((d) => d.required) ?? []);
   const optional = $derived(items?.filter((d) => !d.required) ?? []);
@@ -292,7 +294,7 @@
     getVersion().then((v) => (version = v)).catch(() => {});
     api.getAutostart().then((v) => (autostart = v)).catch(() => (autostart = null));
     const offMove = onEvent<MoveProgress>("data:move_progress", (p) => {
-      if (moving) moving = p;
+      if (app.moving && app.moving !== "done") app.moving = p;
     });
     const onRefresh = () => void rescan();
     const onRetention = () => void loadReclaim();
@@ -325,7 +327,7 @@
 
   /** "Move…": pick an empty folder, confirm, copy and verify, restart. */
   async function moveData() {
-    if (!root || root.move_blocked) return;
+    if (!root || root.move_blocked || drafts.stopMove()) return;
     let picked: string | null;
     try {
       picked = (await openDialog({ title: "Move the data folder to…", directory: true, multiple: false })) as
@@ -345,14 +347,15 @@
       danger: false,
     });
     if (!ok) return;
-    moving = { done_bytes: 0, total_bytes: 0 };
+    app.moving = { done_bytes: 0, total_bytes: 0 };
     try {
       const r = await api.moveDataRoot(picked);
+      app.moving = "done";
       app.toast("success", `Copied ${plural(Number(r.files), "file")} (${formatBytes(Number(r.bytes))}). Restarting…`);
       setTimeout(() => void api.restartApp(), 900);
     } catch (e) {
-      moving = null;
-      app.error(`The data folder was not moved (${errorText(e)}). Nothing changed; choose an empty folder with enough free space and try again`);
+      app.moving = null;
+      app.error(`The data folder was not moved (${errorText(e)}). Nothing changed, so you can try again`);
     }
   }
 
@@ -449,13 +452,15 @@
     }
     installingUpdate = true;
     try {
-      await api.installUpdate();
+      // Refused while the job queue is busy (a job this window did not list
+      // yet), for example: the answer says why.
+      const refused = await api.installUpdate();
+      if (!refused) return;
+      installingUpdate = false;
+      app.toast("info", refused);
     } catch (e) {
       installingUpdate = false;
-      // The backend refuses while the job queue is busy (a job this window
-      // did not list yet): its message says what runs.
-      if (/still running|in the queue|Stop the recording/.test(errorText(e))) app.toast("info", errorText(e));
-      else app.error(`${errorText(e)}. Download the installer from the project page and run it; your data is kept`);
+      app.error(`${errorText(e)}. Download the installer from the project page and run it; your data is kept`);
     }
   }
 
@@ -600,19 +605,12 @@
           type="button"
           class="btn"
           onclick={moveData}
-          disabled={!root || root.move_blocked !== null || moving !== null}
+          disabled={!root || root.move_blocked !== null}
           title={root?.move_blocked ?? "Copy everything to another folder or drive"}
         >
           Move…
         </button>
       </div>
-      {#if moving}
-        {@const pct = moving.total_bytes ? Math.floor((moving.done_bytes / moving.total_bytes) * 100) : 0}
-        <p class="help">
-          <span class="dl-bar"><span class="dl-fill" style="width: {pct}%"></span></span>
-          Copying and checking: {formatBytes(moving.done_bytes)} of {formatBytes(moving.total_bytes)}. Keep Diarist open.
-        </p>
-      {/if}
       <p class="help">
         Database, recordings, engine and models live here{root?.source === "relocated" ? " (moved from the default)" : ""}.
         {#if root?.move_blocked}{root.move_blocked}{:else}Move copies everything, checks it, restarts, then deletes the old copy.{/if}
@@ -1479,20 +1477,6 @@
     overflow: auto;
     white-space: pre-wrap;
     font-size: 12px;
-  }
-  .dl-bar {
-    display: inline-block;
-    width: 120px;
-    height: 4px;
-    overflow: hidden;
-    border-radius: 2px;
-    background: var(--bg-hover);
-    vertical-align: middle;
-  }
-  .dl-fill {
-    display: block;
-    height: 100%;
-    background: var(--accent);
   }
   .warn {
     border-color: var(--warning-border);

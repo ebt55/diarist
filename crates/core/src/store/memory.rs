@@ -2,31 +2,33 @@
 //! reference implementation for the conformance suite. Not persistent; one
 //! mutex around all state.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::Range;
+mod corrections;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::carry_over::{
-    carry_over, carry_over_identity, group_bounds, CarryBackend, CarryOverReport, OwnedWord,
-    SpeakerUpdate,
-};
+use super::commands::{self, Anchor};
+use super::corrections::{EditRow, Identity};
 use super::live::{latest_revisions, live_row, transcript_from_live};
 use super::{
-    is_hex_color, pick_playback_track, NewAudioTrack, NewMeeting, NewTranscript, RunStore,
+    is_hex_color, names, pick_playback_track, switch, Activation, CarryOverReport, Completion,
+    Expect, NewAudioTrack, NewMeeting, NewTranscript, Operation, OriginalWords, RunStore,
     ScannedModelFile, Store, StoreError, StoreResult,
 };
+use crate::corrections::Base;
 use crate::protocol::EngineWord;
-use crate::transcript::{join_text, SegmentOptions};
+use crate::transcript::SegmentOptions;
 use crate::types::{
-    new_id, AudioTrack, Channel, ClockAnchor, EchoDroppedWord, Edit, EditKind, LiveUtterance,
-    Meeting, MeetingId, MeetingStatus, ModelFile, ModelFileId, ReassignTarget, RunId, RunKind,
-    RunStatus, Segment, SegmentId, Speaker, SpeakerId, TrackId, TranscriptRun, Word, WordId,
+    new_id, AudioTrack, Channel, ClockAnchor, EchoDroppedWord, EditRun, LiveUtterance, Meeting,
+    MeetingId, MeetingStatus, ModelFile, ModelFileId, RunId, RunKind, RunStatus, Segment,
+    SegmentId, Speaker, SpeakerId, TrackId, TranscriptRun, Word, WordId,
 };
 use crate::views::{
-    default_speaker_color, default_speaker_name, MeetingDetail, MeetingSummary, SearchHit,
-    SegmentView, Settings, SnippetPart, SpeakerView,
+    default_speaker_color, default_speaker_name, Corrected, Correction, MeetingDetail,
+    MeetingSummary, ReviewList, SearchHit, SegmentView, Settings, ShownAt, SnippetPart,
+    SpeakerView, TranscriptPage, TranscriptWords,
 };
 
 /// Characters of transcript text in [`MeetingSummary::preview`].
@@ -56,14 +58,14 @@ impl MemoryStore {
     }
 
     pub(super) fn lock(&self) -> StoreResult<MutexGuard<'_, State>> {
-        self.state
-            .lock()
-            .map_err(|_| StoreError::Backend("memory store lock poisoned".into()))
+        // After a panic the store goes on, like `SqliteStore`.
+        Ok(self.state.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
 /// Words of a segment: stored, or synthesized from the text (seeded data, so
 /// a 500-meeting mock does not hold half a million word rows).
+#[derive(Clone)]
 pub(super) enum Words {
     Stored(Vec<Word>),
     /// One word per whitespace-separated token, ids `first_id..`, times spread
@@ -73,9 +75,12 @@ pub(super) enum Words {
     },
 }
 
+#[derive(Clone)]
 pub(super) struct SegRow {
     pub seg: Segment,
     pub words: Words,
+    /// `segments.corrected`.
+    pub corrected: bool,
 }
 
 #[derive(Default)]
@@ -88,7 +93,17 @@ pub(super) struct State {
     pub segments: HashMap<SegmentId, SegRow>,
     /// Segment ids of each run in `seq` order; `seq` always equals the index.
     pub run_segments: HashMap<RunId, Vec<SegmentId>>,
-    pub edits: Vec<Edit>,
+    /// By id.
+    pub edits: Vec<EditRow>,
+    /// What became of each edit on each run.
+    pub edit_runs: BTreeMap<(RunId, i64), EditRun>,
+    /// `run_base.data`.
+    pub bases: HashMap<RunId, String>,
+    /// `speaker_identities`, and `speakers.identity_id`.
+    pub identities: BTreeMap<i64, Identity>,
+    pub persons: HashMap<SpeakerId, i64>,
+    /// `meetings.correction_rev`; no entry: 0.
+    pub revs: HashMap<MeetingId, i64>,
     pub settings: BTreeMap<String, String>,
     pub model_files: BTreeMap<ModelFileId, ModelFile>,
     /// Live utterance revisions in insertion order.
@@ -97,6 +112,11 @@ pub(super) struct State {
     pub anchors: BTreeMap<(MeetingId, Channel, i64), i64>,
     /// Words the echo gate removed, per run (`transcript_runs.echo_dropped`).
     pub echo_dropped: HashMap<RunId, Vec<EchoDroppedWord>>,
+    /// `transcript_runs.operation` and `parent_run_id`, and `pending`.
+    pub origins: HashMap<RunId, (Operation, Option<RunId>)>,
+    pub pending: BTreeSet<RunId>,
+    /// The savepoints of the transaction that runs now.
+    saved: Vec<(MeetingId, State)>,
 }
 
 impl State {
@@ -165,7 +185,23 @@ impl State {
         }
     }
 
-    fn segment_view(&self, seg: &Segment) -> SegmentView {
+    /// The lines `from..to` (`seq`) of a run.
+    fn lines_between(&self, run: RunId, from: i64, to: i64) -> impl Iterator<Item = &SegRow> {
+        let lines = self.run_segments.get(&run).into_iter().flatten();
+        lines
+            .filter_map(|sid| self.segments.get(sid))
+            .filter(move |row| from <= row.seg.seq && row.seg.seq < to)
+    }
+
+    /// Their words, line by line.
+    fn line_words(&self, run: RunId, from: i64, to: i64) -> Vec<Word> {
+        self.lines_between(run, from, to)
+            .flat_map(|row| self.words_of(row))
+            .collect()
+    }
+
+    fn segment_view(&self, row: &SegRow) -> SegmentView {
+        let seg = &row.seg;
         let root = self.root(seg.speaker_id);
         let (name, color, needs_review) = match self.speakers.get(&root) {
             Some(s) => (display_name(s), display_color(s), s.needs_review),
@@ -175,11 +211,6 @@ impl State {
                 false,
             ),
         };
-        let channel = self
-            .speakers
-            .get(&seg.speaker_id)
-            .map(|s| s.channel)
-            .unwrap_or(crate::types::Channel::Source);
         SegmentView {
             id: seg.id,
             seq: seg.seq,
@@ -189,8 +220,9 @@ impl State {
             speaker_id: root,
             speaker_name: name,
             speaker_color: color,
-            channel,
+            channel: seg.channel,
             needs_review,
+            corrected: row.corrected,
         }
     }
 
@@ -326,12 +358,23 @@ impl State {
     /// where it pointed there.
     fn remove_run(&mut self, run: RunId) {
         self.runs.remove(&run);
+        self.origins.remove(&run);
+        for (_, parent) in self.origins.values_mut() {
+            *parent = parent.filter(|p| *p != run);
+        }
+        self.pending.remove(&run);
+        for e in &mut self.edits {
+            e.source_run = e.source_run.filter(|r| *r != run);
+        }
         self.echo_dropped.remove(&run);
         for sid in self.run_segments.remove(&run).unwrap_or_default() {
             self.segments.remove(&sid);
         }
         self.speakers.retain(|_, s| s.run_id != run);
+        self.persons.retain(|s, _| self.speakers.contains_key(s));
         self.live.retain(|u| u.run_id != run);
+        self.edit_runs.retain(|(r, _), _| *r != run);
+        self.bases.remove(&run);
         for m in self.meetings.values_mut() {
             if m.current_run_id == Some(run) {
                 m.current_run_id = None;
@@ -339,19 +382,10 @@ impl State {
         }
     }
 
-    /// Words of a segment in `(start, id)` order.
-    fn sorted_words(&self, row: &SegRow) -> Vec<Word> {
-        let mut words = self.words_of(row);
-        words.sort_by_key(|w| (w.start_ms, w.id));
-        words
-    }
-
-    /// The channel a segment's words are on (its speaker's).
-    fn segment_channel(&self, seg: &Segment) -> Channel {
-        self.speakers
-            .get(&seg.speaker_id)
-            .map(|s| s.channel)
-            .unwrap_or(Channel::Source)
+    /// The rows of `run` in `edit_runs`, by edit id.
+    fn rows_of(&self, run: RunId) -> Vec<EditRun> {
+        let rows = self.edit_runs.range((run, i64::MIN)..=(run, i64::MAX));
+        rows.map(|(_, r)| r.clone()).collect()
     }
 }
 
@@ -388,221 +422,11 @@ pub(super) fn synthesize_words(seg: &Segment, first_id: i64) -> Vec<Word> {
                 margin: None,
                 overlap: false,
                 raw_text: None,
+                edited: false,
+                sep: None,
             }
         })
         .collect()
-}
-
-impl CarryBackend for State {
-    fn run(&mut self, run: RunId) -> StoreResult<TranscriptRun> {
-        State::run(self, run).cloned()
-    }
-
-    fn speakers(&mut self, run: RunId) -> StoreResult<Vec<Speaker>> {
-        Ok(self
-            .speakers
-            .values()
-            .filter(|s| s.run_id == run)
-            .cloned()
-            .collect())
-    }
-
-    fn words(&mut self, run: RunId) -> StoreResult<BTreeMap<Channel, Vec<OwnedWord>>> {
-        let mut all: Vec<(Channel, i64, WordId, OwnedWord)> = Vec::new();
-        for sid in self
-            .run_segments
-            .get(&run)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
-        {
-            let Some(row) = self.segments.get(sid) else {
-                continue;
-            };
-            let channel = self.segment_channel(&row.seg);
-            for w in self.words_of(row) {
-                all.push((
-                    channel,
-                    w.start_ms,
-                    w.id,
-                    OwnedWord {
-                        start: w.start_ms,
-                        end: w.end_ms.max(w.start_ms),
-                        speaker: row.seg.speaker_id,
-                    },
-                ));
-            }
-        }
-        all.sort_by_key(|(_, start, id, _)| (*start, *id));
-        let mut out: BTreeMap<Channel, Vec<OwnedWord>> = BTreeMap::new();
-        for (channel, _, _, w) in all {
-            out.entry(channel).or_default().push(w);
-        }
-        Ok(out)
-    }
-
-    fn update_speaker(&mut self, id: SpeakerId, u: &SpeakerUpdate) -> StoreResult<()> {
-        let sp = self
-            .speakers
-            .get_mut(&id)
-            .ok_or_else(|| StoreError::not_found("speaker", id))?;
-        if let Some(name) = &u.name {
-            sp.display_name = Some(name.clone());
-        }
-        if let Some((a0, a1)) = u.anchor {
-            sp.name_anchor_start_ms = Some(a0);
-            sp.name_anchor_end_ms = Some(a1);
-        }
-        if let Some(m) = u.merged_into {
-            sp.merged_into = Some(m);
-        }
-        if let Some(c) = &u.color {
-            sp.color = Some(c.clone());
-        }
-        if let Some(g) = u.global_id {
-            sp.global_id = Some(g);
-        }
-        sp.needs_review = u.review;
-        Ok(())
-    }
-
-    fn edits(&mut self, meeting: MeetingId) -> StoreResult<Vec<Edit>> {
-        let mut edits: Vec<Edit> = self
-            .edits
-            .iter()
-            .filter(|e| e.meeting_id == meeting)
-            .cloned()
-            .collect();
-        edits.sort_by_key(|e| (e.created_at, e.id));
-        Ok(edits)
-    }
-
-    fn covered_words(
-        &mut self,
-        run: RunId,
-        channel: Channel,
-        start: i64,
-        end: i64,
-    ) -> StoreResult<Vec<(i64, i64)>> {
-        let mut out = Vec::new();
-        for sid in self
-            .run_segments
-            .get(&run)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
-        {
-            let Some(row) = self.segments.get(sid) else {
-                continue;
-            };
-            if self.segment_channel(&row.seg) != channel {
-                continue;
-            }
-            for w in self.words_of(row) {
-                let mid2 = w.start_ms + w.end_ms;
-                if mid2 >= 2 * start && mid2 < 2 * end {
-                    out.push((w.id.0, sid.0));
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    fn segment_words(&mut self, segment: i64) -> StoreResult<(SpeakerId, Vec<i64>)> {
-        let row = self.segment(SegmentId(segment))?;
-        let ids = self.sorted_words(row).iter().map(|w| w.id.0).collect();
-        Ok((row.seg.speaker_id, ids))
-    }
-
-    fn regroup(&mut self, segment: i64, groups: &[(Range<usize>, SpeakerId)]) -> StoreResult<()> {
-        let seg_id = SegmentId(segment);
-        let row = self.segment(seg_id)?;
-        let seg = row.seg.clone();
-        let words = self.sorted_words(row);
-        let n = groups.len();
-        let mut rows: Vec<SegRow> = Vec::with_capacity(n);
-        for (i, (range, speaker)) in groups.iter().enumerate() {
-            let id = if i == 0 {
-                seg_id
-            } else {
-                SegmentId(self.alloc())
-            };
-            let mut ws: Vec<Word> = words[range.clone()].to_vec();
-            for w in &mut ws {
-                w.segment_id = id;
-            }
-            let spans: Vec<(i64, i64)> = ws.iter().map(|w| (w.start_ms, w.end_ms)).collect();
-            let (start_ms, end_ms) = group_bounds(i, n, seg.start_ms, seg.end_ms, &spans);
-            rows.push(SegRow {
-                seg: Segment {
-                    id,
-                    run_id: seg.run_id,
-                    meeting_id: seg.meeting_id,
-                    speaker_id: *speaker,
-                    start_ms,
-                    end_ms,
-                    text: join_text(ws.iter().map(|w| w.text.as_str())),
-                    seq: seg.seq,
-                },
-                words: Words::Stored(ws),
-            });
-        }
-        let ids: Vec<SegmentId> = rows.iter().map(|r| r.seg.id).collect();
-        for r in rows {
-            self.segments.insert(r.seg.id, r);
-        }
-        let State {
-            run_segments,
-            segments,
-            ..
-        } = self;
-        let list = run_segments.entry(seg.run_id).or_default();
-        let pos = list.iter().position(|s| *s == seg_id).unwrap_or(list.len());
-        for (k, id) in ids.iter().enumerate().skip(1) {
-            list.insert(pos + k, *id);
-        }
-        for (i, sid) in list.iter().enumerate().skip(pos) {
-            if let Some(row) = segments.get_mut(sid) {
-                row.seg.seq = i as i64;
-            }
-        }
-        Ok(())
-    }
-
-    fn create_speaker(
-        &mut self,
-        run: RunId,
-        channel: Channel,
-        engine_label: &str,
-        display_name: Option<&str>,
-    ) -> StoreResult<SpeakerId> {
-        let meeting_id = State::run(self, run)?.meeting_id;
-        let id = SpeakerId(self.alloc());
-        self.speakers.insert(
-            id,
-            Speaker {
-                id,
-                run_id: run,
-                meeting_id,
-                channel,
-                engine_label: engine_label.to_owned(),
-                display_name: display_name.map(str::to_owned),
-                color: None,
-                global_id: None,
-                merged_into: None,
-                needs_review: true,
-                name_anchor_start_ms: None,
-                name_anchor_end_ms: None,
-            },
-        );
-        Ok(id)
-    }
-}
-
-fn join_words(words: &[Word]) -> String {
-    words
-        .iter()
-        .map(|w| w.text.as_str())
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 /// Byte ranges of case-insensitive matches of `needle` (already lowercased
@@ -744,6 +568,7 @@ impl MemoryStore {
             }
         }
 
+        let t = &*t.without_empty_lines();
         let existing: HashMap<(Channel, String), SpeakerId> = if reuse_speakers {
             st.speakers
                 .values()
@@ -798,6 +623,8 @@ impl MemoryStore {
                 margin: w.margin,
                 overlap: w.overlap,
                 raw_text: w.raw_text.clone(),
+                edited: false,
+                sep: None,
             });
         }
         for ((i, seg), words) in t.segments.iter().enumerate().zip(words_by_segment) {
@@ -814,42 +641,16 @@ impl MemoryStore {
                         end_ms: seg.end_ms,
                         text: seg.text.clone(),
                         seq: i as i64,
+                        channel: seg.channel.unwrap_or(t.speakers[seg.speaker].channel),
                     },
                     words: Words::Stored(words),
+                    corrected: false,
                 },
             );
         }
         st.run_segments.insert(run, segment_ids);
         Ok(())
     }
-}
-
-/// Sets (trimmed) or clears (blank) a display name with its name anchor.
-fn set_speaker_name(
-    st: &mut State,
-    id: SpeakerId,
-    name: &str,
-    anchor: Option<(i64, i64)>,
-) -> StoreResult<()> {
-    let name = name.trim();
-    let sp = st
-        .speakers
-        .get_mut(&id)
-        .ok_or_else(|| StoreError::not_found("speaker", id))?;
-    if name.is_empty() {
-        sp.display_name = None;
-        sp.name_anchor_start_ms = None;
-        sp.name_anchor_end_ms = None;
-    } else {
-        sp.display_name = Some(name.to_owned());
-        // A rename without an anchor (from the legend) keeps the one an
-        // earlier rename set: carry-over still knows where the speaker talks.
-        if let Some((start, end)) = anchor {
-            sp.name_anchor_start_ms = Some(start);
-            sp.name_anchor_end_ms = Some(end);
-        }
-    }
-    Ok(())
 }
 
 impl Store for MemoryStore {
@@ -868,7 +669,7 @@ impl Store for MemoryStore {
             .and_then(|r| st.runs.get(&r).cloned());
         let speakers = meeting
             .current_run_id
-            .map(|r| st.speaker_views(r))
+            .map(|r| commands::listed(st.speaker_views(r)))
             .unwrap_or_default();
         Ok(MeetingDetail {
             meeting,
@@ -891,7 +692,7 @@ impl Store for MemoryStore {
             .skip(offset as usize)
             .take(limit as usize)
             .filter_map(|sid| st.segments.get(sid))
-            .map(|row| st.segment_view(&row.seg))
+            .map(|row| st.segment_view(row))
             .collect())
     }
 
@@ -969,21 +770,9 @@ impl Store for MemoryStore {
         name: &str,
         anchor_segment: Option<SegmentId>,
     ) -> StoreResult<()> {
-        let mut st = self.lock()?;
-        let meeting_id = st.speaker(id)?.meeting_id;
-        let anchor = match anchor_segment {
-            Some(sid) => {
-                let seg = &st.segment(sid)?.seg;
-                if seg.meeting_id != meeting_id {
-                    return Err(StoreError::Invalid(format!(
-                        "segment {sid} is not in the speaker's meeting"
-                    )));
-                }
-                Some((seg.start_ms, seg.end_ms))
-            }
-            None => None,
-        };
-        set_speaker_name(&mut st, id, name, anchor)
+        self.for_speaker(id, |b| {
+            commands::rename(b, id, name, Anchor::from(anchor_segment))
+        })
     }
 
     fn rename_speaker_at(
@@ -993,160 +782,35 @@ impl Store for MemoryStore {
         start_ms: i64,
         end_ms: i64,
     ) -> StoreResult<()> {
-        if end_ms < start_ms {
-            return Err(StoreError::Invalid(format!(
-                "name anchor ends before it starts ({start_ms} > {end_ms} ms)"
-            )));
-        }
-        let mut st = self.lock()?;
-        set_speaker_name(&mut st, id, name, Some((start_ms, end_ms)))
+        self.for_speaker(id, |b| {
+            commands::rename(b, id, name, Anchor::Time(start_ms, end_ms))
+        })
     }
 
     fn set_speaker_color(&self, id: SpeakerId, color: &str) -> StoreResult<()> {
-        if !is_hex_color(color) {
-            return Err(StoreError::Invalid(format!(
-                "colour must be #rrggbb, got {color:?}"
-            )));
-        }
-        let mut st = self.lock()?;
-        let sp = st
-            .speakers
-            .get_mut(&id)
-            .ok_or_else(|| StoreError::not_found("speaker", id))?;
-        sp.color = Some(color.to_ascii_lowercase());
-        Ok(())
+        self.for_speaker(id, |b| commands::recolour(b, id, color))
     }
 
     fn merge_speakers(&self, from: SpeakerId, into: SpeakerId) -> StoreResult<()> {
-        let mut st = self.lock()?;
-        let from_run = st.speaker(from)?.run_id;
-        let into_run = st.speaker(into)?.run_id;
-        if from_run != into_run {
-            return Err(StoreError::Invalid(
-                "speakers belong to different runs".into(),
-            ));
-        }
-        let target = st.root(into);
-        if target == from {
-            return Err(StoreError::Invalid(format!(
-                "merging speaker {from} into {into} would create a cycle"
-            )));
-        }
-        for s in st.speakers.values_mut() {
-            if s.id == from || s.merged_into == Some(from) {
-                s.merged_into = Some(target);
-            }
-        }
-        Ok(())
+        self.for_speaker(from, |b| commands::merge(b, from, into))
     }
 
     fn unmerge_speaker(&self, id: SpeakerId) -> StoreResult<()> {
-        let mut st = self.lock()?;
-        let sp = st
-            .speakers
-            .get_mut(&id)
-            .ok_or_else(|| StoreError::not_found("speaker", id))?;
-        sp.merged_into = None;
-        Ok(())
+        self.for_speaker(id, |b| commands::unmerge(b, id))
     }
 
     fn mark_reviewed(&self, id: SpeakerId) -> StoreResult<()> {
-        let mut st = self.lock()?;
-        st.speakers
-            .get_mut(&id)
-            .ok_or_else(|| StoreError::not_found("speaker", id))?
-            .needs_review = false;
-        Ok(())
+        self.for_speaker(id, |b| commands::reviewed(b, id))
     }
 
     fn reassign_segment(&self, segment: SegmentId, to: SpeakerId) -> StoreResult<()> {
-        let mut st = self.lock()?;
-        let seg = st.segment(segment)?.seg.clone();
-        if st.speaker(to)?.run_id != seg.run_id {
-            return Err(StoreError::Invalid(format!(
-                "speaker {to} is not in the segment's run"
-            )));
-        }
-        let channel = st.speaker(seg.speaker_id)?.channel;
-        let target = st.speaker(st.root(to))?.clone();
-        let edit = Edit {
-            id: st.alloc(),
-            meeting_id: seg.meeting_id,
-            kind: EditKind::Reassign,
-            channel,
-            start_ms: seg.start_ms,
-            end_ms: seg.end_ms,
-            payload: ReassignTarget {
-                to_display_name: target.display_name,
-                to_engine_label: Some(target.engine_label),
-            },
-            created_at: now_ms(),
-        };
-        st.edits.push(edit);
-        if let Some(row) = st.segments.get_mut(&segment) {
-            row.seg.speaker_id = to;
-        }
-        Ok(())
+        let meeting = self.lock()?.segment(segment)?.seg.meeting_id;
+        self.transact(meeting, |b| commands::reassign(b, segment, to))
     }
 
     fn split_segment(&self, segment: SegmentId, at_word: WordId) -> StoreResult<SegmentId> {
-        let mut st = self.lock()?;
-        let row = st.segment(segment)?;
-        let old = row.seg.clone();
-        let words = st.words_of(row);
-        let idx = words.iter().position(|w| w.id == at_word).ok_or_else(|| {
-            StoreError::Invalid(format!("word {at_word} is not in segment {segment}"))
-        })?;
-        if idx == 0 {
-            return Err(StoreError::Invalid(
-                "cannot split before the first word".into(),
-            ));
-        }
-        let new_id = SegmentId(st.alloc());
-        let (first, second) = words.split_at(idx);
-        let mut second = second.to_vec();
-        for w in &mut second {
-            w.segment_id = new_id;
-        }
-        let new_seg = Segment {
-            id: new_id,
-            run_id: old.run_id,
-            meeting_id: old.meeting_id,
-            speaker_id: old.speaker_id,
-            start_ms: second[0].start_ms,
-            end_ms: old.end_ms,
-            text: join_words(&second),
-            seq: old.seq + 1,
-        };
-        if let Some(row) = st.segments.get_mut(&segment) {
-            row.seg.end_ms = first[first.len() - 1].end_ms;
-            row.seg.text = join_words(first);
-            row.words = Words::Stored(first.to_vec());
-        }
-        st.segments.insert(
-            new_id,
-            SegRow {
-                seg: new_seg,
-                words: Words::Stored(second),
-            },
-        );
-        let State {
-            run_segments,
-            segments,
-            ..
-        } = &mut *st;
-        let list = run_segments.entry(old.run_id).or_default();
-        let pos = list
-            .iter()
-            .position(|s| *s == segment)
-            .unwrap_or(list.len());
-        list.insert(pos + 1, new_id);
-        for (i, sid) in list.iter().enumerate().skip(pos + 1) {
-            if let Some(row) = segments.get_mut(sid) {
-                row.seg.seq = i as i64;
-            }
-        }
-        Ok(new_id)
+        let meeting = self.lock()?.segment(segment)?.seg.meeting_id;
+        self.transact(meeting, |b| commands::split(b, segment, at_word))
     }
 
     fn set_meeting_title(&self, id: MeetingId, title: &str) -> StoreResult<()> {
@@ -1182,6 +846,8 @@ impl Store for MemoryStore {
         st.speakers.retain(|_, s| s.meeting_id != id);
         st.tracks.retain(|_, t| t.meeting_id != id);
         st.edits.retain(|e| e.meeting_id != id);
+        st.identities.retain(|_, p| p.meeting != id);
+        st.revs.remove(&id);
         st.anchors.retain(|(m, _, _), _| *m != id);
         Ok(())
     }
@@ -1330,16 +996,7 @@ impl Store for MemoryStore {
     }
 
     fn set_current_run(&self, meeting: MeetingId, run: RunId) -> StoreResult<()> {
-        let mut st = self.lock()?;
-        if st.run(run)?.meeting_id != meeting {
-            return Err(StoreError::Invalid(format!(
-                "run {run} does not belong to meeting {meeting}"
-            )));
-        }
-        let m = st.meeting_mut(meeting)?;
-        m.current_run_id = Some(run);
-        m.updated_at = now_ms();
-        Ok(())
+        self.activate(meeting, run, Expect::Anything).map(|_| ())
     }
 }
 
@@ -1367,27 +1024,77 @@ impl RunStore for MemoryStore {
     }
 
     fn run_speakers(&self, run: RunId) -> StoreResult<Vec<Speaker>> {
-        let mut st = self.lock()?;
+        let st = self.lock()?;
         st.run(run)?;
-        CarryBackend::speakers(&mut *st, run)
+        let of_run = st.speakers.values().filter(|s| s.run_id == run);
+        Ok(of_run.cloned().collect())
     }
 
-    fn list_edits(&self, meeting: MeetingId) -> StoreResult<Vec<Edit>> {
-        let mut st = self.lock()?;
-        st.meeting(meeting)?;
-        CarryBackend::edits(&mut *st, meeting)
+    fn heard(&self, run: RunId) -> StoreResult<Base> {
+        commands::heard(&mut *self.lock()?, run)
     }
 
-    /// Applied under the store's lock. The rules validate both runs before
-    /// changing anything; nothing after that point can fail on valid state.
     fn carry_over(&self, from_run: RunId, to_run: RunId) -> StoreResult<CarryOverReport> {
-        let mut st = self.lock()?;
-        carry_over(&mut *st, from_run, to_run)
+        let meeting = self.get_run(to_run)?.meeting_id;
+        self.transact(meeting, |b| switch::rehearse(b, from_run, to_run))
     }
 
     fn carry_over_identity(&self, from_run: RunId, to_run: RunId) -> StoreResult<CarryOverReport> {
+        self.carry_over(from_run, to_run)
+    }
+
+    fn activate(&self, meeting: MeetingId, run: RunId, expect: Expect) -> StoreResult<Activation> {
+        self.transact(meeting, |b| switch::activate(b, meeting, run, expect))
+    }
+
+    fn complete_run(
+        &self,
+        meeting: MeetingId,
+        run: RunId,
+        expect: Expect,
+    ) -> StoreResult<Completion> {
+        let done = self.transact(meeting, |b| switch::complete_run(b, meeting, run, expect));
+        done.or_else(|first| {
+            let kept = self.transact(meeting, |b| switch::keep_finished(b, meeting, run, &first));
+            kept.map_err(|_| first)
+        })
+    }
+
+    fn pending_run(&self, meeting: MeetingId) -> StoreResult<Option<RunId>> {
+        let st = self.lock()?;
+        let runs = st.runs.values().filter(|r| r.meeting_id == meeting);
+        Ok(runs.map(|r| r.id).find(|r| st.pending.contains(r)))
+    }
+
+    fn set_run_origin(
+        &self,
+        run: RunId,
+        operation: Operation,
+        parent: Option<RunId>,
+    ) -> StoreResult<()> {
         let mut st = self.lock()?;
-        carry_over_identity(&mut *st, from_run, to_run)
+        let meeting = st.run(run)?.meeting_id;
+        if let Some(parent) = parent {
+            if st.run(parent)?.meeting_id != meeting {
+                return Err(StoreError::Invalid(format!(
+                    "run {parent} does not belong to meeting {meeting}"
+                )));
+            }
+        }
+        st.origins.insert(run, (operation, parent));
+        Ok(())
+    }
+
+    fn needed_as_evidence(&self, run: RunId) -> StoreResult<bool> {
+        names::needed_as_evidence(&mut *self.lock()?, run)
+    }
+
+    fn give_person(&self, meeting: MeetingId, person: i64, to: SpeakerId) -> StoreResult<()> {
+        self.transact(meeting, |b| names::give(b, meeting, person, to))
+    }
+
+    fn dismiss_person(&self, meeting: MeetingId, person: i64) -> StoreResult<()> {
+        self.transact(meeting, |b| names::dismiss(b, meeting, person))
     }
 
     fn run_segments(&self, run: RunId) -> StoreResult<Vec<Segment>> {
@@ -1420,26 +1127,50 @@ impl RunStore for MemoryStore {
         Ok(words)
     }
 
-    fn set_current_run_if(
+    fn edit_runs(&self, run: RunId) -> StoreResult<Vec<EditRun>> {
+        let st = self.lock()?;
+        st.run(run)?;
+        Ok(st.rows_of(run))
+    }
+
+    fn line_words(&self, run: RunId, from_seq: i64, to_seq: i64) -> StoreResult<Vec<Word>> {
+        let st = self.lock()?;
+        st.run(run)?;
+        Ok(st.line_words(run, from_seq, to_seq))
+    }
+
+    fn transcript_page(
         &self,
         meeting: MeetingId,
-        expected: RunId,
-        run: RunId,
-    ) -> StoreResult<bool> {
-        let mut st = self.lock()?;
-        if st.run(run)?.meeting_id != meeting {
-            return Err(StoreError::Invalid(format!(
-                "run {run} does not belong to meeting {meeting}"
-            )));
-        }
-        let m = st.meeting_mut(meeting)?;
-        let idle = matches!(m.status, MeetingStatus::Done | MeetingStatus::Failed);
-        if m.current_run_id != Some(expected) || !idle {
-            return Ok(false);
-        }
-        m.current_run_id = Some(run);
-        m.updated_at = now_ms();
-        Ok(true)
+        offset: u32,
+        limit: u32,
+    ) -> StoreResult<TranscriptPage> {
+        commands::transcript_page(&mut *self.lock()?, meeting, offset, limit)
+    }
+
+    fn transcript_words(
+        &self,
+        meeting: MeetingId,
+        from_seq: i64,
+        to_seq: i64,
+    ) -> StoreResult<TranscriptWords> {
+        commands::transcript_words(&mut *self.lock()?, meeting, from_seq, to_seq)
+    }
+
+    fn all_speakers(&self, meeting: MeetingId) -> StoreResult<Vec<SpeakerView>> {
+        commands::all_speakers(&mut *self.lock()?, meeting)
+    }
+
+    fn correct(&self, at: &ShownAt, change: &Correction) -> StoreResult<Corrected> {
+        self.transact(at.meeting_id, |b| commands::correct(b, at, change))
+    }
+
+    fn original_words(&self, meeting: MeetingId) -> StoreResult<OriginalWords> {
+        commands::original_words(&mut *self.lock()?, meeting)
+    }
+
+    fn review(&self, meeting: MeetingId) -> StoreResult<ReviewList> {
+        commands::review(&mut *self.lock()?, meeting)
     }
 
     fn append_live_utterance(
@@ -1631,6 +1362,9 @@ impl RunStore for MemoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::commands_tests::old_move;
+    use crate::store::Operation;
+    use crate::types::EditState;
 
     #[test]
     fn snippet_marks_all_terms_case_insensitively() {
@@ -1668,12 +1402,58 @@ mod tests {
             end_ms: 2_000,
             text: "one two three four".into(),
             seq: 0,
+            channel: Channel::Mic,
         };
         let words = synthesize_words(&seg, 100);
         assert_eq!(words.len(), 4);
         assert_eq!(words[0].start_ms, 1_000);
         assert_eq!(words[3].end_ms, 2_000);
         assert_eq!(words[2].id, WordId(102));
+    }
+
+    /// Moves that were undone or count again since a run was shown, as in
+    /// `SqliteStore`, whose tests have `a_switch_repairs_outdated_rows`.
+    #[test]
+    fn undone_and_placed_edits() {
+        let store = MemoryStore::demo();
+        let m = store.list_meetings().unwrap()[0].id;
+        let first = store.get_meeting(m).unwrap().meeting.current_run_id;
+        let first = first.unwrap();
+        let info = serde_json::json!({});
+        let second = store.create_run(m, RunKind::PostPass, info).unwrap().id;
+        store
+            .set_run_origin(second, Operation::Punctuate, Some(first))
+            .unwrap();
+        let line = store.get_segments(m, 0, 1).unwrap()[0].id;
+        let to = store.run_speakers(first).unwrap()[0].id;
+        let ids = [(); 3].map(|()| store.transact(m, |b| old_move(b, line, to)).unwrap());
+        store.set_current_run(m, second).unwrap();
+        {
+            let mut st = store.lock().unwrap();
+            // Undone since the first run was shown, the row there not yet.
+            st.edits[0].undone_at = Some(1);
+            // Undone there, and counting again.
+            let row = st.edit_runs.get_mut(&(first, ids[1])).unwrap();
+            row.state = EditState::Undone;
+        }
+
+        let rows = || -> Vec<(EditState, Option<String>)> {
+            let rows = store.edit_runs(first).unwrap();
+            assert_eq!(rows.iter().map(|r| r.edit_id).collect::<Vec<_>>(), ids);
+            rows.into_iter().map(|r| (r.state, r.reason)).collect()
+        };
+        let repaired = [
+            (EditState::Undone, None),
+            (EditState::Unplaced, Some("legacy".into())),
+            (EditState::Unplaced, Some("legacy".into())),
+        ];
+        assert_ne!(rows(), repaired);
+        store.set_current_run(m, first).unwrap();
+        assert_eq!(rows(), repaired);
+
+        store.delete_meeting(m).unwrap();
+        let st = store.lock().unwrap();
+        assert!(st.edits.is_empty() && st.edit_runs.is_empty());
     }
 
     /// A cross-meeting identity (`global_id`) is copied by a rebuild like
@@ -1708,6 +1488,7 @@ mod tests {
             }],
             segments: vec![NewSegment {
                 speaker: 0,
+                channel: None,
                 start_ms: 0,
                 end_ms: 700,
                 text: "hi there".into(),
