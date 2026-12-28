@@ -20,6 +20,7 @@ use diarist_core::settings;
 use diarist_core::store::{RunStore, Store};
 use diarist_core::types::{Channel, ModelRole};
 use diarist_core::views::{JobEvent, JobStage};
+use diarist_core::CoreError;
 
 use super::{hms, CliError, CliResult, Ctx};
 
@@ -367,7 +368,7 @@ pub fn record(ctx: &Ctx, args: RecordArgs) -> CliResult {
         }
     }
     eprintln!("stopping...");
-    let out = rec.stop()?;
+    let out = rec.stop().map_err(CoreError::from)?;
     sink.flush_all();
     eprintln!(
         "recorded {} | mic {} / loopback {} samples | issues {:?} | feed dropped {:?}",

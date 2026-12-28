@@ -15,6 +15,7 @@ import type { SpeakerId } from "./generated/SpeakerId";
 import type { StartRequest } from "./generated/StartRequest";
 import type { TextFinal } from "./generated/TextFinal";
 import type { Toggled } from "./generated/Toggled";
+import type { UnfinishedView } from "./generated/UnfinishedView";
 import type { WarningNote } from "./generated/WarningNote";
 import type { WordsUpdate } from "./generated/WordsUpdate";
 import { ME_COLOR, SPEAKER_PALETTE } from "./generated/palette";
@@ -23,6 +24,7 @@ import { liveNotice, stillDismissed, type Dismissal, type LiveNotice } from "./l
 import { OpenOnce } from "./openOnce";
 import { armedNote, stopDialog, stopPress } from "./stopConfirm";
 import { app, type ConfirmRequest } from "./state.svelte";
+import { gaveUp, gaveUpText } from "./unfinished";
 
 /** Text for a warning banner. */
 export function warningText(w: LiveWarning): string {
@@ -142,6 +144,8 @@ class LiveStore {
   /** Warnings before this index are dismissed. */
   warningsSeen = $state(0);
   error = $state<string | null>(null);
+  /** Recordings whose Stop failed and that are not finished yet. */
+  unfinished = $state.raw<UnfinishedView[]>([]);
   /** The GPU queue holds new jobs while a recording runs (`JobQueue::is_paused`). */
   queuePaused = $state(false);
   /** Echo handling was turned off for this recording (the echo banner's action). */
@@ -178,6 +182,11 @@ class LiveStore {
   /** What to say about missing live text, if anything. */
   get notice(): LiveNotice | null {
     return liveNotice(this.degraded, this.noticeDismissed, this.phase === "stopping");
+  }
+
+  /** The meeting's failed Stop, until it is finished. */
+  unfinishedOf(id: MeetingId): UnfinishedView | null {
+    return this.unfinished.find((u) => u.meeting_id === id) ?? null;
   }
 
   get elapsedMs(): number {
@@ -298,6 +307,15 @@ class LiveStore {
     }
   }
 
+  /** "Finish now" on a recording whose Stop failed. */
+  async finish(id: MeetingId): Promise<void> {
+    try {
+      app.toast("info", await api.finishRecording(id));
+    } catch (e) {
+      app.error(`The recording is still not finished (${errorText(e)}). The recorded audio is saved; try again in a moment`);
+    }
+  }
+
   /** Puts a notice about missing live text away, for as long as `stillDismissed` says. */
   dismissNotice(what: Dismissal): void {
     if (!this.noticeDismissed.includes(what)) this.noticeDismissed = [...this.noticeDismissed, what];
@@ -354,6 +372,16 @@ class LiveStore {
     this.#reset();
   }
 
+  #setUnfinished(now: UnfinishedView[]): void {
+    const before = this.unfinished;
+    this.unfinished = now;
+    if (before.some((b) => !now.some((u) => u.meeting_id === b.meeting_id))) void app.refreshMeetings();
+    for (const u of gaveUp(before, now)) {
+      const id = u.meeting_id;
+      app.toast("error", gaveUpText(u, app.meetings.find((m) => m.id === id)?.title), { label: "Open", run: () => app.open(id), meetingId: id });
+    }
+  }
+
   #apply(v: LiveStateView): void {
     const prev = this.phase;
     if (v.phase === "starting" && prev !== "starting") this.#reset();
@@ -371,6 +399,7 @@ class LiveStore {
       if (this.active) this.echoOff = v.echo_off;
     }
     app.setPostPasses(v.post_passes);
+    this.#setUnfinished(v.unfinished);
     if (this.active) {
       if (!this.#ticker) this.#ticker = setInterval(() => (this.now = Date.now()), 250);
       this.now = Date.now();

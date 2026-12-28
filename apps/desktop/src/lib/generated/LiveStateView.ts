@@ -5,6 +5,7 @@ import type { LivePhase } from "./LivePhase";
 import type { MeetingId } from "./MeetingId";
 import type { PostPassView } from "./PostPassView";
 import type { RunId } from "./RunId";
+import type { UnfinishedView } from "./UnfinishedView";
 import type { WarningNote } from "./WarningNote";
 
 /**
@@ -27,6 +28,10 @@ degraded: { [key in string]: DegradedUpdate },
  * Warnings of this recording, oldest first.
  */
 warnings: Array<WarningNote>, post_passes: Array<PostPassView>, 
+/**
+ * Recordings whose Stop failed and that are not finished yet.
+ */
+unfinished: Array<UnfinishedView>, 
 /**
  * The GPU queue holds new jobs while a recording runs
  * (`JobQueue::is_paused`): queued imports show "waiting for the

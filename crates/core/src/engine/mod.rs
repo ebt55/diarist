@@ -9,7 +9,7 @@
 
 use std::sync::mpsc::Receiver;
 
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 
 pub mod live_ws;
 pub mod nemo_cli;
@@ -37,6 +37,22 @@ pub trait Engine: Send + Sync {
 
     /// Runtime version, models and device.
     fn info(&self) -> EngineInfo;
+}
+
+/// Stands in for an engine that cannot be had: every job is refused with
+/// why, in the user's words (a model to install).
+pub struct Unavailable(pub String);
+
+impl Engine for Unavailable {
+    fn transcribe_file(&self, _: FileJob) -> Result<Receiver<EngineEvent>> {
+        Err(CoreError::Models(self.0.clone()))
+    }
+
+    fn cancel(&self, _: JobId) {}
+
+    fn info(&self) -> EngineInfo {
+        EngineInfo::default()
+    }
 }
 
 /// Live transcription: one session per channel.

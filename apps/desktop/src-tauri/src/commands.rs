@@ -362,6 +362,7 @@ pub async fn delete_meeting(
     }
     with_store(&store, move |s| s.delete_meeting(id)).await?;
     log::info!("deleted meeting {id}");
+    crate::live::forget(&app, id);
     Ok(())
 }
 
@@ -1346,6 +1347,9 @@ pub async fn move_data_root(
     }
     if crate::live::handle(&app).is_recording() {
         return Err("Stop the recording first.".into());
+    }
+    if crate::live::handle(&app).is_finishing() {
+        return Err("Diarist is still finishing a recording. Try again in a few minutes.".into());
     }
     if jobs.0.running().is_some() || !jobs.0.queued().is_empty() {
         return Err("Wait until the queued transcriptions have finished.".into());

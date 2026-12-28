@@ -19,6 +19,7 @@
   import { parseVolume, playbackGain } from "../lib/playerGain";
   import { punctLine, punctMode, punctModel, punctReport } from "../lib/punctuation";
   import { app, isTyping } from "../lib/state.svelte";
+  import { UNFINISHED_AUDIO, UNFINISHED_CHIP, unfinishedBanner } from "../lib/unfinished";
   import AudioBar from "./AudioBar.svelte";
   import Icon from "./Icon.svelte";
   import LiveView from "./LiveView.svelte";
@@ -88,7 +89,9 @@
   const isLive = $derived(live.meetingId === meetingId && live.active);
   const postPass = $derived(app.postPassOf(meetingId));
   const postPassJob = $derived(postPass ? (app.jobs.find((j) => j.id === postPass.job_id) ?? null) : null);
-  const finalizing = $derived(!isLive && (postPass !== null || meeting?.status === "processing"));
+  /** Its Stop failed: the live run and the audio are there, the meeting is not finished yet. */
+  const unfinished = $derived(live.unfinishedOf(meetingId));
+  const finalizing = $derived(!isLive && (unfinished !== null || postPass !== null || meeting?.status === "processing"));
   const postPassError = $derived(
     !isLive && !postPass && meeting?.source === "live" && meeting.status === "failed"
       ? (app.postPassErrors.get(meetingId) ?? "The post-pass did not finish.")
@@ -268,6 +271,16 @@
         void refreshAll(a.follow || a.ms === null ? "end" : a.ms);
       }
       wasLive = now;
+    });
+  });
+
+  // A failed Stop is finished: the same, at the place that is on screen.
+  let wasUnfinished = false;
+  $effect(() => {
+    const now = unfinished !== null;
+    untrack(() => {
+      if (wasUnfinished && !now) void refreshAll(null);
+      wasUnfinished = now;
     });
   });
 
@@ -763,6 +776,8 @@
           {#if detail?.current_run}<span>{detail.current_run.kind.replace("_", "-")} run</span>{/if}
           {#if isLive}
             <span class="chip status-recording">recording</span>
+          {:else if unfinished}
+            <span class="chip status-recording">{UNFINISHED_CHIP}</span>
           {:else if finalizing}
             <span class="chip status-processing">finalizing</span>
           {:else if meeting.status !== "done"}
@@ -880,7 +895,16 @@
     {#if isLive}
       <LiveView bind:this={liveView} speakers={shownSpeakers} onrename={(id, range) => startRename(id, null, range)} />
     {:else}
-      {#if finalizing}
+      {#if unfinished}
+        {@const banner = unfinishedBanner(unfinished)}
+        <div class="banner error" role="alert">
+          <div class="b-main">
+            <strong>Recording not finished.</strong>
+            <span>{banner.text}</span>
+          </div>
+          <button type="button" class="btn" disabled={unfinished.finishing} onclick={() => live.finish(meetingId)}>{banner.action}</button>
+        </div>
+      {:else if finalizing}
         {@const job = postPassJob}
         {@const pct = job?.totalMs ? Math.min(100, Math.round((job.doneMs / job.totalMs) * 100)) : null}
         <div class="banner info" role="status">
@@ -930,7 +954,7 @@
   {/if}
 
   {#if !isLive}
-    <AudioBar {player} {waveform} {stereo} noAudio={loaded ? noAudio : null} fallbackMs={meeting?.duration_ms ?? 0} />
+    <AudioBar {player} {waveform} {stereo} noAudio={loaded ? (unfinished ? UNFINISHED_AUDIO : noAudio) : null} fallbackMs={meeting?.duration_ms ?? 0} />
   {/if}
 </section>
 
