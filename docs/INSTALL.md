@@ -1,11 +1,11 @@
 # Installing Diarist
 
-Version 0.1.0-beta.7 (a beta pre-release). For which GPU and which models, see "Choosing your package and
+Version 0.1.0-beta.8 (a beta pre-release). For which GPU and which models, see "Choosing your package and
 models" in the [README](../README.md#choosing-your-package-and-models).
 
 ## 1. Install
 
-1. Download `Diarist_0.1.0-beta.7_x64-setup.exe` from the
+1. Download `Diarist_0.1.0-beta.8_x64-setup.exe` from the
    [releases page](https://github.com/ebt55/diarist/releases).
 2. Run it. Windows SmartScreen warns because the installer is not code-signed
    yet: choose "More info", then "Run anyway". It installs for your user only,
@@ -118,6 +118,43 @@ access (the addresses and hashes are on the setup screen and in
 - **Diagnostics** (Ctrl+Shift+D): "Why isn't it working?" and Copy
   diagnostics.
 
+### Correcting a transcript
+
+You can correct a meeting as soon as its final transcript is there. Click a
+line, or go to it with the arrow keys. The selected line has these buttons:
+
+| To | Button | Key |
+|---|---|---|
+| change the words | **Edit** | **E** |
+| give the line to another speaker, also a new one | **Move** | **0**, or **1** to **9** for one from the speaker list |
+| cut the line in two | **Split** | **S** |
+| put the line together with the next one | **Join** | **Shift+J** |
+
+- In the edit box, **Enter** saves and **Esc** leaves the line as it was.
+- If only a part of the line is somebody else's, choose Split: it asks where
+  the second part begins and who said it.
+- **Ctrl+Z**, or the Undo button above the transcript, takes back the last
+  correction. It goes back one step, and only to what you did since you opened
+  the meeting.
+- **Restore original text** brings back what the speech model heard, at any
+  time later. Right-click the corrected line, or press Shift+F10 on it.
+- Search and exports use the corrected text.
+
+**Process again** (in the meeting's details) makes a new transcript from the
+stored audio, for example after you chose another speech model. It is offered
+when the live transcript was kept (Settings, "Keep the live transcript").
+Names, colours, merged speakers and corrections are looked for in the new
+transcript. The text you typed stays yours, also if the model hears something
+else there now. An imported file is imported again instead: that makes a new
+meeting, without your corrections.
+
+What Diarist cannot place for certain waits in **Review** (the button that
+says, for example, "3 to review", or the **V** key). Each entry shows what you
+did and what the new transcript has there, and plays that moment. You decide:
+keep yours, use the new text, choose the place, or discard it. The mark
+**check who this is** at a speaker means that Diarist is not sure who that is:
+click the mark if it is right as it is, or rename the speaker.
+
 ## 4. Low GPU memory and slow transcription
 
 - Settings, "Low-VRAM mode": imports use Nemotron 3.5 when it is installed
@@ -157,8 +194,29 @@ Settings, About, **Check for updates** reads
 `https://raw.githubusercontent.com/ebt55/diarist/main/updater/latest.json`
 (the newest release, beta pre-releases included), downloads the installer it
 names from GitHub and installs it after you confirm (updates are signed; the
-app checks the signature). Your data folder is not touched. You can also run
-a newer installer over the old one.
+app checks the signature). You can also run a newer installer over the old
+one. Your meetings, recordings and settings stay.
+
+Some versions change the database, and 0.1.0-beta.8 does. The first start then
+takes a moment longer. Before it changes anything, Diarist makes a copy of the
+database and leaves it in the data folder: `diarist.db.bak-5`, if you come
+from 0.1.0-beta.5, beta.6 or beta.7. If the database cannot be opened or
+changed, for example because the disk is full or another program is using the
+file, a message says why and Diarist closes. Your data stays as it was.
+
+**Going back to 0.1.0-beta.7.** It cannot open the changed database, and does
+not start with it. The copy brings back everything as it was before the update.
+What you recorded or corrected since is missing then.
+
+1. Quit Diarist (right-click its icon in the notification area, Quit).
+2. In the data folder, move these files to another folder, all that are there:
+   `diarist.db`, `diarist.db-wal` and `diarist.db-shm`. Do not leave one of
+   them behind: Diarist would mix it with the copy.
+3. Copy `diarist.db.bak-5` and name the copy `diarist.db`.
+4. Install 0.1.0-beta.7 from the
+   [releases page](https://github.com/ebt55/diarist/releases). If its installer
+   offers to remove the newer version first, leave "Delete the application
+   data" unticked.
 
 **Coming from meet-assist (now Diarist).** Diarist installs next to the
 version with the earlier name rather than over it. Its first start offers

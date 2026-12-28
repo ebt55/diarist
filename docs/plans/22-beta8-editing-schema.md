@@ -1,6 +1,6 @@
 # Plan 22: corrections that survive every rebuild (migration 0006)
 
-Status: owner decisions of 24 Dec 2026 included; design under review before the code that depends on it. Covers text editing (#18), joining lines (#15), undo, review of uncertain corrections, and names on Process again. The schema is `crates/core/src/store/sqlite/migrations/0006_corrections.sql`; that file is the source of truth, this page explains it.
+Status: built, ships in 0.1.0-beta.8; owner decisions of 24 Dec 2026 included. Covers text editing (#18), joining lines (#15), undo, review of uncertain corrections, and names on Process again. The schema is `crates/core/src/store/sqlite/migrations/0006_corrections.sql`; that file is the source of truth, this page explains it.
 
 ## 1. In plain words
 

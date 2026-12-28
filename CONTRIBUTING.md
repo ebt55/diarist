@@ -36,6 +36,11 @@ All of these must pass on every commit. Tests that need a GPU, the runtime,
 models or audio devices are skipped unless their environment variables are
 set (docs/DEV.md, "Gated tests").
 
+If you change how lines, speakers or Review look or react, also run
+`bun run test:screen` in `apps/desktop`: it tries corrections on the real page
+in your Edge or Chrome, with an invented backend (docs/DEV.md, "Desktop
+frontend").
+
 Run the app against a scratch data folder so you never touch your real
 transcripts:
 

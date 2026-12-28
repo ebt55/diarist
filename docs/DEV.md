@@ -32,7 +32,7 @@ cargo fmt --all -- --check
 Dev CLI (exit codes: 0 ok, 1 error, 2 usage error):
 
 ```sh
-cargo run -p diarist-cli -- version                     # prints "diarist-cli 0.1.0-beta.7"
+cargo run -p diarist-cli -- version                     # prints "diarist-cli 0.1.0-beta.8"
 cargo run -p diarist-cli -- doctor                      # data root, selections, GPU, free VRAM
 cargo run -p diarist-cli -- models scan                 # find GGUFs under models\ and runtimes under engine\
 cargo run -p diarist-cli -- models pull                 # required models, Diarist's own downloader, SHA-checked
@@ -165,7 +165,8 @@ versions that support the workspace `rust-version` (1.92) when they exist.
   `.cargo/config.toml` sets `TS_RS_EXPORT_DIR` and `TS_RS_LARGE_INT=number`
   (ids and timestamps are `i64` but stay below 2^53).
 - **Store conformance:** `crates/core/tests/store_conformance.rs` runs every
-  `Store` and `RunStore` case (runs, live utterances and live speakers, anchors, carry-over, track deletion)
+  `Store` and `RunStore` case (runs, live utterances and live
+  speakers, anchors, names and moved lines on a new run, track deletion)
   against `MemoryStore` and `SqliteStore` (in-memory); a new implementation
   adds one test that calls `run_all` with its own factory.
 - **FFI sidecar wire format** (not on the main path):
@@ -184,8 +185,15 @@ bun install
 bun run build     # vite build into apps/desktop/dist
 bun run check     # svelte-check (TypeScript + Svelte)
 bun run test      # bun test: plain TypeScript logic under tests/
+bun run test:screen [part of a name]   # corrections on the built page, see below
 bun run dev       # Vite dev server on http://127.0.0.1:1420 (no Tauri APIs in a plain browser)
 ```
+
+`test:screen` builds the page with an invented backend
+(`tests/screen/page/backend.ts`) and drives it in the Edge or Chrome of this
+PC, without a window and with a profile of its own (`tests/screen/checks.ts`,
+about half a minute). `DIARIST_BROWSER` names another browser. It is not part
+of `bun run test`.
 
 If `bun install` fails with `ConnectionRefused downloading package manifest`,
 re-run it; the registry connection is occasionally refused on this network.
@@ -445,10 +453,10 @@ diarist-cli record --seconds 60 --mic "CABLE Output" --loopback "Speakers (Hyper
   `restore_echo_dropped(run_id)` (the meeting's current run) builds a new
   run of the same kind from the run's words plus its `echo_dropped` as
   `me` (engine labels kept, each channel re-segmented with the run's
-  `engine_info.segmentation` and interleaved as the post-pass does), carries
-  names, colours and reassignments over and makes the old run's merges
-  again, collapses the channels' repeated-token loops again (the restored
-  words are raw), writes `engine_info.echo.restored: true` (`restored_from`,
+  `engine_info.segmentation` and interleaved as the post-pass does), takes
+  names, colours, merges and corrections along like every change of the run
+  shown (docs/02, "Who is who"), collapses the channels' repeated-token
+  loops again (the restored words are raw), writes `engine_info.echo.restored: true` (`restored_from`,
   `restored_words`, `restored_merged`: how many of them merged into a
   burst, which the details line names, `dropped: 0`) and an empty
   `echo_dropped`, and makes it
@@ -539,19 +547,22 @@ meetings a crash left behind:
   model for the meeting's language, as when it was recorded. When none is
   installed any more, the post-pass fails with the model to install, and
   Retry runs it.
-- `processing` (the post-pass was queued or running) with both WAVs: the
-  runs the interrupted post-pass wrote are deleted and it is queued again.
-  A copy of the live run (Restore, a punctuation rebuild) that was current
-  stays current, so the post-pass carries its names over; such copies are
-  never taken for the live run.
-- `processing` without WAVs: a finished `post_pass` run that is current is
-  kept (the live run is deleted unless `keep_live_runs`, the post-pass
-  recorded `engine_info.unplaced_names`, or the run is a promoted live run
-  whose loop collapse removed words, `promoted_live` with
-  `loops.words_removed` above 0, since those words exist only in the live
-  run); otherwise the live
-  run becomes current with `engine_info.recovery` explaining why, and the
-  meeting is done.
+- `processing` (the post-pass was queued or running, or could not store its
+  result) with both WAVs: a transcription that has its words is shown and
+  kept, and only the audio work is queued; the engine is not asked again.
+  One that was cut short before its words is deleted and the post-pass is
+  queued again. A copy of the live run (Restore, a punctuation rebuild) that
+  was current stays current until then; such copies are never taken for the
+  live run.
+- `processing` without WAVs: a `post_pass` run that has its words is shown
+  and kept. The live run is deleted unless `keep_live_runs` is on, it is
+  still needed (`RunStore::needed_as_evidence`: a name or a guess that only
+  it can show; for runs of versions before 0.1.0-beta.8 also
+  `engine_info.unplaced_names`), the new run still waits to be shown, or the
+  run is a promoted live run whose loop collapse removed words (`promoted_live` with `loops.words_removed` above 0,
+  since those words exist only in the live run). Without such a `post_pass`
+  run the live run becomes current with `engine_info.recovery` explaining
+  why. The meeting is done.
 
 Before the first import can be queued, every launch also marks imports
 left in `processing` as failed and deletes the runs an interrupted
@@ -578,10 +589,15 @@ at a time, with `live::recover_stopped`:
   another recording runs, the post-pass waits in the paused queue;
 - at the next launch, like after a crash.
 
-Only a recorder that is gone leaves a `StopFailed`, and a try takes it, so
-no try can reach a meeting that is being recorded, nor one that another try
-has. Meanwhile the data folder cannot be moved. With the window hidden a
-Windows notification says that Stop failed, and later how it went.
+A post-pass that could not even write that it ended leaves its meeting the
+same way, and so does a recovery at launch that failed; both are kept and
+finished like a failed Stop.
+
+Only a recorder that is gone, a post-pass that is over or a recovery that
+failed leaves a `StopFailed`, and a try takes it, so no try can reach a
+meeting that is being recorded, nor one that another try has. Meanwhile the
+data folder cannot be moved. With the window hidden a Windows notification
+says that Stop failed, and later how it went.
 
 To try it with a scratch data root (`DIARIST_DATA_DIR`), hold the lock
 during a recording with `sqlite3 "<data folder>\diarist.db"` and `BEGIN

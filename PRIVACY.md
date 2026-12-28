@@ -23,6 +23,9 @@ minidump) on the clipboard with your user folder shown as `~`, for you to
 paste into an issue if you choose. The newest five reports of each kind are
 kept, and they are deleted with the data folder.
 
+When its window is hidden, Diarist can show a Windows notification. It can
+name the meeting, but never shows what was said.
+
 ## When the app uses the network
 
 Only when you ask it to, and only to fetch files or version lists:
@@ -51,10 +54,13 @@ Before you share a JSON export, know that it holds more than the text:
   have none.
 - `raw_text`: for each word the punctuation model changed, the speech
   model's own words before punctuation.
+- `original_text` and `original_words`: what the speech model heard in a line
+  before you corrected it. A name or a word that you corrected away is still
+  in the JSON file.
 
 The meeting's title, date and language, the speakers' names and every
-word's times are in it too. The other formats hold no file path and no raw
-words.
+word's times are in it too. The other formats hold no file path, no raw words
+and nothing you corrected away.
 
 ## Recording other people
 
@@ -66,6 +72,13 @@ your responsibility.
 ## Deleting your data
 
 - Delete a meeting in the app (Ctrl+Delete): its transcript and audio go.
+- Correcting a line does not delete what the speech model heard there: it
+  stays in the database, so that **Restore original text** can bring it back.
+  It goes when you delete the meeting.
+- An update can leave a copy of the database from before the update in the data
+  folder, `diarist.db.bak-<number>`, so that you can go back. A meeting you
+  delete later is still in that copy. When you no longer need the copy, delete
+  the file.
 - Recordings are kept until you delete them, by default. If you set a day
   limit (Settings, "Keep audio for"), older recordings are deleted unless
   pinned, and only after Diarist has warned you; transcripts stay until you
