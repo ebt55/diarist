@@ -17,7 +17,7 @@ models" in the [README](../README.md#choosing-your-package-and-models).
    ransomware protection rule, Windows Security can block `diarist.exe`
    ([how to allow it](KNOWN-ISSUES.md#windows-and-the-installer)).
 
-The installer is about 7 MB. The speech engine and the models are not in
+The installer is about 9 MB. The speech engine and the models are not in
 it; the app downloads them on first use.
 
 ## 2. First start: engine and models

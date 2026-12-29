@@ -185,7 +185,7 @@ What the output means:
 | `CUDA Version: 13.0` or `CUDA UMD Version: 13.3` | The highest CUDA version the driver supports (newer drivers print the second form). 13.0 or higher confirms the CUDA package. |
 | `nvidia-smi: not found` | No NVIDIA driver. Use the adapter table. |
 | Adapter table | Any AMD or Intel adapter, or an NVIDIA one without a working driver, means Vulkan. Only "Microsoft Basic Display Adapter" or nothing means no usable GPU: CPU. `AdapterRAM` is a 32-bit field and stops at 4 GB (4293918720), so read VRAM from the `VRAM_GB` table (or nvidia-smi) instead. |
-| `FreeGB` | The drive of the data folder needs about 2 GB free, plus about 90 MB per recorded hour. The setup itself also puts about 7 MB into `%TEMP%`. |
+| `FreeGB` | The drive of the data folder needs about 2 GB free, plus about 90 MB per recorded hour. The setup itself also puts about 9 MB into `%TEMP%`. |
 | `Smart App Control: on` | Windows may block the unsigned installer and the unsigned NVIDIA runtime. Tell the user before going on; do not change the setting. `off`, `evaluation` and `not present` are fine. |
 | `curl.exe present: False` | Windows older than 1803; see the first row. |
 | `Program folder` | `%LOCALAPPDATA%\Diarist` unless the user picked another folder in the installer; an update installs into the same folder. |
@@ -237,7 +237,7 @@ up runs everything.
 
 Now tell the user the plan and wait for a yes. For example:
 
-> I'll install Diarist 0.1.0-beta.8 (7 MB, per user, no administrator
+> I'll install Diarist 0.1.0-beta.8 (9 MB, per user, no administrator
 > rights) into `%LOCALAPPDATA%\Diarist`, then download the CUDA runtime
 > (102 MB, from NVIDIA's GitHub releases) and two models from Hugging Face,
 > Nemotron 3 Diarization (107 MB) and Nemotron Speech Streaming EN 0.6B
