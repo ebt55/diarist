@@ -107,6 +107,8 @@ export class Player {
     try {
       await el.play();
     } catch (e) {
+      // Paused again before it had begun: no failure, and it would switch the player off.
+      if (e instanceof DOMException && e.name === "AbortError") return;
       this.error = `Playback failed (${e instanceof Error ? e.message : String(e)}); press Play again`;
     }
   }

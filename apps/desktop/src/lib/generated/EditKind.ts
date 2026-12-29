@@ -3,4 +3,4 @@
 /**
  * Kind of a time-ranged user edit (`edits.kind`).
  */
-export type EditKind = "reassign";
+export type EditKind = "reassign" | "text" | "split" | "join";

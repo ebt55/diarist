@@ -122,6 +122,8 @@
         if (it?.kind === "swatches") swatch = (swatch + action.step + it.colors.length) % it.colors.length;
         break;
       case "activate":
+        // The Enter that opened the menu may still be down.
+        if (e.repeat) break;
         if (it?.kind === "swatches") {
           const c = it.colors[swatch];
           if (c) pickSwatch(it, c);

@@ -5,11 +5,14 @@
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { open } from "@tauri-apps/plugin-dialog";
   import { api, errorText } from "./lib/api";
+  import { drafts } from "./lib/drafts.svelte";
+  import { isReloadKey } from "./lib/editKeys";
   import { plural } from "./lib/format";
   import { live } from "./lib/live.svelte";
   import { AUDIO_EXTENSIONS, app, isTyping, startupFlags } from "./lib/state.svelte";
   import LegacyMove from "./components/LegacyMove.svelte";
   import Library from "./components/Library.svelte";
+  import MoveCover from "./components/MoveCover.svelte";
   import MeetingView from "./components/MeetingView.svelte";
   import Overlays from "./components/Overlays.svelte";
   import ReadinessPanel from "./components/ReadinessPanel.svelte";
@@ -40,7 +43,7 @@
         else if (p.type === "leave") app.dragging = false;
         else if (p.type === "drop") {
           app.dragging = false;
-          if (p.paths.length > 0) void app.importPaths(p.paths);
+          if (p.paths.length > 0 && !app.moving) void app.importPaths(p.paths);
         }
       })
       .then((u) => (unlistenDrop = u))
@@ -143,8 +146,35 @@
     });
   }
 
+  // A reload of the page loses the text typed into a line: neither the keys
+  // for it get through, whatever has the focus, nor the browser's own menu.
+  function onkeydowncapture(e: KeyboardEvent) {
+    if (isReloadKey(e)) e.preventDefault();
+    // An Enter that is still down does not press what it has just opened or moved the focus to.
+    if (e.key === "Enter" && e.repeat && (e.target as Element).closest?.("button, dialog")) e.preventDefault();
+  }
+
+  function oncontextmenu(e: MouseEvent) {
+    const isField = isTyping(e) && !(e.target instanceof HTMLSelectElement);
+    if (!isField && !isOnSelection(e)) e.preventDefault();
+  }
+
+  /** Where the browser's menu copies the selected text. */
+  function isOnSelection({ clientX: x, clientY: y }: MouseEvent): boolean {
+    const selection = getSelection();
+    if (!selection || selection.isCollapsed) return false;
+    const rects = [...selection.getRangeAt(0).getClientRects()];
+    return rects.some((r) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom);
+  }
+
+  /** What reloads it all the same asks first. */
+  function onbeforeunload(e: BeforeUnloadEvent) {
+    if (drafts.unsaved.size > 0) e.preventDefault();
+  }
+
   function onkeydown(e: KeyboardEvent) {
     if (app.confirmRequest || live.sheetOpen || app.startup?.legacy_root) return;
+    if (isReloadKey(e)) return refreshView();
     const k = e.key;
     const ctrl = e.ctrlKey || e.metaKey;
     if (ctrl && !e.altKey) {
@@ -161,15 +191,9 @@
         void tick().then(() =>
           (document.getElementById("meeting-list") ?? document.getElementById("search-results"))?.focus(),
         );
-      } else if (lower === "r") refreshView();
-      else if (lower === "p" || lower === "u" || lower === "s" || lower === "g") {
+      } else if (lower === "p" || lower === "u" || lower === "s" || lower === "g") {
         // Keep WebView2's print, view-source, save and find bars out of the app.
       } else return;
-      e.preventDefault();
-      return;
-    }
-    if (k === "F5") {
-      refreshView();
       e.preventDefault();
       return;
     }
@@ -190,15 +214,14 @@
   }
 
   function refreshView() {
+    window.dispatchEvent(new Event("app:refresh"));
     if (app.route === "library") {
       void app.refreshMeetings().then(() => app.toast("info", "Library refreshed"));
-    } else {
-      window.dispatchEvent(new Event("app:refresh"));
     }
   }
 </script>
 
-<svelte:window {onkeydown} />
+<svelte:window {onkeydowncapture} {onkeydown} {oncontextmenu} {onbeforeunload} />
 
 <div class="shell">
   <Library onimport={importDialog} />
@@ -251,6 +274,7 @@
 <RecordSheet />
 <ImportSheet />
 <LegacyMove />
+{#if app.moving}<MoveCover />{/if}
 
 <style>
   .shell {

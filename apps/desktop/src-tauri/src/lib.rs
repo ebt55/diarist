@@ -33,6 +33,7 @@
 //! a notice, and WebView errors are forwarded to the app log.
 
 mod asset;
+mod closing;
 mod commands;
 mod crash;
 mod demo;
@@ -116,8 +117,13 @@ fn open_store(
     if legacy.is_some() {
         return Ok(Arc::new(MemoryStore::new()));
     }
-    let store = SqliteStore::open(paths.db())
-        .map_err(|e| format!("cannot open {}: {e}", paths.db().display()))?
+    let db = paths.db();
+    let store = SqliteStore::open(&db)
+        .and_then(SqliteStore::writable)
+        .map_err(|e| {
+            log::error!("cannot open {}: {e}", db.display());
+            SqliteStore::why_not_opened(&db, &e)
+        })?
         .with_audio_root(paths.audio());
     if let Some(backup) = store.migration_backup() {
         log::info!(
@@ -148,8 +154,13 @@ fn fatal(message: &str) -> ! {
         extern "system" {
             fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, kind: u32) -> i32;
         }
+        // Diarist has no window yet that could bring it to the front.
+        const MB_ICONERROR: u32 = 0x10;
+        const MB_SETFOREGROUND: u32 = 0x1_0000;
+        const MB_TOPMOST: u32 = 0x4_0000;
+        let kind = MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST;
         unsafe {
-            MessageBoxW(0, text.as_ptr(), title.as_ptr(), 0x10);
+            MessageBoxW(0, text.as_ptr(), title.as_ptr(), kind);
         }
     }
     std::process::exit(1);
@@ -160,7 +171,7 @@ pub fn run() {
     let autostart = std::env::args().any(|a| a == AUTOSTART_ARG);
     let paths = resolve_paths(demo).unwrap_or_else(|e| fatal(&e));
     if let Err(e) = std::fs::create_dir_all(paths.logs()) {
-        fatal(&format!("cannot create {}: {e}", paths.logs().display()));
+        fatal(&SqliteStore::why_not_reached(&paths.root, &e));
     }
     // First, so anything after this that crashes leaves a report.
     let crash_launch = crash::install(&paths);
@@ -197,6 +208,8 @@ pub fn run() {
         .manage(Legacy(legacy.clone()))
         .manage(commands::LastDownloadError::default())
         .manage(commands::PunctJobs::default())
+        .manage(closing::Closing::default())
+        .manage(commands::Moving::default())
         .manage(live::LiveHandle(Arc::new(live::LiveState::new())))
         .manage(crash::CrashNotice(Mutex::new(crash_launch.notice.clone())))
         .plugin(
@@ -235,7 +248,7 @@ pub fn run() {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
                     if event.state() == ShortcutState::Pressed {
-                        live::toggle(app, diarist_core::live::ToggleVia::Shortcut);
+                        commands::toggle_recording(app, diarist_core::live::ToggleVia::Shortcut);
                     }
                 })
                 .build(),
@@ -243,8 +256,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::list_meetings,
             commands::get_meeting,
-            commands::get_segments,
-            commands::get_words,
+            commands::transcript_page,
+            commands::transcript_words,
             commands::search,
             commands::import_file,
             commands::cancel_job,
@@ -254,8 +267,13 @@ pub fn run() {
             commands::merge_speakers,
             commands::unmerge_speaker,
             commands::mark_reviewed,
-            commands::reassign_segment,
-            commands::split_segment,
+            commands::correct,
+            commands::review,
+            commands::all_speakers,
+            commands::give_person,
+            commands::dismiss_person,
+            commands::pending_run,
+            commands::show_pending_run,
             commands::set_meeting_title,
             commands::set_audio_keep,
             commands::delete_meeting,
@@ -285,6 +303,8 @@ pub fn run() {
             commands::data_root_info,
             commands::move_data_root,
             commands::restart_app,
+            closing::set_unsaved_text,
+            closing::answer_closing,
             commands::migrate_legacy_data,
             commands::start_fresh,
             commands::retention_preview,
@@ -329,7 +349,8 @@ pub fn run() {
             commands::recommended_downloads_notice,
         ])
         .setup(move |app| {
-            let store = open_store(&paths, demo, legacy.as_ref())?;
+            let store =
+                open_store(&paths, demo, legacy.as_ref()).unwrap_or_else(|why| fatal(&why));
             // Playback reads stored audio through the asset protocol; the
             // scope starts at the data root (imports add their file on demand).
             app.asset_protocol_scope()
@@ -444,6 +465,13 @@ pub fn run() {
                     api.prevent_close();
                     let _ = window.hide();
                     log::info!("window hidden to the tray while recording");
+                } else if commands::is_moving(window.app_handle()) {
+                    // The window says what is going on. Quit in the tray asks.
+                    api.prevent_close();
+                    tray::show_main(window.app_handle());
+                } else if closing::has_unsaved_text(window.app_handle()) {
+                    api.prevent_close();
+                    closing::quit(window.app_handle());
                 }
             }
             // Icons for a new scale (another monitor, a changed setting) or

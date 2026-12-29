@@ -35,7 +35,11 @@ toolkit is needed; the GPU driver is the only prerequisite.
   stop, the recording is processed again for the final transcript, with
   punctuation.
 - **Speakers**: rename "Speaker 2" to "Alice" once and the name sticks, merge
-  labels, recolour, fix a line that went to the wrong person.
+  labels, recolour.
+- **Correct** what came out wrong: change the words of a line, give it to
+  another speaker, split it, or join it with the next one. Your corrections and
+  names stay when a recording is processed again
+  ([how](docs/INSTALL.md#correcting-a-transcript)).
 - **Search** every transcript at once. Search is accent-insensitive. Words
   inside Chinese and Japanese text are not found yet (a known issue).
 - **Export** Markdown, plain text, JSON, SRT or VTT.
@@ -44,7 +48,7 @@ toolkit is needed; the GPU driver is the only prerequisite.
 
 ## Quick start
 
-1. Download `Diarist_0.1.0-beta.7_x64-setup.exe` from the
+1. Download `Diarist_0.1.0-beta.8_x64-setup.exe` from the
    [releases page](https://github.com/ebt55/diarist/releases) and run
    it. It installs for your user only (no administrator rights) into
    `%LOCALAPPDATA%\Diarist`.
@@ -98,7 +102,7 @@ The setup screen detects your GPU and preselects the package; you can change it.
 | Your GPU | Package | Status |
 |---|---|---|
 | NVIDIA with a driver new enough for CUDA 13 (R580 or newer is the estimate; 610.88 *measured* working) | CUDA | *Measured* on an RTX 3080 10 GB; kernels for Turing, Ampere, Ada and Blackwell |
-| AMD or Intel, or an older NVIDIA driver | Vulkan (19 MB) | *Measured* on an RTX 3080 only (AMD and Intel untested): 25 to 28 times real time for files. Live text works with microphone and system audio together only after 0.1.0-beta.7 ([known issue](docs/KNOWN-ISSUES.md)) |
+| AMD or Intel, or an older NVIDIA driver | Vulkan (19 MB) | *Measured* on an RTX 3080 only (AMD and Intel untested): 25 to 28 times real time for files. Live text works with microphone and system audio together since 0.1.0-beta.8 ([known issue](docs/KNOWN-ISSUES.md)) |
 | No usable GPU | CPU (6 MB) | *Measured* 5 times real time on a 12-core Ryzen 9 5900X (an hour in about 12 minutes); live not recommended |
 
 ### How much GPU memory
@@ -172,7 +176,7 @@ that were missed, not words that came out wrong.
   existing label; split very long multi-meeting recordings.
 - Speaker labels in the live view are provisional; the processing after Stop
   produces the stored transcript, and names you gave during the meeting carry
-  over.
+  over. You can correct the text once the final transcript is there.
 - Heavy overlap, far-field microphones and noisy rooms degrade the result.
 
 ### Other requirements
@@ -212,7 +216,7 @@ deleted with the data folder. See [PRIVACY.md](PRIVACY.md).
 
 ## Status
 
-Version 0.1.0-beta.7, the seventh beta pre-release: file
+Version 0.1.0-beta.8, the eighth beta pre-release: file
 import and live recording work
 end to end on the development machine (Windows 11, RTX 3080). The Vulkan and
 CPU runtime packages were tested on that machine's NVIDIA card and CPU only,

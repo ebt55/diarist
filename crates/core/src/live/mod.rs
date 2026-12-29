@@ -4,11 +4,13 @@
 //! the runtime's doctor report: [`crate::gpu`]) and free disk, creates the meeting (status
 //! `recording`) and its `live` run (made current, so the UI shows its
 //! speakers), starts per channel a capture ([`crate::audio::capture`]), a
-//! pipeline thread ([`crate::audio::pipeline`]: WAV, clock anchors, frames)
+//! pipeline thread ([`crate::audio::pipeline`]: WAV, live clock, frames)
 //! and an engine feed with its live session ([`crate::audio::feed`]; mic:
 //! no diarization unless `diarize_mic`, speaker `me`; loopback: diarized),
 //! pauses the [`JobQueue`], keeps the system awake and listens for suspend
-//! and resume. One event thread appends every utterance revision to
+//! and resume. Only the event thread asks the store while a recording runs:
+//! whoever takes the packets must not wait for a database that another program
+//! has. It stores the clock anchors and appends every utterance revision to
 //! `live_utterances` (word times mapped to meeting time through the live
 //! clock anchors), gives each provisional label a speaker row
 //! ([`RunStore::live_speaker`], so it can be renamed before Stop), and
@@ -63,9 +65,9 @@
 //! imports queued meanwhile, unless `post_pass_mode = on_issues` and nothing
 //! went wrong, in which case only the audio work runs and the live run
 //! stays. [`recover`] finishes meetings a crash left in `recording` or
-//! `processing`; [`recover_stopped`] does so for one whose Stop failed, while
-//! the program goes on ([`FailedStops`]); [`rerun_post_pass`] queues a failed
-//! or cancelled post-pass again.
+//! `processing`; [`recover_stopped`] does so for one that nobody works on any
+//! more, while the program goes on ([`FailedStops`]); [`rerun_post_pass`] queues
+//! a failed or cancelled post-pass again.
 
 pub mod echo_gate;
 pub mod postpass;
@@ -80,7 +82,8 @@ pub mod views;
 pub use postpass::{run_post_pass, PostPassJob, PostPassReport};
 pub use power::{KeepAwake, PowerEvent, PowerNotifications};
 pub use recover::{
-    needs_recovery, recover, recover_with, RecoveredMeeting, RecoveryAction, PROMOTED_NOTE,
+    finish_waiting, needs_recovery, recover, recover_with, RecoveredMeeting, Recovery,
+    RecoveryAction, PROMOTED_NOTE,
 };
 pub use rerun::{
     rerun_check, rerun_post_pass, RerunAudio, RerunCheck, AUDIO_GONE, LEFTOVERS, NO_LIVE_RUN,
@@ -89,7 +92,7 @@ pub use rerun::{
 pub(crate) use restore::{check_idle, segment_options};
 pub use restore::{remove_restored_echo, restore_echo_dropped, EchoRestore};
 pub use snapshot::{snapshot, snapshot_except};
-pub use unfinished::{recover_stopped, Attempt, FailedStops, StopFailed};
+pub use unfinished::{left_unfinished, recover_stopped, Attempt, FailedStops, StopFailed};
 pub use views::{
     LiveLevels, LivePhase, LiveStateView, LiveStatusView, PostPassView, ServeView, StartRequest,
     StopSummary, TextFinal, ToggleAction, ToggleVia, Toggled, UnfinishedView, WarningNote,
@@ -97,6 +100,7 @@ pub use views::{
 };
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -125,14 +129,14 @@ use crate::audio::stall::Stall;
 use crate::engine::{Engine, EngineEvent, EngineWord, LiveEngine, LiveOpts};
 use crate::error::{CoreError, Result};
 use crate::models::free_disk_bytes;
-use crate::pipeline::JobQueue;
+use crate::pipeline::{insist, JobQueue};
 use crate::punct::PunctSource;
 use crate::settings;
-use crate::store::{NewAudioTrack, NewMeeting, RunStore, StoreResult};
+use crate::store::{Expect, NewAudioTrack, NewMeeting, Operation, RunStore, StoreResult};
 use crate::transcript::{SegmentOptions, ME_LABEL, UNKNOWN_LABEL};
 use crate::types::{
     AudioFormat, Channel, ClockAnchor, JobId, Meeting, MeetingId, MeetingStatus, RunId, RunKind,
-    RunStatus, Source, SpeakerId, TrackChannel, TranscriptRun,
+    Source, SpeakerId, TrackChannel, TranscriptRun,
 };
 use crate::views::JobEvent;
 use echo_gate::{HiddenWords, LiveEcho, Update};
@@ -317,6 +321,7 @@ pub enum LiveWarning {
     LoopbackSilent { seconds: u32 },
     /// The loopback carries audio, but for 10 s its peaks stayed under
     /// -50 dBFS before the AGC: the output's Windows volume is very low.
+    /// Told once for an output.
     /// UI: "System audio from <device> is very quiet; raise its Windows
     /// volume or pick another output".
     LoopbackQuiet {
@@ -555,7 +560,7 @@ pub struct Recorder {
     rigs: Vec<Rig>,
     sources: Sources,
     events_tx: Sender<Ev>,
-    event_thread: Option<JoinHandle<Option<LiveEcho>>>,
+    event_thread: Option<JoinHandle<EventsEnd>>,
     shared: Arc<Mutex<Shared>>,
     echo: Option<EchoRig>,
     clocks: HashMap<Channel, Arc<Mutex<ClockMap>>>,
@@ -593,8 +598,9 @@ pub fn agc_setting(s: &crate::views::Settings, channel: Channel) -> bool {
 
 /// Watches the loopback's raw peaks for [`LiveWarning::LoopbackQuiet`]:
 /// fires once when, for [`LOOPBACK_QUIET_WINDOW`] of channel time with
-/// audio present, no raw peak reached [`LOOPBACK_QUIET_DBFS`]; re-arms once
-/// a peak does.
+/// audio present, no raw peak reached [`LOOPBACK_QUIET_DBFS`]. Again only
+/// after [`QuietDetector::reset`]: a call with room noise in its pauses would
+/// be told of each of them.
 #[derive(Debug, Default, Clone)]
 pub struct QuietDetector {
     /// Channel time (ms) of the first quiet-but-active frame of the window.
@@ -611,7 +617,10 @@ impl QuietDetector {
     /// the warning should be shown now.
     pub fn feed(&mut self, at_ms: i64, raw_peak_dbfs: f32) -> Option<f32> {
         if raw_peak_dbfs >= LOOPBACK_QUIET_DBFS {
-            *self = Self::default();
+            *self = Self {
+                fired: self.fired,
+                ..Self::default()
+            };
             return None;
         }
         if raw_peak_dbfs <= QUIET_FLOOR_DBFS {
@@ -706,8 +715,11 @@ impl Recorder {
         });
         let run = match store
             .create_run(meeting.id, RunKind::Live, info)
-            .and_then(|r| store.set_current_run(meeting.id, r.id).map(|_| r))
-        {
+            .and_then(|r| {
+                store.set_run_origin(r.id, Operation::Record, None)?;
+                store.set_current_run(meeting.id, r.id)?;
+                Ok(r)
+            }) {
             Ok(r) => r,
             Err(e) => {
                 let _ = store.delete_meeting(meeting.id);
@@ -773,6 +785,8 @@ impl Recorder {
             cmds: Vec::new(),
             utt_base: HashMap::new(),
             max_utt: HashMap::new(),
+            anchors_stored: HashMap::new(),
+            anchors_due: ANCHOR_BATCH,
             speakers: HashMap::new(),
             feeds: Feeds::default(),
             refused: HashSet::new(),
@@ -809,7 +823,8 @@ impl Recorder {
                         origin_qpc,
                         wav_path: folder.join(format!("{ch}.wav")),
                         feed: Some(feed_tx),
-                        store: Some(Arc::clone(&store)),
+                        // `EventLoop::store_anchors` stores them.
+                        store: None,
                         meeting: meeting.id,
                         clock: Arc::clone(&clocks[&ch]),
                         agc: agc_for(ch),
@@ -1153,15 +1168,16 @@ impl Recorder {
             }
         }
         let _ = self.events_tx.send(Ev::Stop);
-        let live_echo = match self.event_thread.take().map(JoinHandle::join) {
-            Some(Ok(echo)) => echo,
+        let (live_echo, anchors_stored) = match self.event_thread.take().map(JoinHandle::join) {
+            Some(Ok(end)) => end,
             Some(Err(_)) => {
-                // Words that came after the panic were not stored.
+                // Words that came after the panic were not stored, nor was
+                // the clock.
                 log::error!("live events meeting {}: thread panicked", self.meeting.id);
                 unfinished += 1;
-                None
+                Default::default()
             }
-            None => None,
+            None => Default::default(),
         };
         self.stopped = true;
         let mut issues = self
@@ -1179,6 +1195,12 @@ impl Recorder {
         let ended_at = self.meeting.started_at + duration_ms;
         store.finish_meeting(self.meeting.id, ended_at, duration_ms)?;
         store.set_meeting_status(self.meeting.id, MeetingStatus::Processing)?;
+        // Now that it takes writes: the clock anchors it refused the event
+        // thread. Without them the times of the last words are less exact.
+        let missing = anchors_after(self.meeting.id, &self.clocks, &anchors_stored);
+        if let Err(e) = store.add_clock_anchors(&missing) {
+            log::warn!("live meeting {}: clock anchors: {e}", self.meeting.id);
+        }
         let (echo, echo_dropped) = match (&self.echo, live_echo) {
             (Some(rig), Some(mut le)) => {
                 let gate = le.finish(rig.dropped.load(std::sync::atomic::Ordering::Relaxed));
@@ -1208,8 +1230,8 @@ impl Recorder {
                 (None, 0)
             }
         };
-        store.finish_run(self.run.id, RunStatus::Done)?;
-        store.set_current_run(self.meeting.id, self.run.id)?;
+        // It is on screen already, so nothing can keep it from being shown.
+        store.complete_run(self.meeting.id, self.run.id, Expect::Anything)?;
         register_wavs(
             &*store,
             self.meeting.id,
@@ -1317,36 +1339,62 @@ pub(crate) fn submit_post_pass(ctx: &LiveContext, job: PostPassJob, front: bool)
     let on_event = ctx.on_job_event.clone();
     let job_id = job.job_id.clone();
     let transcribe = job.transcribe;
-    // Run again from the stored audio, a job that does not finish leaves the
-    // transcript the meeting had, which is complete (plan 16 section 12.5 J).
-    let failed = if job.from_flac {
-        MeetingStatus::Done
-    } else {
-        MeetingStatus::Failed
-    };
     let run = move |token: &crate::pipeline::CancelToken| {
+        let end_as = |status: MeetingStatus| {
+            if let Err(e) = insist(|| store.set_meeting_status(job.meeting, status)) {
+                // [`left_unfinished`] sees it, or the next start.
+                log::error!("meeting {}: cannot be marked {status}: {e}", job.meeting);
+            }
+        };
         let emit = |e: JobEvent| {
             if let Some(f) = &on_event {
                 f(e);
             }
         };
-        let result = run_post_pass(&*store, &*engine, &job, token, &emit);
+        // Run again, a job that does not finish leaves the transcript the
+        // meeting had, which is complete (plan 16 section 12.5 J).
+        let has_final = || {
+            job.from_flac || postpass::finished_run(&*store, job.meeting).is_ok_and(|r| r.is_some())
+        };
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            run_post_pass(&*store, &*engine, &job, token, &emit)
+        }));
+        let Ok(result) = ended else {
+            // What is left once there is a transcript is for
+            // [`recover_stopped`] to see: the meeting stays `processing`.
+            // Without one every start would transcribe it again, for the same end.
+            if !has_final() {
+                end_as(MeetingStatus::Failed);
+            }
+            let why = "making the final transcript ended unexpectedly (the log says more)";
+            emit(JobEvent::Error {
+                job_id: job.job_id.clone(),
+                meeting_id: Some(job.meeting),
+                message: why.into(),
+            });
+            let _ = tx.send(Err(why.into()));
+            return;
+        };
         match &result {
-            Ok(_) => emit(JobEvent::Done {
+            Ok(report) => emit(JobEvent::Done {
                 job_id: job.job_id.clone(),
                 meeting_id: job.meeting,
+                note: report.note.clone(),
             }),
             Err(CoreError::Cancelled) => {
                 // The live transcript stays; the WAVs stay for a later run
                 // (decoded from the FLAC, they went with the job).
-                let _ = store.set_meeting_status(job.meeting, MeetingStatus::Done);
+                end_as(MeetingStatus::Done);
                 emit(JobEvent::Cancelled {
                     job_id: job.job_id.clone(),
                     meeting_id: Some(job.meeting),
                 });
             }
             Err(e) => {
-                let _ = store.set_meeting_status(job.meeting, failed);
+                end_as(match has_final() {
+                    true => MeetingStatus::Done,
+                    false => MeetingStatus::Failed,
+                });
                 emit(JobEvent::Error {
                     job_id: job.job_id.clone(),
                     meeting_id: Some(job.meeting),
@@ -1370,6 +1418,10 @@ pub(crate) fn submit_post_pass(ctx: &LiveContext, job: PostPassJob, front: bool)
 
 // ---- the event thread ------------------------------------------------------------------
 
+/// What the event thread leaves at Stop: the live echo gate, and how many clock
+/// anchors of each channel the store has.
+type EventsEnd = (Option<LiveEcho>, HashMap<Channel, usize>);
+
 struct EventLoop {
     store: Arc<dyn RunStore>,
     sink: Arc<dyn LiveSink>,
@@ -1382,6 +1434,10 @@ struct EventLoop {
     /// Added to a session's `utt` so a reopened session continues numbering.
     utt_base: HashMap<Channel, u32>,
     max_utt: HashMap<Channel, u32>,
+    /// How many clock anchors of each channel the store has.
+    anchors_stored: HashMap<Channel, usize>,
+    /// They are stored once there are so many, of both channels.
+    anchors_due: usize,
     speakers: HashMap<(Channel, String), SpeakerId>,
     feeds: Feeds,
     /// Channels whose last words the store refused or was not asked to take.
@@ -1505,9 +1561,35 @@ const ACTIVE_DBFS: f32 = -50.0;
 /// (`busy_timeout`); with one per word the thread would fall behind by half a
 /// minute a second, and Stop waits for it.
 const STORE_REST: Duration = Duration::from_secs(5);
+/// Clock anchors stored at once: each channel has one a second.
+const ANCHOR_BATCH: usize = 20;
+/// Anchors more before a refused batch is tried again.
+const ANCHOR_RETRY: usize = 60;
+
+/// The anchors of the live clocks from the last of those `stored` on: that one
+/// may have been moved since.
+fn anchors_after(
+    meeting: MeetingId,
+    clocks: &HashMap<Channel, Arc<Mutex<ClockMap>>>,
+    stored: &HashMap<Channel, usize>,
+) -> Vec<ClockAnchor> {
+    let mut anchors = Vec::new();
+    for (&channel, clock) in clocks {
+        let from = stored.get(&channel).map_or(0, |n| n.saturating_sub(1));
+        let clock = clock.lock().unwrap_or_else(|e| e.into_inner());
+        let new = clock.points()[from..].iter();
+        anchors.extend(new.map(|&(sample_index, qpc_100ns)| ClockAnchor {
+            meeting_id: meeting,
+            channel,
+            sample_index,
+            qpc_100ns,
+        }));
+    }
+    anchors
+}
 
 impl EventLoop {
-    fn run(mut self, rx: Receiver<Ev>) -> Option<LiveEcho> {
+    fn run(mut self, rx: Receiver<Ev>) -> EventsEnd {
         let _awake = KeepAwake::new();
         while let Ok(ev) = rx.recv() {
             match ev {
@@ -1520,6 +1602,7 @@ impl EventLoop {
                     for (_, c) in &self.cmds {
                         let _ = c.send(PipelineCommand::Flush);
                     }
+                    self.store_anchors(true);
                 }
                 Ev::Power(PowerEvent::Resume) => {
                     for (_, s) in self
@@ -1543,7 +1626,34 @@ impl EventLoop {
                 _ => {}
             }
         }
-        self.echo.take()
+        // The pipelines have ended: the last ones, too.
+        self.store_anchors(true);
+        (self.echo.take(), self.anchors_stored)
+    }
+
+    /// Stores the clock anchors the store does not have, once there are enough
+    /// or `now`.
+    fn store_anchors(&mut self, now: bool) {
+        let count = |c: &Mutex<ClockMap>| c.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let counts: HashMap<Channel, usize> =
+            self.clocks.iter().map(|(&ch, c)| (ch, count(c))).collect();
+        let total: usize = counts.values().sum();
+        if total == 0 || (total < self.anchors_due && !now) {
+            return;
+        }
+        let new = anchors_after(self.meeting, &self.clocks, &self.anchors_stored);
+        match self.store.add_clock_anchors(&new) {
+            Ok(()) => {
+                self.anchors_stored = counts;
+                self.anchors_due = total + ANCHOR_BATCH;
+            }
+            Err(e) => {
+                // They come with the next ones, the last at Stop
+                // ([`Recorder::finish`]), and there is nothing the user could do.
+                self.anchors_due = total + ANCHOR_RETRY;
+                log::warn!("live meeting {}: clock anchors: {e}", self.meeting);
+            }
+        }
     }
 
     /// Echo handling turned off: every mic utterance shown gated is sent
@@ -1777,7 +1887,10 @@ impl EventLoop {
                 level,
                 gain_db,
                 raw_peak_dbfs,
-            } => self.on_level(ch, at_sample, level, gain_db, raw_peak_dbfs),
+            } => {
+                self.on_level(ch, at_sample, level, gain_db, raw_peak_dbfs);
+                self.store_anchors(false);
+            }
             PipelineNotice::Event(PipelineEvent::Gap { samples, .. }) => {
                 self.issues(|i| {
                     i.gaps += 1;

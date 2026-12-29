@@ -144,7 +144,7 @@ class LiveStore {
   /** Warnings before this index are dismissed. */
   warningsSeen = $state(0);
   error = $state<string | null>(null);
-  /** Recordings whose Stop failed and that are not finished yet. */
+  /** Meetings that are not finished yet (unfinished.ts says why). */
   unfinished = $state.raw<UnfinishedView[]>([]);
   /** The GPU queue holds new jobs while a recording runs (`JobQueue::is_paused`). */
   queuePaused = $state(false);
@@ -184,7 +184,7 @@ class LiveStore {
     return liveNotice(this.degraded, this.noticeDismissed, this.phase === "stopping");
   }
 
-  /** The meeting's failed Stop, until it is finished. */
+  /** The meeting, if it is not finished yet. */
   unfinishedOf(id: MeetingId): UnfinishedView | null {
     return this.unfinished.find((u) => u.meeting_id === id) ?? null;
   }
@@ -307,12 +307,12 @@ class LiveStore {
     }
   }
 
-  /** "Finish now" on a recording whose Stop failed. */
+  /** "Finish now" on a meeting that is not finished. */
   async finish(id: MeetingId): Promise<void> {
     try {
       app.toast("info", await api.finishRecording(id));
     } catch (e) {
-      app.error(`The recording is still not finished (${errorText(e)}). The recorded audio is saved; try again in a moment`);
+      app.error(`The meeting is still not finished (${errorText(e)}). The recorded audio is saved; try again in a moment`);
     }
   }
 
@@ -375,6 +375,7 @@ class LiveStore {
   #setUnfinished(now: UnfinishedView[]): void {
     const before = this.unfinished;
     this.unfinished = now;
+    app.unfinished = now;
     if (before.some((b) => !now.some((u) => u.meeting_id === b.meeting_id))) void app.refreshMeetings();
     for (const u of gaveUp(before, now)) {
       const id = u.meeting_id;

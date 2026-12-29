@@ -16,7 +16,7 @@
 //! line (`rename_speaker_at`). Then the live run is materialised and the real
 //! `run_post_pass` runs (EN, right context 13, `v3-offline`,
 //! `keep_live_runs = true`, so the scratch database keeps both runs). The
-//! test prints the `CarryOverReport`, both runs' speakers and the post-pass
+//! test prints the `SwitchReport`, both runs' speakers and the post-pass
 //! words' count and checksum of `(start, end, speaker label)`, and asserts
 //! that every name given during the replay reached a post-pass speaker.
 //!
@@ -575,7 +575,7 @@ fn finish(
         t.elapsed().as_secs_f64(),
         report.current_run
     ));
-    cx.say(format!("carry-over: {:?}", report.carry_over));
+    cx.say(format!("switch: {:?}", report.switch));
     for (label, r) in [("live", run), ("post-pass", report.current_run)] {
         for s in store.run_speakers(r).unwrap() {
             cx.say(format!(
@@ -591,15 +591,15 @@ fn finish(
         }
     }
     let (count, sum) = words_checksum(&cx.db, report.current_run);
+    let switch = report.switch.expect("the post-pass run is shown");
     cx.say(format!(
         "post-pass words: {count}, checksum {sum:016x}; unplaced names {}; scratch DB {} (meeting {meeting}, live run {run}, post-pass run {})",
-        report.unplaced_names,
+        switch.unresolved,
         cx.db.display(),
         report.current_run
     ));
     assert_eq!(
-        report.unplaced_names, 0,
-        "a name given during the replay reached nobody: {:?}",
-        report.carry_over
+        switch.unresolved, 0,
+        "a name given during the replay reached nobody: {switch:?}"
     );
 }

@@ -10,16 +10,19 @@
 
 use diarist_core::engine::EngineWord;
 use diarist_core::store::{
-    MemoryStore, NewAudioTrack, NewMeeting, NewSegment, NewSpeaker, NewTranscript, NewWord,
-    RunStore, ScannedModelFile, SqliteStore, Store, StoreError,
+    Activation, Expect, MemoryStore, NewAudioTrack, NewMeeting, NewSegment, NewSpeaker,
+    NewTranscript, NewWord, Operation, RunStore, ScannedModelFile, SqliteStore, Store, StoreError,
+    SwitchReport,
 };
 use diarist_core::transcript::SegmentOptions;
 use diarist_core::types::{
-    AudioFormat, Channel, ClockAnchor, EchoDroppedWord, MeetingId, MeetingStatus,
+    AudioFormat, Channel, ClockAnchor, EchoDroppedWord, EditState, MeetingId, MeetingStatus,
     ModelCapabilities, ModelRole, ModelSource, RunId, RunKind, RunStatus, SegmentId, Source,
     Speaker, SpeakerId, TrackChannel,
 };
-use diarist_core::views::{default_speaker_color, SegmentView};
+use diarist_core::views::{
+    default_speaker_color, Corrected, Correction, MoveTarget, SegmentView, ShownAt,
+};
 
 type Case = fn(&dyn Store);
 type RunCase = fn(&dyn RunStore);
@@ -67,7 +70,7 @@ const RUN_CASES: &[(&str, RunCase)] = &[
         "rename_at_anchors_a_live_speaker",
         rename_at_anchors_a_live_speaker,
     ),
-    ("carry_over_rejects_bad_runs", carry_over_rejects_bad_runs),
+    ("a_switch_rejects_bad_runs", a_switch_rejects_bad_runs),
     (
         "carry_over_survives_earlier_post_pass_words",
         carry_over_survives_earlier_post_pass_words,
@@ -97,9 +100,32 @@ const RUN_CASES: &[(&str, RunCase)] = &[
         "echo_dropped_and_gated_materialise",
         echo_dropped_and_gated_materialise,
     ),
-    ("carry_over_identity_by_label", carry_over_identity_by_label),
+    (
+        "a_rebuild_keeps_every_speaker_by_label",
+        a_rebuild_keeps_every_speaker_by_label,
+    ),
     ("run_segments_and_words", run_segments_and_words),
-    ("set_current_run_if_compares", set_current_run_if_compares),
+    ("the_list_counts_who_speaks", the_list_counts_who_speaks),
+    (
+        "a_switch_compares_what_is_shown",
+        a_switch_compares_what_is_shown,
+    ),
+    (
+        "a_switch_accounts_for_every_move",
+        a_switch_accounts_for_every_move,
+    ),
+    (
+        "a_moved_line_keeps_its_recorded_channel",
+        a_moved_line_keeps_its_recorded_channel,
+    ),
+    (
+        "line_words_keep_the_order_of_the_line",
+        line_words_keep_the_order_of_the_line,
+    ),
+    (
+        "a_line_moved_again_goes_to_its_last_target",
+        a_line_moved_again_goes_to_its_last_target,
+    ),
 ];
 
 fn report(name: &str, e: Box<dyn std::any::Any + Send>) -> ! {
@@ -178,6 +204,7 @@ fn sample_transcript() -> NewTranscript {
         let words: Vec<&str> = text.split(' ').collect();
         t.segments.push(NewSegment {
             speaker: *spk,
+            channel: None,
             start_ms: start,
             end_ms: start + words.len() as i64 * 500,
             text: (*text).into(),
@@ -246,6 +273,10 @@ fn speaker_by_label(store: &dyn Store, id: MeetingId, label: &str) -> SpeakerId 
 
 fn is_not_found<T: std::fmt::Debug>(r: Result<T, StoreError>) -> bool {
     matches!(r, Err(StoreError::NotFound { .. }))
+}
+
+fn is_conflict<T: std::fmt::Debug>(r: Result<T, StoreError>) -> bool {
+    matches!(r, Err(StoreError::Conflict(_)))
 }
 
 fn is_invalid<T: std::fmt::Debug>(r: Result<T, StoreError>) -> bool {
@@ -1148,14 +1179,15 @@ fn anchors_uid_speakers_edits(store: &dyn RunStore) {
     let target = speakers.iter().find(|s| s.engine_label == "spk_1").unwrap();
     store.rename_speaker(target.id, "Dana", None).unwrap();
     store.reassign_segment(seg, target.id).unwrap();
-    let edits = store.list_edits(m).unwrap();
+    let edits = store.edit_runs(run).unwrap();
     assert_eq!(edits.len(), 1);
-    assert_eq!(edits[0].payload.to_engine_label.as_deref(), Some("spk_1"));
-    assert_eq!(edits[0].payload.to_display_name.as_deref(), Some("Dana"));
-    assert_eq!(edits[0].channel, Channel::Loopback);
-    assert_eq!((edits[0].start_ms, edits[0].end_ms), (0, 1_500));
+    assert_eq!((edits[0].run_id, edits[0].state), (run, EditState::Applied));
+    assert!(edits[0].place.is_some());
+    let line = &segments(store, m)[0];
+    assert_eq!((line.id, line.speaker_name.as_str()), (seg, "Dana"));
+    assert_eq!(line.channel, Channel::Loopback);
     store.delete_meeting(m).unwrap();
-    assert!(is_not_found(store.list_edits(m)));
+    assert!(is_not_found(store.edit_runs(run)));
     assert!(is_not_found(store.clock_anchors(m, Channel::Mic)));
 }
 
@@ -1175,6 +1207,7 @@ fn carry_transcript(spec: &[(&str, &[(i64, i64)])]) -> NewTranscript {
         let words: Vec<i64> = (a..b).collect();
         t.segments.push(NewSegment {
             speaker: spk,
+            channel: None,
             start_ms: a * 1_000,
             end_ms: (b - 1) * 1_000 + 800,
             text: words
@@ -1223,6 +1256,25 @@ fn segment_at(store: &dyn RunStore, m: MeetingId, start_ms: i64) -> SegmentId {
         .id
 }
 
+/// Shows `run` while `expected` is shown; whether it was.
+fn switch_if(
+    store: &dyn RunStore,
+    m: MeetingId,
+    expected: RunId,
+    run: RunId,
+) -> Result<bool, StoreError> {
+    let done = store.activate(m, run, Expect::Run(expected))?;
+    Ok(matches!(done, Activation::Shown(_)))
+}
+
+/// Shows `run`, whatever is shown now, and gives what the switch says.
+fn switch_to(store: &dyn RunStore, m: MeetingId, run: RunId) -> SwitchReport {
+    match store.activate(m, run, Expect::Anything).unwrap() {
+        Activation::Shown(report) => report,
+        Activation::Refused(why) => panic!("not shown: {why:?}"),
+    }
+}
+
 fn carry_over_names_anchor_edits(store: &dyn RunStore) {
     let m = live_meeting(store);
     // Old (live) run: A 0-20 s, B 20-30 + 30-40 s, C 40-43 s (too short),
@@ -1266,19 +1318,20 @@ fn carry_over_names_anchor_edits(store: &dyn RunStore) {
             ("spk_3", &[(43, 60)]),
         ]),
     );
-    let report = store.carry_over(old, new).unwrap();
+    let d = by_label(store, old, "spk_3");
+    let report = switch_to(store, m, new);
     let x = by_label(store, new, "spk_0");
     let y = by_label(store, new, "spk_1");
     let z = by_label(store, new, "spk_2");
     let w = by_label(store, new, "spk_3");
 
-    // Overlap of speech regions: A-X, B-Y (11 s beats B-Z 9 s); C (3 s) and
-    // D (43-50 s once its 50-60 s went to Priya: 7 s) are under the 10 s
-    // region minimum. (With the earlier word-time rule, 5 s of 800 ms words,
-    // D's 5.6 s matched W.)
+    // Overlap of speech regions: A-X, B-Y (11 s beats B-Z 9 s), D-W: the
+    // model heard D for 17 s, also in the line that went to Priya. C (3 s) is
+    // under the 10 s region minimum.
     assert!(report.matched.contains(&(a.id, x.id)));
     assert!(report.matched.contains(&(b.id, y.id)));
-    assert_eq!(report.matched.len(), 2);
+    assert!(report.matched.contains(&(d.id, w.id)));
+    assert_eq!(report.matched.len(), 3);
     assert_eq!(x.display_name.as_deref(), Some("Priya"));
     assert_eq!(x.color.as_deref(), Some("#123456"));
     assert!(!x.needs_review);
@@ -1290,26 +1343,23 @@ fn carry_over_names_anchor_edits(store: &dyn RunStore) {
         y.needs_review && z.needs_review,
         "anchor disagreement flags both"
     );
-    // W matched nobody (D is under the minimum): a new label to check.
     assert_eq!(report.needs_review, {
-        let mut v = vec![y.id, z.id, w.id];
+        let mut v = vec![y.id, z.id];
         v.sort();
         v
     });
-    // Ghost (under the minimum) names nobody; W has no name.
+    // Ghost (under the minimum) names nobody, and waits; W has no name.
+    assert_eq!(report.unresolved, 1);
     assert_eq!(w.display_name, None);
-    assert!(w.needs_review);
     assert!(store
         .run_speakers(new)
         .unwrap()
         .iter()
         .all(|s| s.display_name.as_deref() != Some("Ghost")));
 
-    // The reassign of 50-59.8 s replays onto W's 43-60 s segment, split at 50 s.
-    assert_eq!(report.edits_replayed, 1);
-    assert_eq!(report.segments_split, 1);
-    assert!(report.created_speakers.is_empty());
-    store.set_current_run(m, new).unwrap();
+    // The words of 50-59.8 s go to Priya, so W's 43-60 s segment is two.
+    assert_eq!((report.applied, report.check, report.waiting), (1, 0, 0));
+    assert!(report.created.is_empty());
     let segs = segments(store, m);
     let tail: Vec<(i64, i64, &str)> = segs
         .iter()
@@ -1403,7 +1453,7 @@ fn rename_at_anchors_a_live_speaker(store: &dyn RunStore) {
         RunKind::PostPass,
         &carry_transcript(&[("spk_0", &[(20, 40)]), ("spk_1", &[(10, 13)])]),
     );
-    let report = store.carry_over(live, new).unwrap();
+    let report = switch_to(store, m, new);
     let dana = by_label(store, new, "spk_1");
     let eve = by_label(store, new, "spk_0");
     // The anchored name goes to the owner of the anchor range although the
@@ -1426,7 +1476,11 @@ fn rename_at_anchors_a_live_speaker(store: &dyn RunStore) {
         RunKind::PostPass,
         &carry_transcript(&[("spk_0", &[(20, 40)]), ("spk_1", &[(10, 13)])]),
     );
-    store.carry_over(live2, new2).unwrap();
+    assert_eq!(
+        store.get_meeting(m2).unwrap().current_run.unwrap().id,
+        live2
+    );
+    switch_to(store, m2, new2);
     let dana2 = by_label(store, new2, "spk_1");
     assert_eq!(dana2.display_name.as_deref(), Some("Dana"));
     assert!(dana2.needs_review);
@@ -1450,7 +1504,7 @@ fn carry_over_user_speaker(store: &dyn RunStore) {
     store
         .reassign_segment(segment_at(store, m, 10_000), b.id)
         .unwrap();
-    // Renamed afterwards: the edit still says "Temp".
+    // Renamed afterwards: the line is hers still.
     store.rename_speaker(b.id, "Final", None).unwrap();
 
     let new = run_with(
@@ -1459,17 +1513,14 @@ fn carry_over_user_speaker(store: &dyn RunStore) {
         RunKind::PostPass,
         &carry_transcript(&[("spk_0", &[(0, 20)]), ("spk_1", &[(20, 30)])]),
     );
-    let report = store.carry_over(old, new).unwrap();
-    assert_eq!(report.created_speakers.len(), 1);
-    let user = by_label(store, new, "user_1");
-    assert_eq!(user.display_name.as_deref(), Some("Temp"));
-    assert!(user.needs_review);
-    // Final (old B, 10-30 s after the reassign) matched the new spk_1.
+    let report = switch_to(store, m, new);
+    assert_eq!((report.applied, report.created.len()), (1, 0));
+    assert_eq!(store.run_speakers(new).unwrap().len(), 2, "nobody was made");
+    // Final (old B, whom the model heard at 20-30 s) matched the new spk_1.
     assert_eq!(
         by_label(store, new, "spk_1").display_name.as_deref(),
         Some("Final")
     );
-    store.set_current_run(m, new).unwrap();
     let names: Vec<(i64, String)> = segments(store, m)
         .into_iter()
         .map(|s| (s.start_ms, s.speaker_name))
@@ -1478,7 +1529,7 @@ fn carry_over_user_speaker(store: &dyn RunStore) {
         names,
         [
             (0, "Speaker 1".to_owned()),
-            (10_000, "Temp".to_owned()),
+            (10_000, "Final".to_owned()),
             (20_000, "Final".to_owned())
         ]
     );
@@ -1538,6 +1589,7 @@ fn turns_transcript(labels: [&str; 3], shift_ms: i64, jitter_ms: i64) -> NewTran
             }
             t.segments.push(NewSegment {
                 speaker: *spk,
+                channel: None,
                 start_ms: start + shift_ms,
                 end_ms: at + shift_ms,
                 text: texts.join(" "),
@@ -1602,8 +1654,7 @@ fn carry_over_survives_earlier_post_pass_words(store: &dyn RunStore) {
             RunKind::PostPass,
             &turns_transcript(["spk_2", "spk_0", "spk_1"], shift, jitter),
         );
-        let report = store.carry_over(live, new).unwrap();
-        store.set_current_run(m, new).unwrap();
+        let report = switch_to(store, m, new);
         let names: std::collections::HashMap<SegmentId, String> = segments(store, m)
             .into_iter()
             .map(|s| (s.id, s.speaker_name))
@@ -1637,21 +1688,20 @@ fn carry_over_survives_earlier_post_pass_words(store: &dyn RunStore) {
             "shift {shift} jitter {jitter}: {report:?}"
         );
         assert_eq!(
-            report.edits_replayed, 3,
+            (report.applied, report.check, report.waiting),
+            (3, 0, 0),
             "shift {shift} jitter {jitter}: {report:?}"
         );
         assert_eq!(
-            report.segments_split, 0,
-            "shift {shift} jitter {jitter}: {report:?}"
+            segments(store, m).len(),
+            BLOCKS * TURNS.len(),
+            "shift {shift} jitter {jitter}: no line was cut"
         );
         assert!(
             report.needs_review.is_empty(),
             "shift {shift} jitter {jitter}: {report:?}"
         );
-        assert!(
-            report.created_speakers.is_empty(),
-            "shift {shift} jitter {jitter}"
-        );
+        assert!(report.created.is_empty(), "shift {shift} jitter {jitter}");
     }
 }
 
@@ -1727,6 +1777,7 @@ fn spike_transcript(
         let seg = t.segments.len();
         t.segments.push(NewSegment {
             speaker: *spk,
+            channel: None,
             start_ms: ws[0].0,
             end_ms: ws.iter().map(|w| w.1).max().unwrap(),
             text: format!("u{u}"),
@@ -1786,7 +1837,7 @@ fn carry_over_survives_engine_word_spikes(store: &dyn RunStore) {
         RunKind::PostPass,
         &spike_transcript(&turns, &["spk_2", "spk_0", "spk_1"], -160, SPIKE_SPREAD, 2),
     );
-    let report = store.carry_over(live, new).unwrap();
+    let report = switch_to(store, m, new);
     let name = |label: &str| by_label(store, new, label).display_name;
     assert_eq!(
         report.shift_ms.get(&Channel::Loopback),
@@ -1833,7 +1884,7 @@ fn carry_over_keeps_alternating_speakers_apart(store: &dyn RunStore) {
         RunKind::PostPass,
         &spike_transcript(&turns, &["spk_1", "spk_0"], -160, SPIKE_SPREAD, 4),
     );
-    let report = store.carry_over(live, new).unwrap();
+    let report = switch_to(store, m, new);
     let (na, nb) = (by_label(store, new, "spk_1"), by_label(store, new, "spk_0"));
     let mut matched = report.matched.clone();
     matched.sort();
@@ -1883,6 +1934,7 @@ fn labelled_transcript(
             if k == 0 || ws[k - 1].2 != *l {
                 t.segments.push(NewSegment {
                     speaker: spk,
+                    channel: None,
                     start_ms: *a,
                     end_ms: *b,
                     text: format!("u{u}"),
@@ -1999,7 +2051,7 @@ fn carry_over_seeded_engine_like_meetings(store: &dyn RunStore) {
             RunKind::PostPass,
             &labelled_transcript(&turns, &pp_label, Some((MEASURED_OFFSETS, seed + 1_000))),
         );
-        let report = store.carry_over(live, new).unwrap();
+        let report = switch_to(store, m, new);
         let newl = |l: &str| by_label(store, new, l);
         let mut matched = report.matched.clone();
         matched.sort();
@@ -2065,7 +2117,8 @@ fn carry_over_seeded_engine_like_meetings(store: &dyn RunStore) {
                 Some((MEASURED_OFFSETS, seed + 2_000)),
             ),
         );
-        let creport = store.carry_over(clive, cnew).unwrap();
+        store.set_current_run(cm, clive).unwrap();
+        let creport = switch_to(store, cm, cnew);
         assert!(
             creport.matched.is_empty(),
             "control seed {seed}: {creport:?}"
@@ -2112,15 +2165,21 @@ fn rename_without_anchor_keeps_the_anchor(store: &dyn RunStore) {
     assert_eq!(anchor(s.id), (Some("Dana".into()), None, None));
 }
 
-fn carry_over_rejects_bad_runs(store: &dyn RunStore) {
+fn a_switch_rejects_bad_runs(store: &dyn RunStore) {
     let m1 = live_meeting(store);
     let m2 = live_meeting(store);
     let t = carry_transcript(&[("spk_0", &[(0, 10)])]);
     let r1 = run_with(store, m1, RunKind::Live, &t);
     let r2 = run_with(store, m2, RunKind::PostPass, &t);
-    assert!(is_invalid(store.carry_over(r1, r2)));
-    assert!(is_invalid(store.carry_over(r1, r1)));
-    assert!(is_not_found(store.carry_over(r1, RunId(424_242))));
+    store.set_current_run(m1, r1).unwrap();
+    for expect in [Expect::Anything, Expect::Nothing, Expect::Run(r1)] {
+        assert!(is_invalid(store.activate(m1, r2, expect)));
+        assert!(is_not_found(store.activate(m1, RunId(424_242), expect)));
+        assert!(is_invalid(store.complete_run(m1, r2, expect)));
+        assert!(is_not_found(store.complete_run(m1, RunId(424_242), expect)));
+    }
+    assert_eq!(store.get_meeting(m1).unwrap().current_run.unwrap().id, r1);
+    assert!(store.get_meeting(m2).unwrap().current_run.is_none());
 }
 
 /// `words.raw_text` (plan 16 section 3.5): stored where set, `None`
@@ -2162,14 +2221,11 @@ fn raw_text_round_trip(store: &dyn Store) {
     );
 }
 
-/// `carry_over_identity` (plan 16 section 3.9 step 6): a run rebuilt from
-/// another's words, each under its own speaker row and with every row
-/// present, gets every speaker's name, colour, global id, merge, review flag
-/// and anchor by `(channel, engine_label)`, however little the speaker said.
-/// No `reassign` edit is replayed: the rebuild already put every word where
-/// the edits had (a replay by display name would move them again after a
-/// rename).
-fn carry_over_identity_by_label(store: &dyn RunStore) {
+/// A run rebuilt from another's words, each under its own speaker row and with
+/// every row present, gets every speaker's name, colour, global id, merge,
+/// review flag and anchor by `(channel, engine_label)`, however little the
+/// speaker said, and every line that was moved.
+fn a_rebuild_keeps_every_speaker_by_label(store: &dyn RunStore) {
     let m = live_meeting(store);
     let spec: &[(&str, &[(i64, i64)])] = &[
         ("spk_0", &[(0, 20)]),
@@ -2198,7 +2254,10 @@ fn carry_over_identity_by_label(store: &dyn RunStore) {
         .unwrap();
 
     let new = run_with(store, m, RunKind::PostPass, &carry_transcript(spec));
-    let report = store.carry_over_identity(old, new).unwrap();
+    store
+        .set_run_origin(new, Operation::Punctuate, Some(old))
+        .unwrap();
+    let report = switch_to(store, m, new);
     let x = by_label(store, new, "spk_0");
     let y = by_label(store, new, "spk_1");
     let z = by_label(store, new, "spk_2");
@@ -2261,10 +2320,9 @@ fn carry_over_identity_by_label(store: &dyn RunStore) {
             o.engine_label
         );
     }
-    // No edit replays: the new run's words stay where they were built.
-    assert_eq!((report.edits_replayed, report.segments_split), (0, 0));
-    assert!(report.created_speakers.is_empty());
-    store.set_current_run(m, new).unwrap();
+    // The run has the words where the model heard them; the move is made again.
+    assert_eq!((report.applied, report.waiting), (1, 0));
+    assert!(report.created.is_empty());
     let tail: Vec<(i64, String)> = segments(store, m)
         .into_iter()
         .filter(|s| s.start_ms >= 43_000)
@@ -2274,15 +2332,9 @@ fn carry_over_identity_by_label(store: &dyn RunStore) {
         tail,
         [
             (43_000, "Speaker 4".to_owned()),
-            (50_000, "Speaker 4".to_owned())
+            (50_000, "Priya".to_owned())
         ]
     );
-    // Bad runs.
-    assert!(is_invalid(store.carry_over_identity(new, new)));
-    assert!(is_not_found(store.carry_over_identity(old, RunId(424_242))));
-    let other = live_meeting(store);
-    let elsewhere = run_with(store, other, RunKind::PostPass, &carry_transcript(spec));
-    assert!(is_invalid(store.carry_over_identity(old, elsewhere)));
 }
 
 /// `run_segments` and `run_words` read any run, current or not, with each
@@ -2334,37 +2386,316 @@ fn run_segments_and_words(store: &dyn RunStore) {
     assert!(is_not_found(store.run_words(RunId(424_242))));
 }
 
-/// `set_current_run_if`: the compare-and-set a rebuild ends with.
-fn set_current_run_if_compares(store: &dyn RunStore) {
+/// [`Expect::Run`], as a rebuild asks.
+fn a_switch_compares_what_is_shown(store: &dyn RunStore) {
     let (m, first) = seeded_meeting(store, "CAS", T0);
     let second = run_with(store, m, RunKind::PostPass, &sample_transcript());
     let third = run_with(store, m, RunKind::PostPass, &sample_transcript());
     let current = || store.get_meeting(m).unwrap().current_run.unwrap().id;
     // Still the run expected: switched.
-    assert!(store.set_current_run_if(m, first, second).unwrap());
+    assert!(switch_if(store, m, first, second).unwrap());
     assert_eq!(current(), second);
     // Not any more: nothing changes.
-    assert!(!store.set_current_run_if(m, first, third).unwrap());
+    assert!(!switch_if(store, m, first, third).unwrap());
     assert_eq!(current(), second);
     // A meeting that records or is being finalized is never switched.
     for status in [MeetingStatus::Processing, MeetingStatus::Recording] {
         store.set_meeting_status(m, status).unwrap();
-        assert!(!store.set_current_run_if(m, second, third).unwrap());
+        assert!(!switch_if(store, m, second, third).unwrap());
         assert_eq!(current(), second);
     }
     store.set_meeting_status(m, MeetingStatus::Failed).unwrap();
-    assert!(store.set_current_run_if(m, second, third).unwrap());
+    assert!(switch_if(store, m, second, third).unwrap());
     assert_eq!(current(), third);
     // A meeting without a current run expects nothing.
     store.delete_run(third).unwrap();
     assert_eq!(store.get_meeting(m).unwrap().current_run, None);
-    assert!(!store.set_current_run_if(m, second, first).unwrap());
+    assert!(!switch_if(store, m, second, first).unwrap());
     // Bad arguments.
     let other = store.create_meeting(new_meeting("Other", T0)).unwrap().id;
-    assert!(is_invalid(store.set_current_run_if(other, first, second)));
-    assert!(is_not_found(store.set_current_run_if(
-        m,
-        first,
-        RunId(424_242)
-    )));
+    assert!(is_invalid(switch_if(store, other, first, second)));
+    assert!(is_not_found(switch_if(store, m, first, RunId(424_242))));
+}
+
+/// The run shown has a row for every line moved by hand, whichever way it
+/// came to be shown.
+fn a_switch_accounts_for_every_move(store: &dyn RunStore) {
+    let (m, first) = seeded_meeting(store, "Moves", T0);
+    let [second, third] =
+        [(); 2].map(|()| run_with(store, m, RunKind::PostPass, &sample_transcript()));
+    // The moves a run has a row for. The same words are on every run, so each
+    // one counts, and says where.
+    let on = |run: RunId| -> Vec<i64> {
+        let rows = store.edit_runs(run).unwrap();
+        for r in &rows {
+            assert_eq!((r.run_id, r.state), (run, EditState::Applied));
+            assert_eq!(r.reason, None);
+            assert!(r.place.is_some());
+        }
+        rows.iter().map(|r| r.edit_id).collect()
+    };
+    store.set_current_run(m, second).unwrap();
+    assert!(switch_if(store, m, second, first).unwrap());
+    assert!(on(first).is_empty(), "nothing was moved yet");
+
+    // A move is on the run shown at once, and on no other.
+    let line = segments(store, m)[0].id;
+    for label in ["me", "spk_1"] {
+        let to = by_label(store, first, label).id;
+        store.reassign_segment(line, to).unwrap();
+    }
+    let two = on(first);
+    assert_eq!(two.len(), 2);
+    assert!(on(second).is_empty());
+
+    // A switch that does not happen writes nothing.
+    assert!(!switch_if(store, m, third, second).unwrap());
+    store
+        .set_meeting_status(m, MeetingStatus::Processing)
+        .unwrap();
+    assert!(!switch_if(store, m, first, second).unwrap());
+    store.set_meeting_status(m, MeetingStatus::Done).unwrap();
+    let (other, _) = seeded_meeting(store, "Other", T0 + 1);
+    assert!(is_invalid(store.set_current_run(other, second)));
+    assert!(on(second).is_empty());
+
+    // Both ways to switch add what is missing.
+    assert!(switch_if(store, m, first, second).unwrap());
+    assert_eq!(on(second), two);
+    store.set_current_run(m, third).unwrap();
+    assert_eq!(on(third), two);
+
+    // A line of a run that is not shown is not on screen.
+    let hidden = store.run_segments(first).unwrap()[1].id;
+    let to = by_label(store, first, "spk_0").id;
+    assert!(is_conflict(store.reassign_segment(hidden, to)));
+    let line = segments(store, m)[1].id;
+    let to = by_label(store, third, "spk_0").id;
+    store.reassign_segment(line, to).unwrap();
+    let three = on(third);
+    assert_eq!(three.len(), 3);
+    assert_eq!((on(first), on(second)), (two.clone(), two));
+    store.set_current_run(m, second).unwrap();
+    assert_eq!(on(second), three);
+    // The run already shown, again.
+    store.set_current_run(m, second).unwrap();
+    assert!(switch_if(store, m, second, second).unwrap());
+    assert_eq!(on(second), three);
+
+    // Rows go with their run; the edits and the other runs' rows stay.
+    store.delete_run(second).unwrap();
+    assert!(is_not_found(store.edit_runs(second)));
+    assert_eq!(on(third), three);
+    assert!(store.get_meeting(m).unwrap().current_run.is_none());
+    store.set_current_run(m, first).unwrap();
+    assert_eq!(on(first), three);
+    assert_eq!(segments(store, m).len(), 3);
+    store.delete_meeting(m).unwrap();
+    assert!(is_not_found(store.edit_runs(first)));
+}
+
+/// A line given to a speaker of the other channel is still a recording of its
+/// own channel, however often it moves.
+fn a_moved_line_keeps_its_recorded_channel(store: &dyn RunStore) {
+    use Channel::{Loopback, Mic};
+    let (m, run) = seeded_meeting(store, "Channels", T0);
+    let channels = |run: RunId| -> Vec<Channel> {
+        let lines = store.run_segments(run).unwrap();
+        lines.iter().map(|s| s.channel).collect()
+    };
+    let shown = || -> Vec<Channel> { segments(store, m).iter().map(|s| s.channel).collect() };
+    assert_eq!(channels(run), [Loopback, Mic, Loopback]);
+    let line = segments(store, m)[1].id;
+    for label in ["spk_0", "spk_1", "me", "spk_0"] {
+        let to = by_label(store, run, label).id;
+        store.reassign_segment(line, to).unwrap();
+        assert_eq!(channels(run), [Loopback, Mic, Loopback], "to {label}");
+        assert_eq!(shown(), channels(run));
+    }
+    // Each is a command of its own.
+    assert_eq!(store.edit_runs(run).unwrap().len(), 4);
+    // Both halves of a line that was moved.
+    let words = store.line_words(run, 1, 2).unwrap();
+    store.split_segment(line, words[1].id).unwrap();
+    assert_eq!(channels(run), [Loopback, Mic, Mic, Loopback]);
+    assert_eq!(shown(), channels(run));
+
+    // Moved words that are part of a longer line now are cut out of it:
+    // "Thanks everyone" was moved, "again" was not.
+    let mut t = sample_transcript();
+    t.segments[1].end_ms = 3_500;
+    t.segments[1].text += " again";
+    let mut again = t.words[4].clone();
+    (again.start_ms, again.end_ms) = (3_000, 3_500);
+    again.text = "again".into();
+    t.words.push(again);
+    let new = run_with(store, m, RunKind::PostPass, &t);
+    switch_to(store, m, new);
+    assert_eq!(channels(new), [Loopback, Mic, Mic, Mic, Loopback]);
+    let lines: Vec<String> = segments(store, m).into_iter().map(|l| l.text).collect();
+    assert_eq!(lines[1..4], ["Thanks", "everyone", "again"]);
+    let own: Vec<SpeakerId> = store.run_segments(new).unwrap()[1..4]
+        .iter()
+        .map(|l| l.speaker_id)
+        .collect();
+    let me = by_label(store, new, "me").id;
+    assert!(own[0] == own[1] && own[0] != me && own[2] == me);
+}
+
+/// `list_meetings`: those with a line on the run shown, merged ones as one.
+fn the_list_counts_who_speaks(store: &dyn RunStore) {
+    let count = |m: MeetingId| {
+        let list = store.list_meetings().unwrap();
+        list.iter().find(|s| s.id == m).unwrap().speaker_count
+    };
+    let (other, _) = seeded_meeting(store, "Other", T0 + 1);
+    let m = store.create_meeting(new_meeting("Count", T0)).unwrap().id;
+    store.set_meeting_status(m, MeetingStatus::Done).unwrap();
+    assert_eq!(count(m), 0, "no run");
+
+    // Three have a line each; "spk_9" says nothing.
+    let mut t = sample_transcript();
+    t.speakers.push(speaker(Channel::Loopback, "spk_9"));
+    let run = run_with(store, m, RunKind::File, &t);
+    assert_eq!(count(m), 0, "not shown");
+    store.finish_run(run, RunStatus::Done).unwrap();
+    store.set_current_run(m, run).unwrap();
+    assert_eq!(count(m), 3);
+
+    let id = |label: &str| by_label(store, run, label).id;
+    // One line of each: also if the one who stays has none.
+    for into in ["spk_1", "spk_9"] {
+        store.merge_speakers(id("spk_0"), id(into)).unwrap();
+        let both = if into == "spk_1" { 2 } else { 3 };
+        assert_eq!(count(m), both, "merged into {into}");
+        store.unmerge_speaker(id("spk_0")).unwrap();
+        assert_eq!(count(m), 3);
+    }
+
+    let correct = |change: Correction| {
+        let at = ShownAt {
+            meeting_id: m,
+            run_id: run,
+            rev: store.transcript_page(m, 0, 1).unwrap().rev,
+            undo_since: 0,
+        };
+        let done = store.correct(&at, &change).unwrap();
+        assert!(matches!(done, Corrected::Applied(_)), "{done:?}");
+        count(m)
+    };
+    // The only line of "me" is moved away, to one who talks and to a new one.
+    let line = segments(store, m)[1].id;
+    let to = MoveTarget::Speaker(id("spk_0"));
+    assert_eq!(correct(Correction::Move { line, to }), 2);
+    assert_eq!(correct(Correction::Undo), 3);
+    let to = MoveTarget::New {
+        name: Some("Marcus".into()),
+    };
+    let line = segments(store, m)[0].id;
+    assert_eq!(correct(Correction::Move { line, to }), 3, "spk_0 is gone");
+    let line = segments(store, m)[1].id;
+    let to = MoveTarget::New { name: None };
+    assert_eq!(correct(Correction::Move { line, to }), 3, "me is gone");
+
+    // Another transcription, and not the one shown.
+    t.speakers.truncate(1);
+    t.segments.truncate(1);
+    t.words.truncate(3);
+    let next = run_with(store, m, RunKind::PostPass, &t);
+    store.finish_run(next, RunStatus::Done).unwrap();
+    assert_eq!((count(m), count(other)), (3, 3));
+    store.delete_run(next).unwrap();
+    assert_eq!((count(m), count(other)), (3, 3));
+}
+
+/// `line_words`: the words as they stand in each line. Neither their times
+/// nor the order they were written in need to say it.
+fn line_words_keep_the_order_of_the_line(store: &dyn RunStore) {
+    let m = store.create_meeting(new_meeting("Order", T0)).unwrap().id;
+    let mut t = sample_transcript();
+    // In "Budget is approved today" the word "is" starts after "approved",
+    // and that line's words are written before the others.
+    (t.words[6].start_ms, t.words[6].end_ms) = (5_200, 5_300);
+    // "Budget" is still being said when "is" ends.
+    t.words[5].end_ms = 5_400;
+    t.words.rotate_left(5);
+    let run = run_with(store, m, RunKind::File, &t);
+    store.set_current_run(m, run).unwrap();
+    let texts = |from: i64, to: i64| -> String {
+        let words = store.line_words(run, from, to).unwrap();
+        assert!(words.iter().all(|w| !w.edited && w.sep.is_none()));
+        let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        texts.join(" ")
+    };
+    let all = "Hello budget team Thanks everyone Budget is approved today";
+    assert_eq!(texts(0, 3), all);
+    assert_eq!(texts(i64::MIN, i64::MAX), all);
+    assert_eq!(texts(1, 2), "Thanks everyone");
+    assert_eq!((texts(2, 2), texts(3, 9)), (String::new(), String::new()));
+    let by_time = store.run_words(run).unwrap();
+    let by_time: Vec<&str> = by_time[5..].iter().map(|w| w.text.as_str()).collect();
+    assert_eq!(by_time, ["Budget", "approved", "is", "today"]);
+
+    // A split cuts the line where it is read.
+    let words = store.line_words(run, 2, 3).unwrap();
+    store
+        .split_segment(words[2].segment_id, words[2].id)
+        .unwrap();
+    let lines = store.run_segments(run).unwrap();
+    let halves: Vec<(&str, i64, i64)> = lines[2..]
+        .iter()
+        .map(|l| (l.text.as_str(), l.start_ms, l.end_ms))
+        .collect();
+    assert_eq!(
+        halves,
+        [
+            ("Budget is", 4_000, 5_400),
+            ("approved today", 5_000, 6_000)
+        ],
+        "the first half ends with its last sound"
+    );
+    assert_eq!(texts(2, 3), "Budget is");
+    assert_eq!(texts(3, 4), "approved today");
+    assert_eq!(texts(0, 4), all);
+    assert!(is_not_found(store.line_words(RunId(424_242), 0, 1)));
+}
+
+/// A line is moved, one that overlaps it too, and the first one again: on a
+/// new run the words are where the last move of each put them.
+fn a_line_moved_again_goes_to_its_last_target(store: &dyn RunStore) {
+    let m = store.create_meeting(new_meeting("Again", T0)).unwrap().id;
+    // The lines at 70 and 72 s both have a word at 72 s.
+    let said = carry_transcript(&[
+        ("spk_0", &[(0, 20), (70, 73)]),
+        ("spk_1", &[(20, 40), (72, 75)]),
+        ("spk_2", &[(40, 60)]),
+    ]);
+    let old = run_with(store, m, RunKind::PostPass, &said);
+    store.set_current_run(m, old).unwrap();
+    let [ann, ben, cas] =
+        [("spk_0", "Ann"), ("spk_1", "Ben"), ("spk_2", "Cas")].map(|(l, name)| {
+            let id = by_label(store, old, l).id;
+            store.rename_speaker(id, name, None).unwrap();
+            id
+        });
+    let (first, other) = (segment_at(store, m, 70_000), segment_at(store, m, 72_000));
+    for (line, to) in [(first, ben), (other, ann), (first, cas)] {
+        store.reassign_segment(line, to).unwrap();
+    }
+
+    let new = run_with(store, m, RunKind::PostPass, &said);
+    let report = switch_to(store, m, new);
+    assert_eq!((report.applied, report.waiting), (3, 0), "{report:?}");
+    assert!(report.created.is_empty(), "{report:?}");
+    let end: Vec<(String, String)> = segments(store, m)
+        .into_iter()
+        .filter(|l| l.start_ms >= 70_000)
+        .map(|l| (l.speaker_name, l.text))
+        .collect();
+    // Each line has its own words, also those said at the same time.
+    let want = [("Cas", "w70 w71 w72"), ("Ann", "w72 w73 w74")];
+    assert_eq!(
+        end,
+        want.map(|(who, text)| (who.to_owned(), text.to_owned()))
+    );
 }

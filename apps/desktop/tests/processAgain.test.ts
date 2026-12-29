@@ -2,7 +2,7 @@
 // (plan 16 section 12.5 J): once, in its own words, never "the live
 // transcript".
 import { describe, expect, test } from "bun:test";
-import { againEndText } from "../src/lib/processAgain";
+import { againEndText, shownWord } from "../src/lib/processAgain";
 
 describe("againEndText", () => {
   test("from the FLAC, cancel and failure say the current transcript stays, open meeting or not", () => {
@@ -32,6 +32,11 @@ describe("againEndText", () => {
       text: '"Standup" was processed again',
     });
     expect(againEndText("done", "Standup", "flac", "", true)).toBeNull();
+  });
+
+  test("only a live transcript is called live", () => {
+    expect(shownWord("live")).toBe("live");
+    for (const kind of ["post_pass", "file", "rediarize", "refuse", undefined] as const) expect(shownWord(kind)).toBe("current");
   });
 
   test("never the live transcript", () => {

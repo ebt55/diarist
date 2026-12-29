@@ -7,29 +7,37 @@
 //! 2. [`copy_data`] copies the database through a caller-supplied backup
 //!    (the SQLite backup API: the database is open), then `audio\`,
 //!    `engine\`, `models\` and `manifests\` file by file, checking every
-//!    file's size after the copy. `logs\`, the window state and the
+//!    file's size after the copy and flushing it to the disk: a folder that
+//!    refuses that is refused. `logs\`, the window state and the
 //!    database's pre-upgrade copies (`diarist.db.bak-<version>`) are copied as
 //!    they are (the log grows while copying). Links (junctions) are recreated as
-//!    links, never followed. A [`MOVE_MARKER`] in the new root records the
-//!    old root and what was copied.
+//!    links, never followed. Then a [`MOVE_MARKER`] in the new root, which
+//!    reaches the disk after all it speaks of, records the old root and what
+//!    was copied.
 //! 3. The caller points `HKCU\Software\Diarist\DataRoot` at the new root
-//!    ([`super::paths::set_registry_root`]) and restarts the app.
+//!    ([`super::paths::set_registry_root`], flushed, too) and restarts the app.
 //! 4. At the next launch, from the new root, [`finish_pending_move`] deletes
 //!    exactly the copied items from the old root (plus the WebView profile
 //!    and window state, which are recreated, and a pre-upgrade copy the new
 //!    root holds whole), and the old root itself when
-//!    that leaves it empty. Nothing else in the old folder is touched.
+//!    that leaves it empty. Nothing else in the old folder is touched, and
+//!    nothing at all if its database was used after the move.
 //!
 //! The old copy is deleted after the restart, not before, because the
-//! running app still holds the old database and log files open.
+//! running app still holds the old database and log files open. If the power
+//! goes before the registry has the new root, the old one is as it was and the
+//! new folder holds a copy that nobody uses; after that, the new one is whole.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
 use super::paths::free_disk_bytes;
+use crate::audio::flac::sync_dir;
 use crate::error::{CoreError, Result};
+use crate::export::write_file;
 
 /// Marker in the new root naming the old one (deleted after the cleanup).
 pub const MOVE_MARKER: &str = "moved-from.json";
@@ -44,12 +52,23 @@ pub const BEST_EFFORT: &[&str] = &["logs", ".window-state.json"];
 /// Removed from the old root after the move but not copied: the WebView
 /// profile is recreated in the new root.
 const RECREATED: &[&str] = &["EBWebView"];
+/// How long after the marker the app that copied may still write to the old
+/// database: it closes it when it restarts, a second later.
+const CLOSES_WITHIN_MS: i64 = 10 * 60_000;
 /// Head room kept free on the destination volume.
 const SPACE_MARGIN: u64 = 64 << 20;
 
 fn err(msg: impl Into<String>) -> CoreError {
     CoreError::Models(msg.into())
 }
+
+/// Tells the tests what is about to happen on the disk; there it can fail.
+#[cfg(not(test))]
+fn step(_what: &'static str, _path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+#[cfg(test)]
+use tests::step;
 
 /// Name prefix of the copies `SqliteStore` makes of the database before a
 /// schema upgrade (`diarist.db.bak-<version>`).
@@ -329,7 +348,54 @@ fn copy_link(src: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Copies `src` into `dest` (created), checking each file's size; links
+/// Puts a copied file on the disk. Windows writes what it copies some time
+/// later, and the next launch deletes the original.
+fn flush(file: &Path) -> std::io::Result<()> {
+    step("flush", file)?;
+    // It needs the right to write; nothing is written.
+    let mut allowed = fs::metadata(file)?.permissions();
+    let is_read_only = allowed.readonly();
+    let mut set = |read_only: bool| {
+        allowed.set_readonly(read_only);
+        fs::set_permissions(file, allowed.clone())
+    };
+    if is_read_only {
+        set(false)?;
+    }
+    let flushed = fs::OpenOptions::new().write(true).open(file);
+    let flushed = flushed.and_then(|f| f.sync_all());
+    if is_read_only {
+        set(true)?;
+    }
+    flushed
+}
+
+/// Why a folder is refused that does not say when a file is on the disk.
+fn not_flushed(file: &Path, e: std::io::Error) -> CoreError {
+    err(format!(
+        "nobody can tell whether {} would survive a power cut ({e}); choose a folder on another \
+         drive",
+        file.display()
+    ))
+}
+
+/// Copies a file, checks its size and flushes it. Gives its bytes.
+fn copy_file(src: &Path, dest: &Path) -> Result<u64> {
+    let want = fs::metadata(src)?.len();
+    let got = fs::copy(src, dest)
+        .map_err(|e| err(format!("copy {} to {}: {e}", src.display(), dest.display())))?;
+    let on_disk = fs::metadata(dest)?.len();
+    if got != want || on_disk != want {
+        return Err(err(format!(
+            "{}: copied {on_disk} bytes, expected {want}",
+            dest.display()
+        )));
+    }
+    flush(dest).map_err(|e| not_flushed(dest, e))?;
+    Ok(want)
+}
+
+/// Copies `src` into `dest` (created), each file with [`copy_file`]; links
 /// are recreated. Adds to `report` and reports bytes through `progress`.
 fn copy_tree(
     src: &Path,
@@ -349,21 +415,13 @@ fn copy_tree(
         } else if ft.is_dir() {
             copy_tree(&s, &d, report, progress)?;
         } else {
-            let want = e.metadata()?.len();
-            let got = fs::copy(&s, &d)
-                .map_err(|e| err(format!("copy {} to {}: {e}", s.display(), d.display())))?;
-            let on_disk = fs::metadata(&d)?.len();
-            if got != want || on_disk != want {
-                return Err(err(format!(
-                    "{}: copied {on_disk} bytes, expected {want}",
-                    d.display()
-                )));
-            }
+            let bytes = copy_file(&s, &d)?;
             report.files += 1;
-            report.bytes += want;
-            progress(want);
+            report.bytes += bytes;
+            progress(bytes);
         }
     }
+    sync_dir(Some(dest));
     Ok(())
 }
 
@@ -393,7 +451,9 @@ pub fn copy_data(
         progress(0, total);
         let db = plan.from.join(&plan.db_file);
         if db.is_file() {
-            backup_db(&plan.to.join(DB_FILE))?;
+            let copy = plan.to.join(DB_FILE);
+            backup_db(&copy)?;
+            flush(&copy).map_err(|e| not_flushed(&copy, e))?;
             let n = fs::metadata(&db).map(|m| m.len()).unwrap_or(0);
             done += n;
             report.files += 1;
@@ -439,8 +499,9 @@ pub fn copy_data(
             if src.is_dir() {
                 let mut ignored = MoveReport::default();
                 let _ = copy_tree(&src, &dest, &mut ignored, &mut |_| {});
-            } else if src.is_file() {
-                let _ = fs::copy(&src, &dest);
+            } else if src.is_file() && copy_file(&src, &dest).is_err() {
+                // A copy from before an upgrade stays in the old folder then.
+                let _ = fs::remove_file(&dest);
             }
         }
         let marker = Marker {
@@ -450,10 +511,16 @@ pub fn copy_data(
             at_ms: super::now_ms(),
             db_file: (plan.db_file != DB_FILE).then(|| plan.db_file.clone()),
         };
-        fs::write(
-            plan.to.join(MOVE_MARKER),
-            serde_json::to_vec_pretty(&marker).map_err(|e| err(e.to_string()))?,
-        )?;
+        // The next launch deletes the originals because of it, so it is the last
+        // to reach the disk, and it is whole or not there.
+        sync_dir(plan.to.parent());
+        sync_dir(Some(&plan.to));
+        let path = plan.to.join(MOVE_MARKER);
+        let text = serde_json::to_string_pretty(&marker).map_err(|e| err(e.to_string()))?;
+        step("flush", &path)
+            .and_then(|()| write_file(&path, &text))
+            .map_err(|e| not_flushed(&path, e))?;
+        sync_dir(Some(&plan.to));
         Ok(report)
     })();
     if result.is_err() {
@@ -513,15 +580,37 @@ fn remove_item(p: &Path) -> std::io::Result<()> {
     }
 }
 
+/// The copy in `root` is not used after all: a launch from there never deletes
+/// the folder it came from.
+pub fn forget_move(root: &Path) {
+    let _ = fs::remove_file(root.join(MOVE_MARKER));
+}
+
 /// Whether `root` holds a [`MOVE_MARKER`] (a move waits for its cleanup).
 pub fn pending_move(root: &Path) -> Option<PathBuf> {
     let text = fs::read_to_string(root.join(MOVE_MARKER)).ok()?;
     serde_json::from_str::<Marker>(&text).ok().map(|m| m.from)
 }
 
+/// Whether the database `db` was written well after the move at `at_ms`. The
+/// power went before the registry had the new root, and the user went on in the
+/// old one: it has more than the copy.
+fn went_on(db: &Path, at_ms: i64) -> bool {
+    let written = |p: &Path| {
+        let at = fs::metadata(p).and_then(|m| m.modified()).ok()?;
+        Some(at.duration_since(UNIX_EPOCH).ok()?.as_millis() as i64)
+    };
+    // What was written last can be in the log beside it only.
+    let mut log = db.as_os_str().to_owned();
+    log.push("-wal");
+    let last = written(db).max(written(Path::new(&log)));
+    last.is_some_and(|at| at > at_ms.saturating_add(CLOSES_WITHIN_MS))
+}
+
 /// After a move, at launch from the new `root`: deletes the copied items
 /// from the old root (see the module docs). `None` when no move is pending.
-/// A folder whose copy is smaller than the original is kept and reported.
+/// A folder whose copy is smaller than the original is kept and reported, and
+/// so is all of the old root if it was used after the move ([`went_on`]).
 pub fn finish_pending_move(root: &Path) -> Option<CleanupReport> {
     let marker_path = root.join(MOVE_MARKER);
     let text = fs::read_to_string(&marker_path).ok()?;
@@ -555,6 +644,14 @@ pub fn finish_pending_move(root: &Path) -> Option<CleanupReport> {
         return Some(report);
     }
     let old_db = marker.db_file.as_deref().unwrap_or(DB_FILE);
+    if went_on(&old.join(old_db), marker.at_ms) {
+        report.kept.push(format!(
+            "{old_db} was used after the move, so nothing was deleted. That folder may hold \
+             newer meetings. If you do not need it, you can delete it yourself"
+        ));
+        let _ = fs::remove_file(&marker_path);
+        return Some(report);
+    }
     for item in &marker.items {
         let (src, dest) = (old.join(item), root.join(item));
         if !src.exists() && !is_link(&src) {
@@ -570,6 +667,7 @@ pub fn finish_pending_move(root: &Path) -> Option<CleanupReport> {
             for name in [item.clone(), format!("{item}-wal"), format!("{item}-shm")] {
                 let p = old.join(&name);
                 if p.exists() {
+                    let _ = step("delete", &p);
                     match retry_while_held(&deadline, || fs::remove_file(&p)) {
                         Ok(()) => report.removed.push(name),
                         Err(e) => report.kept.push(format!("{name}: {e}")),
@@ -592,6 +690,7 @@ pub fn finish_pending_move(root: &Path) -> Option<CleanupReport> {
                 continue;
             }
         }
+        let _ = step("delete", &src);
         match retry_while_held(&deadline, || remove_item(&src)) {
             Ok(()) => report.removed.push(item.clone()),
             Err(e) => report.kept.push(format!("{item}: {e}")),
@@ -614,6 +713,7 @@ pub fn finish_pending_move(root: &Path) -> Option<CleanupReport> {
                 continue;
             }
         }
+        let _ = step("delete", &p);
         if retry_while_held(&deadline, || remove_item(&p)).is_ok() {
             report.removed.push(name);
         }
@@ -625,7 +725,38 @@ pub fn finish_pending_move(root: &Path) -> Option<CleanupReport> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
+
+    thread_local! {
+        /// What was about to happen, and to which file.
+        static STEPS: RefCell<Vec<(&'static str, PathBuf)>> = RefCell::default();
+        /// The name of a file that cannot be flushed.
+        static REFUSED: RefCell<Option<&'static str>> = RefCell::default();
+    }
+
+    pub(super) fn step(what: &'static str, path: &Path) -> std::io::Result<()> {
+        STEPS.with_borrow_mut(|s| s.push((what, path.to_path_buf())));
+        let name = path.file_name().and_then(|n| n.to_str());
+        match REFUSED.with_borrow(|r| what == "flush" && r.is_some() && *r == name) {
+            true => Err(std::io::Error::from_raw_os_error(1)),
+            false => Ok(()),
+        }
+    }
+
+    /// Every file under `dir`, no folders.
+    fn all_files(dir: &Path) -> Vec<PathBuf> {
+        let mut all = Vec::new();
+        for e in fs::read_dir(dir).unwrap() {
+            let e = e.unwrap();
+            match e.file_type().unwrap().is_dir() {
+                true => all.extend(all_files(&e.path())),
+                false => all.push(e.path()),
+            }
+        }
+        all
+    }
 
     fn write(p: &Path, bytes: &[u8]) {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -697,6 +828,114 @@ mod tests {
         assert!(finish_pending_move(&new).is_none());
         // The new copy is intact.
         assert_eq!(fs::read(new.join("logs/diarist.log")).unwrap(), b"line\n");
+    }
+
+    /// Windows writes what it copies some time later. After a power cut a file
+    /// can have its size and nothing in it, so the old one stays until then.
+    #[test]
+    fn nothing_is_deleted_before_its_copy_is_on_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        fake_root(&old);
+        write(&old.join(format!("{DB_FILE}.bak-5")), b"old schema copy");
+        write(&old.join(".window-state.json"), b"{}");
+        // One that may not be written to, as some tools leave their models.
+        let model = |root: &Path| root.join("models/nvidia/x/y.gguf");
+        let allow_writing = |root: &Path, is_allowed: bool| {
+            let mut allowed = fs::metadata(model(root)).unwrap().permissions();
+            allowed.set_readonly(!is_allowed);
+            fs::set_permissions(model(root), allowed).unwrap();
+        };
+        allow_writing(&old, false);
+
+        let plan = plan_move(&old, &new).unwrap();
+        copy_data(&plan, &backup(old.clone()), &mut |_, _| {}).unwrap();
+        let copy = fs::metadata(model(&new)).unwrap();
+        assert!(copy.permissions().readonly());
+        let copied = all_files(&new);
+        assert!(copied.len() >= 9, "{copied:?}");
+        STEPS.with_borrow(|steps| {
+            let flushed = |p: &Path| steps.iter().position(|s| s.0 == "flush" && s.1 == p);
+            // What makes the new folder count comes last.
+            let last = flushed(&new.join(MOVE_MARKER)).expect("the marker is flushed");
+            assert_eq!(last, steps.len() - 1, "{steps:?}");
+            for file in &copied {
+                assert!(flushed(file).is_some(), "{}: {steps:?}", file.display());
+            }
+        });
+
+        // The next launch, which may be the first after a power cut.
+        STEPS.with_borrow_mut(Vec::clear);
+        allow_writing(&old, true);
+        allow_writing(&new, true);
+        assert!(finish_pending_move(&new).is_some());
+        STEPS.with_borrow(|steps| {
+            assert!(steps.len() >= 6 && steps.iter().all(|s| s.0 == "delete"));
+        });
+    }
+
+    /// The power went before the registry had the new folder, and the user went on
+    /// in the old one. If the new one is used after all, the marker in it is old.
+    #[test]
+    fn a_database_that_was_used_after_the_move_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, (written, minutes, stays)) in [
+            // The app that copied closes it when it restarts.
+            (DB_FILE, 1, false),
+            (DB_FILE, 60, true),
+            // What was written last can be in the log beside it only.
+            ("diarist.db-wal", 60, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = |name: &str| dir.path().join(format!("{name}{i}"));
+            let (old, new) = (root("old"), root("new"));
+            fake_root(&old);
+            let plan = plan_move(&old, &new).unwrap();
+            copy_data(&plan, &backup(old.clone()), &mut |_, _| {}).unwrap();
+            let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60 * minutes);
+            let file = fs::OpenOptions::new().write(true).open(old.join(written));
+            file.unwrap().set_modified(later).unwrap();
+            let before = all_files(&old);
+            let r = finish_pending_move(&new).unwrap();
+            let about = format!("{written} {minutes}: {r:?}");
+            assert_eq!(all_files(&old) == before, stays, "{about}");
+            assert_eq!(r.removed.is_empty(), stays, "{about}");
+            assert_eq!(r.kept.len(), usize::from(stays), "{about}");
+            // The user reads that it was left, and that it can have more.
+            let said = r.kept.iter().all(|k| k.contains("may hold newer meetings"));
+            assert!(said, "{about}");
+            // Decided once and for all.
+            assert!(finish_pending_move(&new).is_none(), "{about}");
+        }
+    }
+
+    /// Some network folders and virtual drives do.
+    #[test]
+    fn a_folder_that_refuses_a_flush_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        fake_root(&old);
+        for name in [DB_FILE, "playback.flac", MOVE_MARKER] {
+            REFUSED.set(Some(name));
+            let plan = plan_move(&old, &new).unwrap();
+            let refused = copy_data(&plan, &backup(old.clone()), &mut |_, _| {});
+            let why = refused.unwrap_err().to_string();
+            assert!(why.contains(name) && why.contains("another drive"), "{why}");
+            assert!(!new.exists(), "{name}: the copy is removed");
+            assert!(old.join("audio/01ABC/playback.flac").is_file());
+        }
+        // Without the copy from before an upgrade the move goes on, and the old
+        // one stays.
+        write(&old.join(format!("{DB_FILE}.bak-5")), b"old schema copy");
+        REFUSED.set(Some("diarist.db.bak-5"));
+        let plan = plan_move(&old, &new).unwrap();
+        copy_data(&plan, &backup(old.clone()), &mut |_, _| {}).unwrap();
+        REFUSED.set(None);
+        let r = finish_pending_move(&new).unwrap();
+        assert!(r.kept.iter().any(|k| k.contains("bak-5")), "{r:?}");
+        assert!(old.join("diarist.db.bak-5").is_file());
     }
 
     #[test]

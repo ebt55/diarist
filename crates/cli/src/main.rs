@@ -18,7 +18,7 @@ mod punctuate;
 use diarist_core::audio::capture::{self, DeviceFlow};
 use diarist_core::audio::{find_on_path, ChainDecoder};
 use diarist_core::engine::NemoCliEngine;
-use diarist_core::export::{render, ExportDoc, ExportFormat};
+use diarist_core::export::{render, write_file, ExportDoc, ExportFormat};
 use diarist_core::models::{self, DataPaths, DoctorReport, Manifest};
 use diarist_core::pipeline::{import_file, ImportOptions, ImportRequest, JobQueue};
 use diarist_core::store::{RunStore, SqliteStore, Store};
@@ -334,10 +334,17 @@ impl Ctx {
             paths = paths.with_engine_dir(e);
         }
         let db = cli.db.clone().unwrap_or_else(|| paths.db());
-        let store = SqliteStore::open(&db)?.with_audio_root(paths.audio());
+        let store = SqliteStore::open(&db)
+            .map_err(|e| CliError::Failed(format!("cannot open {}: {e}", db.display())))?;
+        if let Some(backup) = store.migration_backup() {
+            eprintln!(
+                "database upgraded; the copy from before is {}",
+                backup.display()
+            );
+        }
         Ok(Self {
+            store: Arc::new(store.with_audio_root(paths.audio())),
             paths,
-            store: Arc::new(store),
         })
     }
 
@@ -966,7 +973,12 @@ fn show(ctx: &Ctx, id: MeetingId, all: bool) -> CliResult {
             s.merged_into
                 .map(|r| format!("  merged into {r}"))
                 .unwrap_or_default(),
-            if s.needs_review { "  (review)" } else { "" }
+            // Whoever was merged is not asked about any more.
+            if s.needs_review && s.merged_into.is_none() {
+                "  (review)"
+            } else {
+                ""
+            }
         );
     }
     let limit = if all { u32::MAX } else { 20 };
@@ -1011,15 +1023,32 @@ fn export(ctx: &Ctx, id: MeetingId, fmt: ExportFormat, out: Option<&Path>) -> Cl
     let doc = ExportDoc::from_store(&*ctx.store, id)?;
     let text = render(&doc, fmt);
     match out {
-        Some(p) => {
-            if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
-                std::fs::create_dir_all(dir)?;
-            }
-            std::fs::write(p, text)?;
-        }
+        Some(p) => write_file(p, &text)?,
         None => print!("{text}"),
     }
+    // Never in the export itself, and no reason to fail: it is written.
+    match ctx.store.review(id) {
+        Ok(list) => {
+            if let Some(text) = waiting_text(list.names.len() + list.items.len()) {
+                eprintln!("{text}");
+            }
+        }
+        Err(e) => eprintln!("cannot tell what is still to review: {e}"),
+    }
     Ok(())
+}
+
+/// How many corrections and names wait in Review, in the words the app uses
+/// after an export (`exportText` in reviewText.ts).
+fn waiting_text(waiting: usize) -> Option<String> {
+    let what = match waiting {
+        0 => return None,
+        1 => "1 thing is".to_owned(),
+        n => format!("{n} things are"),
+    };
+    Some(format!(
+        "{what} still to review; the file shows what the screen shows"
+    ))
 }
 
 fn gpu_report(ctx: &Ctx) -> Option<DoctorReport> {

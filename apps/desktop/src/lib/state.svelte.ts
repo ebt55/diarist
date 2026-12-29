@@ -1,7 +1,7 @@
 // App-wide state: route, meeting list, open meeting, jobs, toasts, theme.
 // Svelte 5 runes in a module; components import the `app` singleton.
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { api, errorText, langApi, onEvent, onJobEvent, punctApi } from "./api";
+import { api, errorText, langApi, onEvent, onHitsChanged, onJobEvent, punctApi } from "./api";
 import { CPU_NOTICE, isCpuPackage, selectedEngine } from "./cpuNotice";
 import { forgetMeeting } from "./forget";
 import { importSheet } from "./importSheet.svelte";
@@ -12,13 +12,19 @@ import type { JobStage } from "./generated/JobStage";
 import type { MeetingId } from "./generated/MeetingId";
 import type { MeetingSummary } from "./generated/MeetingSummary";
 import type { MissingPart } from "./generated/MissingPart";
+import type { MoveProgress } from "./generated/MoveProgress";
 import type { PostPassView } from "./generated/PostPassView";
 import type { RerunAudio } from "./generated/RerunAudio";
-import { againEndText } from "./processAgain";
+import { inMeeting } from "./correctionText";
+import { notShownText } from "./notShown";
+import { againEndText, shownWord } from "./processAgain";
+import { gaveUpText, notYetText } from "./unfinished";
 import type { SegmentId } from "./generated/SegmentId";
 import type { Settings } from "./generated/Settings";
 import type { StartupReport } from "./generated/StartupReport";
+import type { UnfinishedView } from "./generated/UnfinishedView";
 import { SETTING_DEFAULTS, type SettingKey } from "./generated/settingDefaults";
+import { kept } from "./toasts";
 import {
   BACKFILL_JOB_NAME,
   PUNCT_PROGRESS_EVENT,
@@ -50,7 +56,8 @@ export type Theme = "system" | "light" | "dark";
 
 export interface ToastAction {
   label: string;
-  run: () => void;
+  /** false: it could not be done now, and the message stays. */
+  run: () => unknown;
   /** The meeting the action opens (the toast goes when that meeting is deleted). */
   meetingId?: MeetingId;
 }
@@ -60,6 +67,8 @@ export interface Toast {
   kind: "info" | "success" | "error";
   message: string;
   action?: ToastAction;
+  /** Until it is dismissed (`kept`). */
+  stays?: boolean;
 }
 
 export interface Job {
@@ -91,6 +100,10 @@ export interface ConfirmRequest {
   message: string;
   confirmLabel: string;
   danger: boolean;
+  /** Enter means Cancel, for a question the user did not ask for. */
+  cancelFirst?: boolean;
+  /** Instead of "Cancel". */
+  cancelLabel?: string;
   resolve: (ok: boolean) => void;
 }
 
@@ -113,6 +126,8 @@ class AppState {
   readonly meetings = $derived(sortMeetings(this.#meetingRows, parseSort(this.setting("library.sort"))));
   meetingsLoaded = $state(false);
   meetingsError = $state<string | null>(null);
+  /** Another number whenever what a search finds can have changed: an open one is asked again. */
+  hitsRev = $state(0);
   openId = $state<MeetingId | null>(null);
   focus = $state.raw<FocusRequest | null>(null);
   settings = $state<Settings>({});
@@ -120,6 +135,8 @@ class AppState {
   toasts = $state<Toast[]>([]);
   jobs = $state<Job[]>([]);
   confirmRequest = $state.raw<ConfirmRequest | null>(null);
+  /** The data folder is being moved ("done": it waits for the restart). Nothing may be changed meanwhile (`MoveCover`). */
+  moving = $state.raw<MoveProgress | "done" | null>(null);
   helpOpen = $state(false);
   /** A Settings field to scroll to when Settings opens (`set-<name>`), from a checklist fix. */
   settingsAnchor = $state<string | null>(null);
@@ -163,6 +180,7 @@ class AppState {
       })
       .catch(() => {});
     this.ready = Promise.all([meetings, settings]).then(() => {});
+    onHitsChanged(() => this.hitsRev++);
     void onJobEvent((e) => this.#onJob(e));
     void onEvent<PunctProgress>(PUNCT_PROGRESS_EVENT, (p) => this.#onPunctProgress(p));
     // After the first paint data: the check scans the models folder.
@@ -209,15 +227,25 @@ class AppState {
       this.toast("info", `Recovered at launch: ${what}`, details);
       void this.refreshMeetings();
     }
+    void this.#tellNotRecovered();
     if (r.recovery_error) this.toast("error", `Crash recovery could not run: ${r.recovery_error}`, details);
     if (r.moved_from) {
       this.toast(
         "success",
         r.move_kept.length === 0
           ? `Data folder moved. The old copy in ${r.moved_from} was removed.`
-          : `Data folder moved. Some items stayed in ${r.moved_from}.`,
+          : `Data folder moved. The old one in ${r.moved_from} was not removed completely.`,
         details,
       );
+    }
+  }
+
+  /** The report does not name those that launch could not finish. They are in the live state, and wait for the user. */
+  async #tellNotRecovered(): Promise<void> {
+    const now = await api.recordingStatus().catch(() => null);
+    for (const u of now?.state.unfinished ?? []) {
+      const id = u.meeting_id;
+      if (!u.retrying && !u.finishing) this.toast("error", gaveUpText(u), { label: "Open", run: () => this.open(id), meetingId: id });
     }
   }
 
@@ -228,6 +256,8 @@ class AppState {
     } catch (e) {
       this.meetingsError = errorText(e);
     }
+    // A job, a recovery or another program, whose changes come without a command from here.
+    this.hitsRev++;
   }
 
   /** Patches one row locally (title, pin) without refetching 500 rows. */
@@ -295,10 +325,12 @@ class AppState {
 
   // ---- Toasts and dialogs --------------------------------------------------
 
-  toast(kind: Toast["kind"], message: string, action?: ToastAction): void {
+  /** `ms`: how long it stays; null: until it is dismissed (with the id this returns). */
+  toast(kind: Toast["kind"], message: string, action?: ToastAction, ms: number | null = TOAST_MS[kind]): number {
     const id = ++this.#toastId;
-    this.toasts = [...this.toasts.slice(-3), { id, kind, message, action }];
-    setTimeout(() => this.dismiss(id), TOAST_MS[kind]);
+    this.toasts = kept([...this.toasts, { id, kind, message, action, stays: ms === null }]);
+    if (ms !== null) setTimeout(() => this.dismiss(id), ms);
+    return id;
   }
 
   dismiss(id: number): void {
@@ -323,13 +355,15 @@ class AppState {
     return CPU_NOTICE;
   }
 
-  /** Error toast with a "Show log" action that opens Diagnostics. */
-  error(message: string): void {
+  /** Error toast with a "Show log" action that opens Diagnostics; its id. `shown`: with names, which do not go into the log. */
+  error(message: string, shown = message): number {
     void api.log("error", message);
-    this.toast("error", message, { label: "Show log", run: () => (this.route = "diagnostics") });
+    return this.toast("error", shown, { label: "Show log", run: () => (this.route = "diagnostics") });
   }
 
   confirm(opts: Omit<ConfirmRequest, "resolve">): Promise<boolean> {
+    // The one it takes the place of would wait for its answer for ever.
+    this.confirmRequest?.resolve(false);
     return new Promise((resolve) => {
       this.confirmRequest = {
         ...opts,
@@ -392,6 +426,9 @@ class AppState {
     return this.postPasses.find((p) => p.meeting_id === id) ?? null;
   }
 
+  /** As in live.svelte.ts, which says it here. */
+  unfinished: readonly UnfinishedView[] = [];
+
   setPostPasses(list: PostPassView[]): void {
     this.postPasses = list;
     for (const p of list) {
@@ -414,11 +451,7 @@ class AppState {
     if (this.#endedJobs.has(jobId)) return;
     if (again) this.#againJobs.set(jobId, again);
     this.#upsertJob(jobId, { kind: "postpass", meetingId, name: title || "Recording" });
-    if (this.postPassErrors.has(meetingId)) {
-      const next = new Map(this.postPassErrors);
-      next.delete(meetingId);
-      this.postPassErrors = next;
-    }
+    this.#noteFailure(meetingId, null);
   }
 
   // ---- Import jobs ---------------------------------------------------------
@@ -503,18 +536,21 @@ class AppState {
     const again = this.#againJobs.get(e.job_id) ?? null;
     this.#againJobs.delete(e.job_id);
     if (job?.kind === "postpass" || pp || again) {
-      this.#postPassEnded(e, job?.meetingId ?? pp?.meeting_id ?? null, pp?.title || job?.name || "Recording", again);
+      void this.#postPassEnded(e, job?.meetingId ?? pp?.meeting_id ?? null, pp?.title || job?.name || "Recording", again);
       return;
     }
     if (e.type === "done") {
       const meetingId = e.meeting_id;
-      void this.refreshMeetings().then(() => {
+      void this.refreshMeetings().then(async () => {
         const title = this.meetings.find((m) => m.id === meetingId)?.title || name;
-        this.toast("success", `Imported "${title}"`, { label: "Open", run: () => this.open(meetingId), meetingId });
+        const open = { label: "Open", run: () => this.open(meetingId), meetingId };
+        if (e.note) this.toast("info", inMeeting(title, e.note), open, null);
+        else if (await this.#isNotShown(meetingId)) this.toast("info", notShownText(title), open);
+        else this.toast("success", `Imported "${title}"`, open);
       });
       return;
     }
-    void this.refreshMeetings();
+    const refreshed = this.refreshMeetings();
     if (e.type === "cancelled") {
       this.toast("info", `Import of ${name} cancelled`);
     } else if (e.message === UNKNOWN_TOKENS_NOTICE && e.meeting_id !== null) {
@@ -524,29 +560,61 @@ class AppState {
       void api.log("warn", `import of ${name}: ${e.message}`);
       this.toast("error", `${name}: ${e.message}`, { label: "Open", run: () => this.open(id), meetingId: id });
     } else {
-      if (e.meeting_id !== null) this.#noteFailure(e.meeting_id, e.message);
-      this.error(`Import of ${name} failed: ${e.message}`);
+      const id = e.meeting_id;
+      if (id !== null) this.#noteFailure(id, e.message);
+      void refreshed.then(() => {
+        const m = this.meetings.find((m) => m.id === id);
+        if (m?.status !== "done") return this.error(`Import of ${name} failed: ${e.message}`);
+        // The transcript is there, only not on screen yet: the page of the meeting offers it.
+        void api.log("warn", `import: ${e.message}`);
+        const open = { label: "Open", run: () => this.open(m.id), meetingId: m.id };
+        this.toast("info", notShownText(m.title || name), open);
+      });
     }
   }
 
-  /** Keeps why a job for meeting `id` failed, for the meeting's banner (this session). */
-  #noteFailure(id: MeetingId, message: string): void {
+  /** The import is done, but its transcript could not be shown. */
+  async #isNotShown(id: MeetingId): Promise<boolean> {
+    return (await api.pendingRun(id).catch(() => null)) !== null;
+  }
+
+  /** Keeps why a job for meeting `id` failed, for the meeting's banner (this session). Null: the last one did not fail. */
+  #noteFailure(id: MeetingId, message: string | null): void {
     const next = new Map(this.postPassErrors);
-    next.set(id, message);
+    if (message === null) next.delete(id);
+    else next.set(id, message);
     this.postPassErrors = next;
   }
 
   /**
-   * How a post-pass ended, told once. `again`: a "Process again" job and the audio it read; from
+   * How a post-pass ended, told once. With a `note` something is left all the same, and only the
+   * note is told, open meeting or not. `again`: a "Process again" job and the audio it read; from
    * the FLAC the meeting stays done with its current transcript whatever happens (the new run
    * becomes current only once nothing can fail), so it is said even with the meeting open.
    */
-  #postPassEnded(e: JobEvent, meetingId: MeetingId | null, title: string, again: RerunAudio | null = null): void {
-    void this.refreshMeetings();
+  async #postPassEnded(e: JobEvent, meetingId: MeetingId | null, title: string, again: RerunAudio | null = null): Promise<void> {
+    const refreshed = this.refreshMeetings();
     const id = e.type === "done" ? e.meeting_id : (meetingId ?? ("meeting_id" in e ? e.meeting_id : null));
-    if (e.type === "error" && id !== null) this.#noteFailure(id, e.message);
+    if (id !== null) this.#noteFailure(id, e.type === "error" ? e.message : null);
     const open = id !== null && this.openId === id && this.route === "library";
     const openAction = !open && id !== null ? { label: "Open", run: () => this.open(id), meetingId: id } : undefined;
+    if (e.type === "done" && e.note) {
+      // Nothing else may say it, and he can be away when the job ends.
+      this.toast("info", open ? e.note : inMeeting(title, e.note), openAction, null);
+      return;
+    }
+    if (e.type === "error" && id !== null) {
+      // That the meeting is not finished can be told right after it.
+      await refreshed;
+      const left = this.unfinished.find((u) => u.meeting_id === id);
+      if (left) {
+        void api.log("warn", `post-pass of meeting ${id}, not finished: ${e.message}`);
+        if (open) return;
+        if (left.retrying) this.toast("info", notYetText(title, e.message), openAction);
+        else this.toast("error", gaveUpText(left, title), openAction);
+        return;
+      }
+    }
     if (again && e.type !== "progress") {
       if (e.type === "error") void api.log("error", `process again of ${title} failed: ${e.message}`);
       const t = againEndText(e.type, title, again, e.type === "error" ? e.message : "", open);
@@ -557,22 +625,27 @@ class AppState {
       if (!open && id !== null) {
         this.toast("success", `"${title}" is final`, { label: "Open", run: () => this.open(id), meetingId: id });
       }
-    } else if (e.type === "cancelled") {
-      this.toast("info", `Post-pass of "${title}" cancelled; the live transcript stays`);
+      return;
+    }
+    if (e.type === "progress") return;
+    const shown = id === null ? null : await api.getMeeting(id).catch(() => null);
+    const stays = `the ${shownWord(shown?.current_run?.kind)} transcript stays`;
+    if (e.type === "cancelled") {
+      this.toast("info", `Finalizing "${title}" was cancelled; ${stays}`);
     } else if (e.type === "error" && e.message === UNKNOWN_TOKENS_NOTICE) {
       // The meeting's banner says it too, with Retry (the WAVs stay).
       void api.log("warn", `post-pass of ${title}: ${e.message}`);
       if (!open) {
-        this.toast("error", `"${title}": ${e.message} The live transcript stays.`, {
+        this.toast("error", `"${title}": ${e.message} T${stays.slice(1)}.`, {
           label: id !== null ? "Open" : "Show log",
           run: () => (id !== null ? this.open(id) : (this.route = "diagnostics")),
           meetingId: id ?? undefined,
         });
       }
-    } else if (e.type === "error") {
+    } else {
       void api.log("error", `post-pass of ${title} failed: ${e.message}`);
       if (!open) {
-        this.toast("error", `Finalizing "${title}" failed; the live transcript stays`, {
+        this.toast("error", `Finalizing "${title}" failed; ${stays}`, {
           label: id !== null ? "Open" : "Show log",
           run: () => (id !== null ? this.open(id) : (this.route = "diagnostics")),
           meetingId: id ?? undefined,
@@ -681,7 +754,7 @@ class AppState {
 export const app = new AppState();
 
 /** True when a key event should be left to a text field. */
-export function isTyping(e: KeyboardEvent): boolean {
+export function isTyping(e: Event): boolean {
   const t = e.target as HTMLElement | null;
   if (!t) return false;
   if (t.isContentEditable) return true;

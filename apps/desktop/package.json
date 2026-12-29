@@ -1,7 +1,7 @@
 {
   "name": "diarist-desktop",
   "private": true,
-  "version": "0.1.0-beta.7",
+  "version": "0.1.0-beta.8",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -10,6 +10,7 @@
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "test": "bun test tests",
+    "test:screen": "vite build --config tests/screen/vite.config.ts && bun tests/screen/run.ts",
     "tauri": "tauri"
   },
   "dependencies": {

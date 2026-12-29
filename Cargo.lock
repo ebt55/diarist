@@ -1135,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "diarist"
-version = "0.1.0-beta.7"
+version = "0.1.0-beta.8"
 dependencies = [
  "diarist-core",
  "log",
@@ -1160,12 +1160,13 @@ dependencies = [
 
 [[package]]
 name = "diarist-cli"
-version = "0.1.0-beta.7"
+version = "0.1.0-beta.8"
 dependencies = [
  "clap",
  "ctrlc",
  "diarist-core",
  "hound",
+ "rusqlite",
  "rustfft",
  "serde_json",
  "tempfile",
@@ -1175,7 +1176,7 @@ dependencies = [
 
 [[package]]
 name = "diarist-core"
-version = "0.1.0-beta.7"
+version = "0.1.0-beta.8"
 dependencies = [
  "flac-codec",
  "futures-util",

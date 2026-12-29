@@ -254,6 +254,26 @@ string_enum! {
     EditKind, "edit kind" {
         /// Words in the range belong to another speaker.
         Reassign => "reassign",
+        /// Words were replaced, added or deleted.
+        Text => "text",
+        /// A line was cut in two.
+        Split => "split",
+        /// Two lines were put together.
+        Join => "join",
+    }
+}
+
+string_enum! {
+    /// What became of an edit on a run (`edit_runs.state`).
+    EditState, "edit state" {
+        /// It counts there.
+        Applied => "applied",
+        /// It counts there, and the user should look at it.
+        Check => "check",
+        /// Its place was not found, or not looked for.
+        Unplaced => "unplaced",
+        /// The user took it back.
+        Undone => "undone",
     }
 }
 
@@ -462,6 +482,9 @@ pub struct Segment {
     pub text: String,
     /// Display order within the run.
     pub seq: i64,
+    /// The channel the words were recorded on. It stays when the line goes to
+    /// a speaker of another channel.
+    pub channel: Channel,
 }
 
 /// The atomic transcript unit (`words`).
@@ -486,6 +509,13 @@ pub struct Word {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub raw_text: Option<String>,
+    /// The user typed this word.
+    #[serde(default)]
+    pub edited: bool,
+    /// What stands before the word in its line; absent: one space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sep: Option<String>,
 }
 
 impl Word {
@@ -569,24 +599,24 @@ pub struct LiveUtterance {
     pub words: Vec<EngineWord>,
 }
 
-/// Target of a reassign edit (`edits.payload`).
+/// To whom a line was moved, in `edits.payload` of a move from before
+/// corrections had places.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReassignTarget {
     pub to_display_name: Option<String>,
     pub to_engine_label: Option<String>,
 }
 
-/// A time-ranged user edit that is replayed onto new runs (`edits`).
+/// What became of one edit on one run (`edit_runs`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Edit {
-    pub id: i64,
-    pub meeting_id: MeetingId,
-    pub kind: EditKind,
-    pub channel: Channel,
-    pub start_ms: i64,
-    pub end_ms: i64,
-    pub payload: ReassignTarget,
-    pub created_at: i64,
+pub struct EditRun {
+    pub edit_id: i64,
+    pub run_id: RunId,
+    pub state: EditState,
+    /// Why it is not applied.
+    pub reason: Option<String>,
+    /// JSON: the words it sits on, or last sat on for sure.
+    pub place: Option<String>,
 }
 
 #[cfg(test)]
@@ -625,7 +655,14 @@ mod tests {
             ["live", "file", "post_pass", "rediarize", "refuse"]
         );
         assert_eq!(strings(RunStatus::ALL), ["running", "done", "failed"]);
-        assert_eq!(strings(EditKind::ALL), ["reassign"]);
+        assert_eq!(
+            strings(EditKind::ALL),
+            ["reassign", "text", "split", "join"]
+        );
+        assert_eq!(
+            strings(EditState::ALL),
+            ["applied", "check", "unplaced", "undone"]
+        );
         assert_eq!(
             strings(ModelRole::ALL),
             [
@@ -731,6 +768,8 @@ mod tests {
             margin: None,
             overlap: false,
             raw_text: None,
+            edited: false,
+            sep: None,
         };
         let run2: TranscriptRun =
             serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();

@@ -2,7 +2,9 @@
   // Toasts (with the crash notice and the recommended-downloads notice at
   // the bottom of their stack, clear of the page header), the confirm dialog,
   // the shortcut sheet and the drop overlay.
-  import { app } from "../lib/state.svelte";
+  import { tick } from "svelte";
+  import { isUnfocused } from "../lib/focus";
+  import { app, type Toast } from "../lib/state.svelte";
   import CrashNotice from "./CrashNotice.svelte";
   import DownloadsNotice from "./DownloadsNotice.svelte";
   import Icon from "./Icon.svelte";
@@ -12,15 +14,34 @@
 
   $effect(() => {
     if (!dialog) return;
-    if (app.confirmRequest && !dialog.open) dialog.showModal();
+    const req = app.confirmRequest;
     // Answered elsewhere (a second Ctrl+Alt+R confirms "Stop recording?").
-    else if (!app.confirmRequest && dialog.open) dialog.close();
+    if (!req) return dialog.close();
+    if (!dialog.open) dialog.showModal();
+    // Also when it takes the place of another question.
+    dialog.querySelector<HTMLElement>(req.cancelFirst ? ".cancel" : ".confirm")?.focus();
   });
   $effect(() => {
     if (!help) return;
     if (app.helpOpen && !help.open) help.showModal();
     if (!app.helpOpen && help.open) help.close();
   });
+
+  /** The message goes once its button has done what it says. */
+  function press(t: Toast) {
+    if (t.action?.run() !== false) dismiss(t);
+  }
+
+  /** The button that had the focus goes with it: then the list has it. */
+  function dismiss(t: Toast) {
+    app.dismiss(t.id);
+    void tick().then(() => {
+      for (const id of ["transcript", "meeting-list"]) if (isUnfocused()) document.getElementById(id)?.focus();
+    });
+  }
+
+  /** With the mouse, the focus stays where the user works. */
+  const keepFocus = (e: MouseEvent) => e.preventDefault();
 
   const SHORTCUTS: [string, [string, string][]][] = [
     [
@@ -52,6 +73,7 @@
       "Playback",
       [
         ["Space", "Play or pause"],
+        ["F8", "Play or pause, also while typing in a line"],
         ["← →", "Skip 5 s (Shift: 15 s)"],
         ["[ ]", "Slower / faster"],
         ["M", "Channels: mix, mic, system"],
@@ -61,19 +83,29 @@
     [
       "Meeting",
       [
-        ["↑ ↓", "Move between segments"],
-        ["Enter", "Play from the segment"],
-        ["R", "Rename the segment's speaker"],
+        ["↑ ↓", "Move between lines"],
+        ["Enter", "Play from the line"],
+        ["R", "Rename the line's speaker"],
         ["L / H", "Next / previous line by the same speaker"],
-        ["1 – 9", "Give the segment to speaker N"],
-        ["S", "Split the segment at the playhead"],
-        ["Shift F10", "Segment menu (reassign, split)"],
+        ["Shift F10", "Line menu"],
         ["G", "Go to the speaker legend (L / H there jump to that speaker)"],
         ["F2", "Edit the title"],
         ["P", "Pin or unpin the audio"],
         ["F", "Follow playback on or off"],
         ["Ctrl E", "Export"],
         ["Ctrl Delete", "Delete meeting"],
+      ],
+    ],
+    [
+      "Corrections",
+      [
+        ["E", "Edit the text of the line (Enter saves, Esc leaves)"],
+        ["1 – 9", "Move the line to speaker N"],
+        ["0", "Move the line to another speaker, also a new one"],
+        ["S", "Split the line, from the playhead on if it is there"],
+        ["Shift J", "Join the line with the next one"],
+        ["Ctrl Z", "Undo the last correction"],
+        ["V", "Review: what a new transcript left open"],
       ],
     ],
     [
@@ -95,17 +127,9 @@
     <div class="toast {t.kind}" role={t.kind === "error" ? "alert" : "status"}>
       <span class="msg">{t.message}</span>
       {#if t.action}
-        {@const action = t.action}
-        <button
-          type="button"
-          class="link"
-          onclick={() => {
-            app.dismiss(t.id);
-            action.run();
-          }}>{action.label}</button
-        >
+        <button type="button" class="link" onmousedown={keepFocus} onclick={() => press(t)}>{t.action.label}</button>
       {/if}
-      <button type="button" class="x" aria-label="Dismiss" onclick={() => app.dismiss(t.id)}>
+      <button type="button" class="x" aria-label="Dismiss" onmousedown={keepFocus} onclick={() => dismiss(t)}>
         <Icon name="close" size={14} />
       </button>
     </div>
@@ -118,6 +142,7 @@
   bind:this={dialog}
   class="modal"
   aria-labelledby="confirm-title"
+  aria-describedby="confirm-text"
   oncancel={(e) => {
     e.preventDefault();
     dialog?.close();
@@ -136,21 +161,19 @@
   {#if app.confirmRequest}
     {@const req = app.confirmRequest}
     <h2 id="confirm-title">{req.title}</h2>
-    <p>{req.message}</p>
+    <p id="confirm-text">{req.message}</p>
     <div class="buttons">
       <button
         type="button"
-        class="btn"
+        class="btn cancel"
         onclick={() => {
           dialog?.close();
           req.resolve(false);
-        }}>Cancel</button
+        }}>{req.cancelLabel ?? "Cancel"}</button
       >
-      <!-- svelte-ignore a11y_autofocus -->
       <button
         type="button"
         class="btn confirm {req.danger ? 'btn-danger' : 'btn-primary'}"
-        autofocus
         onclick={() => {
           dialog?.close();
           req.resolve(true);
@@ -264,8 +287,11 @@
     font-size: 16px;
   }
   .modal p {
+    max-height: 50vh;
     margin: 0 0 16px;
+    overflow-y: auto;
     color: var(--fg-muted);
+    white-space: pre-line;
   }
   .buttons {
     display: flex;

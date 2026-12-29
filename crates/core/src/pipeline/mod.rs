@@ -14,10 +14,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
-use crate::types::JobId;
+use crate::store::{Completion, Expect};
+use crate::types::{JobId, MeetingStatus, RunKind, RunStatus, Source};
 
 mod import;
 
+pub(crate) use import::{complete, insist, NOT_SHOWN};
 pub use import::{import_file, ImportOptions, MIN_FREE_BYTES};
 
 /// What the user asked to import. Language, retention of intermediates and
@@ -37,6 +39,11 @@ pub struct ImportRequest {
 /// become `failed`, so the library stops showing them as busy. Returns
 /// their ids and titles. Call it before the first import is queued.
 ///
+/// An import that had its transcript stored is `done`, whatever its status
+/// says, and is shown if it is not. If that cannot be done now it waits for
+/// the next start. It is not returned: nobody has to import a file again
+/// whose transcript is there.
+///
 /// Also deletes the runs an interrupted punctuation rebuild or Restore left
 /// half-built ([`crate::punct::rebuild::sweep_interrupted_rebuilds`]; only
 /// logged, nothing for the user to do), because this runs at every launch
@@ -44,7 +51,6 @@ pub struct ImportRequest {
 pub fn recover_interrupted_imports(
     store: &dyn crate::store::RunStore,
 ) -> crate::Result<Vec<(crate::types::MeetingId, String)>> {
-    use crate::types::{MeetingStatus, Source};
     match crate::punct::rebuild::sweep_interrupted_rebuilds(store) {
         Ok(gone) if !gone.is_empty() => {
             log::warn!("deleted {} half-built rebuilt runs: {gone:?}", gone.len())
@@ -54,12 +60,63 @@ pub fn recover_interrupted_imports(
     }
     let mut out = Vec::new();
     for m in store.list_meetings()? {
-        if m.source == Source::File && m.status == MeetingStatus::Processing {
-            store.set_meeting_status(m.id, MeetingStatus::Failed)?;
+        if m.source != Source::File {
+            continue;
+        }
+        let is_busy = m.status == MeetingStatus::Processing;
+        let status = match has_transcript(store, m.id) {
+            Ok(true) => MeetingStatus::Done,
+            Ok(false) if is_busy => MeetingStatus::Failed,
+            Ok(false) => continue,
+            Err(e) => {
+                log::error!("checking the import of meeting {} failed: {e}", m.id);
+                continue;
+            }
+        };
+        if m.status != status {
+            store.set_meeting_status(m.id, status)?;
+        }
+        if status == MeetingStatus::Failed {
             out.push((m.id, m.title));
         }
     }
     Ok(out)
+}
+
+/// Whether an import has its transcript; one that is not shown yet is shown,
+/// if possible. It is written in one transaction, so a run with words has
+/// all of them; without words it can still be a recording in which nobody
+/// spoke, if the run is marked as done.
+fn has_transcript(
+    store: &dyn crate::store::RunStore,
+    meeting: crate::types::MeetingId,
+) -> crate::Result<bool> {
+    if store.get_meeting(meeting)?.current_run.is_some() {
+        return Ok(true);
+    }
+    let mut finished = None;
+    for run in store.list_runs(meeting)? {
+        // The words of a live run arrive bit by bit.
+        if run.kind == RunKind::File
+            && (run.status == RunStatus::Done || !store.run_segments(run.id)?.is_empty())
+        {
+            finished = Some(run);
+        }
+    }
+    let Some(run) = finished else {
+        return Ok(false);
+    };
+    match store.complete_run(meeting, run.id, Expect::Nothing) {
+        Ok(Completion::Shown(_)) => log::info!(
+            "meeting {meeting}: the finished run {} is shown now",
+            run.id
+        ),
+        Ok(Completion::Pending(why) | Completion::Deleted(why)) => {
+            log::warn!("meeting {meeting}: run {} waits: {why:?}", run.id)
+        }
+        Err(e) => log::error!("meeting {meeting}: run {} cannot be shown: {e}", run.id),
+    }
+    Ok(true)
 }
 
 /// The log of the most recent engine job under `audio_root`
@@ -320,6 +377,10 @@ fn worker_loop(shared: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::watched::Watched;
+    use crate::store::{MemoryStore, NewMeeting, RunStore, SqliteStore, StoreError};
+    use crate::transcript::{build_transcript, SegmentOptions, TranscriptWord};
+    use crate::types::Channel;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
     use std::time::Duration;
@@ -330,8 +391,7 @@ mod tests {
 
     #[test]
     fn interrupted_imports_become_failed() {
-        use crate::store::{MemoryStore, NewMeeting, Store};
-        use crate::types::{MeetingStatus, Source};
+        use crate::store::Store;
         let store = MemoryStore::new();
         let new = |title: &str, source: Source, status: MeetingStatus| {
             store
@@ -361,6 +421,157 @@ mod tests {
         );
         assert_eq!(status(done), MeetingStatus::Done);
         assert!(recover_interrupted_imports(&store).unwrap().is_empty());
+    }
+
+    /// Imports as a crash can leave them, and what the next start makes of
+    /// them. The transcript is stored whole or not at all.
+    fn after_a_crash(store: &dyn RunStore) {
+        let run = |m, kind, words: bool, status| {
+            let run = store.create_run(m, kind, serde_json::json!({})).unwrap().id;
+            let said = TranscriptWord {
+                channel: Channel::Source,
+                start_ms: 0,
+                end_ms: 300,
+                text: "hello".into(),
+                confidence: None,
+                speaker: "spk_0".into(),
+                raw_label: None,
+                raw_text: None,
+                margin: None,
+                overlap: false,
+            };
+            let said = if words { vec![said] } else { vec![] };
+            let said = build_transcript(&said, &SegmentOptions::default());
+            store.insert_transcript(run, &said).unwrap();
+            if status != RunStatus::Running {
+                store.finish_run(run, status).unwrap();
+            }
+            run
+        };
+        let meeting = |title: &str, source, status| {
+            let new = NewMeeting {
+                title: title.into(),
+                source,
+                source_path: None,
+                language: "en".into(),
+                diarize_mic: false,
+                started_at: 1,
+                status,
+            };
+            store.create_meeting(new).unwrap().id
+        };
+        use MeetingStatus::{Done, Failed, Processing};
+        let busy = |title: &str| meeting(title, Source::File, Processing);
+
+        // Finished, and shown now.
+        let not_marked = busy("before it was marked as finished");
+        run(not_marked, RunKind::File, true, RunStatus::Running);
+        let not_shown = busy("before it was shown");
+        run(not_shown, RunKind::File, true, RunStatus::Done);
+        let silent = busy("nobody said anything");
+        run(silent, RunKind::File, false, RunStatus::Done);
+        let shown = busy("shown, but the meeting was not marked");
+        let of_shown = run(shown, RunKind::File, true, RunStatus::Done);
+        store.set_current_run(shown, of_shown).unwrap();
+        let told = meeting("could not be shown", Source::File, Failed);
+        run(told, RunKind::File, true, RunStatus::Done);
+        // Not finished.
+        let no_words = busy("before the transcript was stored");
+        run(no_words, RunKind::File, false, RunStatus::Running);
+        let no_run = busy("before the engine ran");
+        let failed = meeting("the engine failed", Source::File, Failed);
+        run(failed, RunKind::File, false, RunStatus::Failed);
+        // No import: the words of a live run arrive bit by bit.
+        let live = meeting("live", Source::Live, Processing);
+        run(live, RunKind::Live, true, RunStatus::Running);
+        let of_live = busy("a live run");
+        run(of_live, RunKind::Live, true, RunStatus::Running);
+
+        let mut again = recover_interrupted_imports(store).unwrap();
+        again.sort();
+        let again: Vec<_> = again.into_iter().map(|(m, _)| m).collect();
+        assert_eq!(again, [no_words, no_run, of_live]);
+        let now = |m| {
+            let d = store.get_meeting(m).unwrap();
+            let words = store.get_words(m, i64::MIN, i64::MAX).unwrap().len();
+            let run = d.current_run.map(|r| r.status);
+            (d.meeting.status, run, words)
+        };
+        for m in [not_marked, not_shown, shown, told] {
+            assert_eq!(now(m), (Done, Some(RunStatus::Done), 1), "meeting {m}");
+        }
+        assert_eq!(now(silent), (Done, Some(RunStatus::Done), 0));
+        for m in [no_words, no_run, failed, of_live] {
+            assert_eq!(now(m), (Failed, None, 0), "meeting {m}");
+        }
+        assert_eq!(now(live), (Processing, None, 0));
+
+        let all = || {
+            let meetings = store.list_meetings().unwrap();
+            let all = meetings
+                .iter()
+                .map(|m| (store.get_meeting(m.id), store.list_runs(m.id)));
+            format!("{:?}", all.collect::<Vec<_>>())
+        };
+        let before = all();
+        assert!(recover_interrupted_imports(store).unwrap().is_empty());
+        assert_eq!(all(), before);
+    }
+
+    #[test]
+    fn a_finished_import_is_shown_at_the_next_start() {
+        after_a_crash(&SqliteStore::open_in_memory().unwrap());
+        after_a_crash(&MemoryStore::new());
+    }
+
+    /// The switch fails at the next start, too. The import is done all the
+    /// same, nobody is told to do it again, and the start after it shows the
+    /// transcript. Other meetings are not held up.
+    fn cannot_be_shown_yet(store: &dyn RunStore) {
+        let new = |title: &str| {
+            let new = NewMeeting {
+                title: title.into(),
+                source: Source::File,
+                source_path: None,
+                language: "en".into(),
+                diarize_mic: false,
+                started_at: 1,
+                status: MeetingStatus::Processing,
+            };
+            let m = store.create_meeting(new).unwrap().id;
+            let run = store.create_run(m, RunKind::File, serde_json::json!({}));
+            (m, run.unwrap().id)
+        };
+        let (kept, run) = new("kept");
+        store.finish_run(run, RunStatus::Done).unwrap();
+        let (gone, _) = new("not finished");
+        let writes = Mutex::new(Vec::new());
+        let full = Watched::new(store, |write| {
+            writes.lock().unwrap().push(write);
+            match write {
+                "complete_run" => Err(StoreError::Backend("the disk is full".into())),
+                _ => Ok(()),
+            }
+        });
+        let status = |m| store.get_meeting(m).unwrap().meeting.status;
+        let failed = recover_interrupted_imports(&full).unwrap();
+        assert_eq!(failed, [(gone, "not finished".to_owned())]);
+        let statuses = [MeetingStatus::Done, MeetingStatus::Failed];
+        assert_eq!([status(kept), status(gone)], statuses);
+        let shown = || store.get_meeting(kept).unwrap().current_run.map(|r| r.id);
+        assert_eq!(shown(), None);
+        writes.lock().unwrap().clear();
+        assert!(recover_interrupted_imports(&full).unwrap().is_empty());
+        assert_eq!(*writes.lock().unwrap(), ["complete_run"]);
+        assert!(recover_interrupted_imports(store).unwrap().is_empty());
+        assert_eq!(shown(), Some(run));
+        assert_eq!([status(kept), status(gone)], statuses);
+    }
+
+    #[test]
+    fn a_finished_import_that_cannot_be_shown_waits_for_the_start_after() {
+        cannot_be_shown_yet(&SqliteStore::open_in_memory().unwrap());
+        cannot_be_shown_yet(&MemoryStore::new());
     }
 
     #[test]

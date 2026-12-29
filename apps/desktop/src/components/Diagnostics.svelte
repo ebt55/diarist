@@ -214,14 +214,14 @@
         {#each st.recovered as r (r.meeting_id)}
           <li>
             <button type="button" class="link" onclick={() => app.open(r.meeting_id)}>{r.title || "Untitled meeting"}</button>
-            (interrupted {r.was}): {r.action}
+            (interrupted while {r.was === "recording" ? "recording" : "finalizing"}): {r.action}
           </li>
         {/each}
         {#if st.recovery_error}<li class="error">Crash recovery could not run: {st.recovery_error}</li>{/if}
         {#if st.moved_from}
           <li>
             The data folder was moved; the old copy in <code>{st.moved_from}</code>
-            {st.move_kept.length === 0 ? "was removed." : `was partly kept: ${st.move_kept.join("; ")}`}
+            {st.move_kept.length === 0 ? "was removed." : `was not removed completely: ${st.move_kept.join("; ")}.`}
           </li>
         {/if}
       </ul>

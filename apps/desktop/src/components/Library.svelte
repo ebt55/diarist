@@ -7,7 +7,11 @@
   import type { MeetingSummary } from "../lib/generated/MeetingSummary";
   import type { JobStage } from "../lib/generated/JobStage";
   import { SORT_OPTIONS, parseSort, sortsByAdded } from "../lib/librarySort";
+  import { OPEN_UNSAVED, UNSAVED_MARK } from "../lib/correctionText";
+  import { drafts } from "../lib/drafts.svelte";
+  import type { MeetingId } from "../lib/generated/MeetingId";
   import { live } from "../lib/live.svelte";
+  import { inOldOrder, sameHit } from "../lib/searchHits";
   import { punctJobStage } from "../lib/punctuation";
   import { app } from "../lib/state.svelte";
   import { UNFINISHED_CHIP } from "../lib/unfinished";
@@ -37,27 +41,47 @@
   const byAdded = $derived(sortsByAdded(sort));
   const cursorMeeting = $derived(app.meetings[cursor]);
 
-  // Debounced search; stale responses are dropped.
+  /** For new words. Asked again, it goes on unseen. */
+  const waiting = $derived(searching && searchedQuery !== query.trim());
+  /** Which search is the newest; only its answer counts. */
+  let asked = 0;
+  /** The message about the last search that failed. */
+  let failure = -1;
+
+  // Debounced; for new words, and again when the hits can have changed.
   $effect(() => {
     const q = query.trim();
+    const turn = ++asked;
     if (!q) {
       hits = [];
       searchedQuery = "";
+      searching = false;
       return;
     }
+    void app.hitsRev;
     const timer = setTimeout(async () => {
       searching = true;
       try {
-        const result = await api.search(q, 100);
-        if (query.trim() === q) {
-          hits = result;
-          searchedQuery = q;
-          hitCursor = 0;
-        }
+        const found = await api.search(q, 100);
+        if (turn !== asked) return;
+        // Asked again, the user stays on his hit, and the list does not move under him.
+        const isAgain = searchedQuery === q;
+        const next = isAgain ? inOldOrder(hits, found) : found;
+        hitCursor = isAgain ? sameHit(hits, hitCursor, next) : 0;
+        hits = next;
+        searchedQuery = q;
+        app.dismiss(failure);
       } catch (e) {
-        app.error(`Search failed (${errorText(e)}); try plainer words (no quotes or symbols needed)`);
+        if (turn !== asked) return;
+        // Asked again and again, there is one message.
+        app.dismiss(failure);
+        failure = app.error(
+          searchedQuery === q
+            ? `The search results could not be updated (${errorText(e)}); press F5 to try again`
+            : `Search failed (${errorText(e)}); try plainer words (no quotes or symbols needed)`,
+        );
       } finally {
-        searching = false;
+        if (turn === asked) searching = false;
       }
     }, 120);
     return () => clearTimeout(timer);
@@ -138,6 +162,7 @@
       y,
       items: [
         { kind: "item", label: "Open", hint: "Enter", run: () => app.open(m.id) },
+        ...(isMarked(m.id) ? [{ kind: "item", label: OPEN_UNSAVED, run: () => drafts.openUnsaved(m.id) } as MenuItem] : []),
         { kind: "item", label: m.audio_keep ? "Unpin audio" : "Pin audio", run: () => void togglePin(m) },
         { kind: "separator" },
         { kind: "item", label: "Delete…", hint: "Delete", danger: true, run: () => deleteMeeting(m) },
@@ -242,7 +267,29 @@
       }
     }
   }
+
+  /** Not for the edit box on screen, which shows it itself; a text that could not be saved may be in none. */
+  function isMarked(id: MeetingId): boolean {
+    const isShown = id === app.openId && app.route === "library";
+    return isShown ? drafts.unsaved.get(id) === true : drafts.unsaved.has(id);
+  }
 </script>
+
+<!-- No tab stop: the row is an option, and has the same in its menu. -->
+{#snippet unsaved(id: MeetingId)}
+  {#if isMarked(id)}
+    <button
+      type="button"
+      tabindex="-1"
+      class="chip badge-new"
+      title="You typed a text into a line here and have not saved it. Click to open it."
+      onclick={(e) => {
+        e.stopPropagation();
+        drafts.openUnsaved(id);
+      }}>{UNSAVED_MARK}</button
+    >
+  {/if}
+{/snippet}
 
 <aside class="sidebar" aria-label="Library">
   <header class="side-head">
@@ -360,7 +407,7 @@
   <div class="list-bar">
     <div class="list-meta" aria-live="polite">
       {#if showingResults}
-        {#if searching && searchedQuery !== query.trim()}
+        {#if waiting}
           Searching…
         {:else}
           {plural(hits.length, "result")}{hits.length === 100 ? "+" : ""} for "{searchedQuery}"
@@ -411,7 +458,10 @@
           }}
           onkeydown={() => {}}
         >
-          <div class="row-title">{hit.meeting_title || "Untitled meeting"}</div>
+          <div class="row-top">
+            <span class="row-title">{hit.meeting_title || "Untitled meeting"}</span>
+            {@render unsaved(hit.meeting_id)}
+          </div>
           <div class="row-meta">
             <span>{formatShortDate(hit.meeting_started_at)}</span>
             <span class="mono">{formatClock(hit.start_ms)}</span>
@@ -422,8 +472,8 @@
           </p>
         </div>
       {:else}
-        {#if !searching && searchedQuery}
-          <p class="empty">No matches. Every word must appear in the same segment.</p>
+        {#if !waiting && searchedQuery}
+          <p class="empty">No matches. Every word must appear in the same line.</p>
         {/if}
       {/each}
     </div>
@@ -469,11 +519,13 @@
           <div class="row-top">
             <span class="row-title">{m.title || "Untitled meeting"}</span>
             {#if m.audio_keep}<span class="pin" title="Audio pinned"><Icon name="pin" size={12} /></span>{/if}
-            {#if m.status !== "done"}
+            {@render unsaved(m.id)}
+            {#if isMarked(m.id)}<span class="sr-only">Shift F10, then {OPEN_UNSAVED}, shows it</span>{/if}
+            {#if live.unfinishedOf(m.id)}
+              <span class="chip status-recording">{UNFINISHED_CHIP}</span>
+            {:else if m.status !== "done"}
               <span class="chip status-{m.status}"
-                >{live.unfinishedOf(m.id)
-                  ? UNFINISHED_CHIP
-                  : m.status === "processing" && m.source === "live"
+                >{m.status === "processing" && m.source === "live"
                     ? "finalizing"
                     : m.status}</span
               >

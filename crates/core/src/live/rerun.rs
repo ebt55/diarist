@@ -14,25 +14,22 @@
 //! `playback.flac` is the only copy of the audio: it is only read, never
 //! encoded again, moved or deleted, and its row stays. Before the decode
 //! the job writes [`RERUN_MARKER`] beside it (flushed to the disk): crash
-//! recovery then knows the WAVs for copies whatever it finds, and deletes
-//! only the run the job made. The decode writes `.part` files and never
+//! recovery then knows the WAVs for copies whatever it finds. The decode writes `.part` files and never
 //! goes over WAVs that are there: a run from the FLAC is refused while
 //! `mic.wav`, `loopback.wav` or the marker of an unfinished run are beside
 //! it ([`LEFTOVERS`]), or when the disk has no room for the decoded audio.
 //! The decoded WAVs go when the job ends, whatever happens, then the
 //! marker. A job that fails or is cancelled leaves the meeting `done` with
 //! the transcript it had: everything that can fail comes before the new
-//! run becomes current. The new `post_pass` run becomes current and every
-//! earlier run stays, the live run too (whatever `keep_live_runs` says).
+//! run is made. The new `post_pass` run is shown and every earlier run stays,
+//! the live run too (whatever `keep_live_runs` says). Names and corrections
+//! are the meeting's, not a run's: whatever the user did on any earlier
+//! transcript is on the new one ([`RunStore::complete_run`]).
 //!
-//! Known limits (beta.5): a re-run needs the live run, whose mic words feed
-//! the echo transfer gate and whose names carry over (`keep_live_runs`, off
-//! by default, keeps it; so does a live name the first post-pass could not
-//! place); without one it is not offered. Names and edits carry over from
-//! the live run, or from a Restore or punctuation copy of it that is current
-//! (plan 16 section 3.9 step 7), never from a post-pass run: names given on
-//! the current post-pass run stay on it, as an earlier run, and the new run
-//! does not get them.
+//! Known limit: a re-run needs the live run, whose mic words feed the echo
+//! transfer gate (`keep_live_runs`, off by default, keeps it; so does a name or
+//! a correction that only it can show, [`RunStore::needed_as_evidence`]);
+//! without one it is not offered.
 
 use std::cell::Cell;
 use std::io::{ErrorKind, Write};
@@ -42,6 +39,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use super::postpass::is_finished;
 use super::{
     live_run_of, register_wavs, submit_post_pass, LiveContext, PostPassHandle, PostPassJob,
 };
@@ -63,13 +61,13 @@ pub const NO_LIVE_RUN: &str = "This meeting has no live transcript to replace. P
 
 /// Why a meeting without audio cannot run again.
 pub const AUDIO_GONE: &str = "The recorded audio is gone (neither the two recorded channels nor \
-     playback.flac are in the meeting's folder), so the post-pass cannot run again. The \
+     playback.flac are in the meeting's folder), so this meeting cannot be processed again. The \
      transcript stays as it is.";
 
 /// Why a run from the FLAC does not start while files of an earlier one
 /// are beside it (followed by their names).
 pub const LEFTOVERS: &str = "Audio files are already beside this meeting's recording; finish or \
-     clear them first. Restarting Diarist finishes an interrupted post-pass and deletes them \
+     clear them first. Restarting Diarist finishes what was interrupted and deletes them \
      once they are copies of playback.flac; it leaves any it cannot match, for you to move out \
      of the meeting's folder. The transcript stays as it is.";
 
@@ -88,8 +86,7 @@ pub(super) struct RerunMarker {
     #[serde(default)]
     pub job: String,
     /// The `post_pass` run the job made, once it made one (recorded before
-    /// anything is written to it): crash recovery deletes it unless it
-    /// became current, and no other run.
+    /// anything is written to it).
     #[serde(default)]
     pub run: Option<i64>,
 }
@@ -125,16 +122,21 @@ fn write_marker(folder: &Path, marker: &RerunMarker) -> Result<()> {
     Ok(())
 }
 
-/// Deletes the `post_pass` runs of `meeting` newer than `live_run` that never
-/// finished (an interrupted post-pass leaves one `running`); a new post-pass
-/// replaces them.
+/// Deletes the `post_pass` runs of `meeting` newer than `live_run` that were
+/// cut short before they had their words (an interrupted post-pass leaves one
+/// `running`); a new post-pass replaces them.
 pub(super) fn discard_unfinished_post_passes(
     store: &dyn RunStore,
     meeting: MeetingId,
     live_run: RunId,
 ) -> Result<()> {
     for r in store.list_runs(meeting)? {
-        if r.kind == RunKind::PostPass && r.id.0 > live_run.0 && r.status == RunStatus::Running {
+        if r.kind == RunKind::PostPass
+            && r.id.0 > live_run.0
+            && r.status == RunStatus::Running
+            && !is_finished(store, &r)?
+            && !store.needed_as_evidence(r.id)?
+        {
             store.delete_run(r.id)?;
         }
     }
@@ -322,7 +324,7 @@ fn ready(
 ) -> std::result::Result<(RunId, RerunAudio), StoreError> {
     if m.source != Source::Live {
         return Err(StoreError::Invalid(
-            "Only live recordings have a post-pass.".into(),
+            "Only live recordings can be processed again.".into(),
         ));
     }
     match m.status {
@@ -333,7 +335,7 @@ fn ready(
         }
         MeetingStatus::Processing => {
             return Err(StoreError::Conflict(
-                "A post-pass for this meeting is already queued or running.".into(),
+                "This meeting is already being finalized.".into(),
             ))
         }
         MeetingStatus::Done | MeetingStatus::Failed => {}
@@ -374,9 +376,7 @@ pub fn rerun_check(
 /// canceller when it engages, and its transfer gate on the live run's mic
 /// words, or on `mic.wav` transcribed once more when the live run has none,
 /// of the latest live run, never a copy Restore or a punctuation rebuild
-/// made of it ([`super::live_run_of`]); names and edits carry over from the
-/// current run when it is such a copy of the live run, else from the live
-/// run (see [`super::postpass`]). The meeting becomes `processing` last,
+/// made of it ([`super::live_run_of`]). The meeting becomes `processing` last,
 /// once nothing else can fail; the handle reports the result.
 ///
 /// Refuses (`Store(Invalid)`) a meeting that is not a live recording, has no
@@ -448,7 +448,7 @@ pub(super) struct DecodedCopies {
 
 impl DecodedCopies {
     /// Records the job's new run in the marker (before anything is written
-    /// to the run): crash recovery deletes it unless it became current.
+    /// to the run).
     pub(super) fn record_run(&mut self, run: RunId) -> Result<()> {
         self.marker.run = Some(run.0);
         write_marker(&self.folder, &self.marker)
@@ -502,8 +502,8 @@ pub(super) fn decode_wavs(
     let (flac, mic, lb) = (job.flac(), job.mic_wav(), job.loopback_wav());
     let track = playback_flac(store, &job.data_root, job.meeting, &flac)?.ok_or_else(|| {
         StoreError::Invalid(
-            "The stored audio (playback.flac) is not there any more, so the post-pass cannot \
-             run again. The transcript stays as it is."
+            "The stored audio (playback.flac) is not there any more, so this meeting cannot be \
+             processed again. The transcript stays as it is."
                 .into(),
         )
     })?;

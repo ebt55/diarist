@@ -23,4 +23,12 @@ overlap: boolean,
  * The ASR's text where `text` (the display text, punctuated) differs
  * from it; absent when they are the same (`words.raw_text` NULL).
  */
-raw_text?: string, };
+raw_text?: string, 
+/**
+ * The user typed this word.
+ */
+edited: boolean, 
+/**
+ * What stands before the word in its line; absent: one space.
+ */
+sep?: string, };

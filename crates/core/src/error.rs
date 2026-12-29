@@ -43,6 +43,11 @@ pub enum CoreError {
     #[error("{}", crate::models::languages::UNKNOWN_TOKENS_NOTICE)]
     UnknownTokens,
 
+    /// A transcription is finished and stored, but the meeting could not show
+    /// it.
+    #[error("The transcript is finished and kept, but it could not be shown ({0}). It will be there the next time Diarist starts.")]
+    NotShownYet(String),
+
     /// Not enough free disk space for the operation.
     #[error("not enough free disk space in {path}: {free_mb} MB free, {needed_mb} MB needed; free up old audio in Settings or move the data folder to a larger drive")]
     InsufficientSpace {

@@ -196,7 +196,7 @@
       {#if notice.headline}<strong>{notice.headline}</strong>{/if}
       <span class="note-text">{notice.text}</span>
       {#if dismiss}
-        <button type="button" class="link" onclick={() => live.dismissNotice(dismiss)}>Dismiss</button>
+        <button type="button" class="link" onclick={() => (live.dismissNotice(dismiss), focus())}>Dismiss</button>
       {/if}
     </div>
   {/if}
@@ -224,7 +224,7 @@
           {/if}
         {/each}
       </div>
-      <button type="button" class="link" onclick={() => live.dismissWarnings()}>Dismiss</button>
+      <button type="button" class="link" onclick={() => (live.dismissWarnings(), focus())}>Dismiss</button>
     </div>
   {/if}
 
@@ -264,7 +264,7 @@
         >
           <span class="ts mono">{formatClock(row.start_ms)}</span>
           <div class="body">
-            <span class="chip spk" class:provisional={!final} title={final ? "Label from the live diarizer (checked again when you stop)" : "Provisional label"}>{sp.name}</span>
+            <span class="chip spk" class:provisional={!final} title={final ? "Speaker found while recording (checked again when you stop)" : "Provisional label"}>{sp.name}</span>
             <span class="text" class:tentative={!final}>{row.text}</span>
           </div>
         </div>

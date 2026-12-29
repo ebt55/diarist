@@ -10,8 +10,10 @@ use crate::audio::capture::{Control, Packet, PacketData, PacketFlags};
 use crate::audio::echo::EchoStatus;
 use crate::engine::{EngineInfo, FileJob, JobStats, LiveSession};
 use crate::store::{SqliteStore, Store};
-use crate::types::{ModelRole, SegmentId};
+use crate::types::{ModelRole, RunStatus, SegmentId};
 
+mod finished;
+mod held;
 mod stall;
 
 /// Emits 10 ms packets of a tone (`hz`, every other second) in real time.
@@ -319,7 +321,7 @@ fn records_streams_and_runs_the_post_pass() {
     assert!(ctx.queue.queued().is_empty());
     // While recording: the live run is current and has speaker rows. Long
     // enough for the 10 s of speech-region time a name needs to carry over
-    // without an anchor (`store::carry_over`, steps 1-2; it was 7.3 s while
+    // without an anchor (`corrections::people`; it was 7.3 s while
     // the minimum was 5 s of word time).
     std::thread::sleep(Duration::from_millis(11_300));
     let d = store.get_meeting(m).unwrap();
@@ -431,8 +433,7 @@ fn records_streams_and_runs_the_post_pass() {
     );
     assert_eq!(run.id, report.current_run);
     // Every live name was placed: the live run goes.
-    assert_eq!(report.unplaced_names, 0);
-    assert_eq!(run.engine_info["unplaced_names"], 0);
+    assert_eq!(report.switch.as_ref().unwrap().unresolved, 0);
     assert!(report.live_run_deleted);
     assert!(store.get_run(out.live_run).is_err());
     assert!(report
@@ -554,12 +555,16 @@ fn quiet_detector_needs_ten_quiet_seconds_with_audio() {
     assert_eq!(fired.len(), 1, "{fired:?}");
     assert!(fired[0].0 >= 100 && fired[0].0 <= 103, "{fired:?}");
     assert!((fired[0].1 - -68.0).abs() < 0.01);
-    // A normal peak re-arms; quiet again for 10 s fires again.
-    assert_eq!(q.feed(80_000, -12.0), None);
-    let again = (1..=101)
-        .filter_map(|t| q.feed(80_000 + t * 100, -60.0))
-        .count();
-    assert_eq!(again, 1);
+    // Once is enough: after a normal peak it is the pause of a call, 28 times
+    // in 30 minutes of a public meeting. Another output is told again.
+    let mut again = |from: i64| {
+        assert_eq!(q.feed(from, -12.0), None);
+        let told = (1..=101).filter_map(|t| q.feed(from + t * 100, -60.0));
+        let told = told.count();
+        q.reset();
+        told
+    };
+    assert_eq!([again(80_000), again(100_000)], [0, 1]);
     // Mixed audio that reaches -50 dBFS now and then never fires.
     let mut q = QuietDetector::default();
     let n = (0..300)
@@ -677,7 +682,7 @@ fn a_live_run_with_an_unplaced_name_is_kept() {
         .wait(Duration::from_secs(30))
         .unwrap()
         .unwrap();
-    assert_eq!(report.unplaced_names, 1);
+    assert_eq!(report.switch.as_ref().unwrap().unresolved, 1);
     assert!(
         !report.live_run_deleted,
         "keep_live_runs is off, the name keeps it"
@@ -689,7 +694,7 @@ fn a_live_run_with_an_unplaced_name_is_kept() {
     assert_eq!(d.meeting.status, MeetingStatus::Done);
     let current = d.current_run.unwrap();
     assert_eq!(current.id, report.current_run);
-    assert_eq!(current.engine_info["unplaced_names"], 1);
+    assert!(store.needed_as_evidence(out.live_run).unwrap());
     assert!(store
         .run_speakers(out.live_run)
         .unwrap()
@@ -858,7 +863,7 @@ fn recovery_transcribes_each_meeting_with_the_engine_of_its_language() {
             _ => Arc::new(crate::engine::Unavailable("install a model".into())),
         }
     };
-    let recovered = recover_with(&ctx, &engine_for).unwrap();
+    let recovered = recover_with(&ctx, &engine_for).unwrap().done;
     assert_eq!(recovered.len(), 3);
     for r in &recovered {
         assert_eq!(r.action, RecoveryAction::PostPassQueued);
@@ -2899,7 +2904,7 @@ fn a_promoted_live_run_keeps_every_speaker_row_and_word_speaker() {
     assert_ne!(report.current_run, live);
     assert_eq!(rows(&*store, report.current_run), rows_before);
     assert_eq!(seen(&*store, report.current_run), seen_before);
-    assert_eq!(report.unplaced_names, 0);
+    assert_eq!(report.switch.as_ref().unwrap().unresolved, 0);
     assert!(report.live_run_deleted);
     assert_eq!(
         word_texts(&*store, m.id),

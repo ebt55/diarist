@@ -29,7 +29,7 @@ degraded: { [key in string]: DegradedUpdate },
  */
 warnings: Array<WarningNote>, post_passes: Array<PostPassView>, 
 /**
- * Recordings whose Stop failed and that are not finished yet.
+ * Meetings that are not finished yet and that nobody works on.
  */
 unfinished: Array<UnfinishedView>, 
 /**

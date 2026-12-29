@@ -515,7 +515,7 @@ fn live_recording_end_to_end() {
         report.live_run_deleted
     );
     eprintln!("speakers: {:?}", report.speakers);
-    eprintln!("carry-over: {:?}", report.carry_over);
+    eprintln!("switch: {:?}", report.switch);
     eprintln!(
         "FLAC: {} frames, {:.2} MB = {:.1}% of {:.2} MB of WAVs",
         flac_frames,
