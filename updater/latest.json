@@ -1,11 +1,11 @@
 {
-  "version": "0.1.0-beta.7",
-  "notes": "Diarist 0.1.0-beta.7: see CHANGELOG.md",
-  "pub_date": "2026-11-18T19:51:17Z",
+  "version": "0.1.0-beta.8",
+  "notes": "Diarist 0.1.0-beta.8: see CHANGELOG.md",
+  "pub_date": "2026-12-29T07:58:49Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTOFJqekN5RnhTOTBKR1ZuOXR4amdvUHZmM3Frc0E0MGNsU1NQSHNybW5NNW0yR2tmTGtHNldaeklES050QUtoWFRkMkluVlJBVVhlcDJqdUtzQXIvN3MwaFVQdkwxbFF3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1MDI4OTkxCWZpbGU6RGlhcmlzdF8wLjEuMC1iZXRhLjdfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMS4wLWJldGEuNwpuOUVGdXVkSUM2SEdRZG9nQVVpS3NvZVV6OFpDQXpFTFNsN2ZYMzVNZ2RMeVZYTk9aSmFCSzF6UFFOUTRiLzFGak4yUGFlUDNuTGtBMk1Cbmc1Q3pEZz09Cg==",
-      "url": "https://github.com/ebt55/diarist/releases/download/v0.1.0-beta.7/Diarist_0.1.0-beta.7_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTOFJqekN5RnhTOS9BMUN6UCtQRHdkNnMyN0lWa2UybWl5TmFuL0JVcE1sZDZBcDBjT3ZnSlZjeTEyT0JMemI3VFcwQlJWMFU1U2ptUzhGRHFSNXQ4N0ZRcng5UDMraXdzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NTMwOTk2CWZpbGU6RGlhcmlzdF8wLjEuMC1iZXRhLjhfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMS4wLWJldGEuOApWRnBHaVJKRlFRWmZTQTBnVXpNZmNpTUM3Z0xmV3puOUcwY01DN2ZHS0VIb3Q0d2Q3dmhHM3QzeWZOM0t6eFhybGJuOE1XTDE5cmJQRFFyelY0VktCUT09Cg==",
+      "url": "https://github.com/ebt55/diarist/releases/download/v0.1.0-beta.8/Diarist_0.1.0-beta.8_x64-setup.exe"
     }
   }
 }
