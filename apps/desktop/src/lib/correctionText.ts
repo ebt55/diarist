@@ -25,8 +25,8 @@ const NAMES: Record<CorrectionType, string> = {
   discard: "Discard",
 };
 
-/** Nothing was changed, and why (`Corrected`, refused). */
-export function refusalText(why: Refusal, type: CorrectionType): string {
+/** Nothing was changed, and why (`Corrected`, refused). `isLast`: for `no_next_line`, the transcript ends with the line. */
+export function refusalText(why: Refusal, type: CorrectionType, isLast = false): string {
   const placing = type === "place_here";
   switch (why) {
     case "busy":
@@ -56,6 +56,12 @@ export function refusalText(why: Refusal, type: CorrectionType): string {
     case "edge":
       return "A line is split between two of its words. Choose a word after the first one.";
     case "no_next_line":
+      if (isLast) {
+        return (
+          "This is the last line, so there is no next line to join. " +
+          "To join two lines, select the first one and press Shift+J."
+        );
+      }
       return (
         "No later line comes from the same channel (microphone or system audio), so there is nothing to join. " +
         "To join this line with the one before, select that one and press Shift+J."

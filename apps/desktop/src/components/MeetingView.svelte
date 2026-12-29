@@ -1316,7 +1316,7 @@
                 <p class="removed-list">
                   {#each removed.words.slice(0, REMOVED_SHOWN) as w, i (i)}
                     <span class="rw" title={echoReasonText(w.reason) || undefined}
-                      ><button type="button" class="link mono" title="Play from here" onclick={() => player.seek(w.start_ms)}
+                      ><button type="button" class="link mono" title="Move the playhead to {formatClock(w.start_ms, true)}" onclick={() => player.seek(w.start_ms)}
                         >{formatClock(w.start_ms)}</button
                       >
                       {w.text}</span

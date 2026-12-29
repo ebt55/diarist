@@ -58,6 +58,25 @@ export function errorText(e: unknown): string {
   return String(e);
 }
 
+let hitsChanged = () => {};
+/** Called when a command given with `invokeChange` has ended. For the app state only (`hitsRev`). */
+export function onHitsChanged(cb: () => void): void {
+  hitsChanged = cb;
+}
+
+/**
+ * `invoke` for a command that can change what a search finds or shows: the
+ * words, the time or the speaker of a line, a title, which transcript is
+ * shown. Told also when it failed: a delete can have come halfway.
+ */
+async function invokeChange<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  try {
+    return await invoke<T>(command, args);
+  } finally {
+    hitsChanged();
+  }
+}
+
 export const api = {
   listMeetings: () => invoke<MeetingSummary[]>("list_meetings"),
   getMeeting: (id: MeetingId) => invoke<MeetingDetail>("get_meeting", { id }),
@@ -74,34 +93,34 @@ export const api = {
   cancelJob: (job_id: JobId) => invoke<void>("cancel_job", { job_id }),
 
   renameSpeaker: (speaker_id: SpeakerId, name: string, anchor_segment_id: SegmentId | null) =>
-    invoke<void>("rename_speaker", { speaker_id, name, anchor_segment_id }),
+    invokeChange<void>("rename_speaker", { speaker_id, name, anchor_segment_id }),
   /** Rename while recording, anchored at a live line's meeting-time range. */
   renameSpeakerAt: (speaker_id: SpeakerId, name: string, start_ms: number, end_ms: number) =>
-    invoke<void>("rename_speaker_at", { speaker_id, name, start_ms, end_ms }),
+    invokeChange<void>("rename_speaker_at", { speaker_id, name, start_ms, end_ms }),
   setSpeakerColor: (speaker_id: SpeakerId, color: string) =>
     invoke<void>("set_speaker_color", { speaker_id, color }),
   mergeSpeakers: (from: SpeakerId, into: SpeakerId) =>
-    invoke<void>("merge_speakers", { from, into }),
-  unmergeSpeaker: (speaker_id: SpeakerId) => invoke<void>("unmerge_speaker", { speaker_id }),
-  markReviewed: (speaker_id: SpeakerId) => invoke<void>("mark_reviewed", { speaker_id }),
+    invokeChange<void>("merge_speakers", { from, into }),
+  unmergeSpeaker: (speaker_id: SpeakerId) => invokeChange<void>("unmerge_speaker", { speaker_id }),
+  markReviewed: (speaker_id: SpeakerId) => invokeChange<void>("mark_reviewed", { speaker_id }),
   /** A correction by hand, given on what was on screen (`shownAt`); `takeAnswer` puts the answer in. */
-  correct: (at: ShownAt, change: Correction) => invoke<Corrected>("correct", { at, change }),
+  correct: (at: ShownAt, change: Correction) => invokeChange<Corrected>("correct", { at, change }),
   /** The corrections and names that wait for the user. */
   review: (meeting_id: MeetingId) => invoke<ReviewList>("review", { meeting_id }),
   /** `person` (`UnresolvedName.person`) is this speaker, who gets the name and the colour. */
   givePerson: (meeting_id: MeetingId, person: number, to_speaker: SpeakerId) =>
-    invoke<void>("give_person", { meeting_id, person, to_speaker }),
+    invokeChange<void>("give_person", { meeting_id, person, to_speaker }),
   /** Not asked about any more. */
   dismissPerson: (meeting_id: MeetingId, person: number) => invoke<void>("dismiss_person", { meeting_id, person }),
   /** The finished transcript that could not be shown yet; null: there is none. */
   pendingRun: (meeting_id: MeetingId) => invoke<RunId | null>("pending_run", { meeting_id }),
-  showPendingRun: (meeting_id: MeetingId) => invoke<void>("show_pending_run", { meeting_id }),
+  showPendingRun: (meeting_id: MeetingId) => invokeChange<void>("show_pending_run", { meeting_id }),
   /** For the Move dialog: also speakers without lines, and those merged into another (`merged_into`). */
   allSpeakers: (meeting_id: MeetingId) => invoke<SpeakerView[]>("all_speakers", { meeting_id }),
   setMeetingTitle: (id: MeetingId, title: string) =>
-    invoke<void>("set_meeting_title", { id, title }),
+    invokeChange<void>("set_meeting_title", { id, title }),
   setAudioKeep: (id: MeetingId, keep: boolean) => invoke<void>("set_audio_keep", { id, keep }),
-  deleteMeeting: (id: MeetingId) => invoke<void>("delete_meeting", { id }),
+  deleteMeeting: (id: MeetingId) => invokeChange<void>("delete_meeting", { id }),
   exportMeeting: (id: MeetingId, format: ExportFormat) =>
     invoke<string | null>("export_meeting", { id, format }),
   exportMeetingTo: (id: MeetingId, format: ExportFormat, path: string) =>
@@ -155,12 +174,12 @@ export const api = {
   listAudioDevices: () => invoke<AudioDevice[]>("list_audio_devices"),
   prepareRecording: () => invoke<void>("prepare_recording"),
   startRecording: (opts: StartRequest) => invoke<LiveStateView>("start_recording", { opts }),
-  stopRecording: () => invoke<StopSummary>("stop_recording"),
+  stopRecording: () => invokeChange<StopSummary>("stop_recording"),
   recordingStatus: () => invoke<LiveStatusView>("recording_status"),
   liveSnapshot: (meeting_id: MeetingId) => invoke<WordsUpdate[]>("live_snapshot", { meeting_id }),
-  rerunPostPass: (meeting_id: MeetingId) => invoke<JobId | null>("rerun_post_pass", { meeting_id }),
+  rerunPostPass: (meeting_id: MeetingId) => invokeChange<JobId | null>("rerun_post_pass", { meeting_id }),
   /** Finishes a meeting that is not finished (`live:state` `unfinished`); says what it did. */
-  finishRecording: (meeting_id: MeetingId) => invoke<string>("finish_recording", { meeting_id }),
+  finishRecording: (meeting_id: MeetingId) => invokeChange<string>("finish_recording", { meeting_id }),
   /** Whether "Process again" can run now, and from which audio (plan 16 section 12.5 J). */
   processAgainCheck: (meeting_id: MeetingId) =>
     invoke<import("./generated/RerunCheck").RerunCheck>("process_again_check", { meeting_id }),
@@ -169,9 +188,9 @@ export const api = {
   /** The mic words the echo gate removed from a run (read on demand only). */
   echoDropped: (run_id: RunId) => invoke<EchoDroppedWord[]>("echo_dropped", { run_id }),
   /** Restore: the removed words back into "me" as a new current run; returns it. */
-  restoreEchoDropped: (run_id: RunId) => invoke<RunId>("restore_echo_dropped", { run_id }),
+  restoreEchoDropped: (run_id: RunId) => invokeChange<RunId>("restore_echo_dropped", { run_id }),
   /** "Remove echo words again": the run without them becomes current; returns it. */
-  removeRestoredEcho: (run_id: RunId) => invoke<RunId>("remove_restored_echo", { run_id }),
+  removeRestoredEcho: (run_id: RunId) => invokeChange<RunId>("remove_restored_echo", { run_id }),
 
   readLogTail: (max_lines: number) => invoke<string>("read_log_tail", { max_lines }),
   lastEngineStderr: () => invoke<string | null>("last_engine_stderr"),
@@ -215,8 +234,8 @@ export const langApi = {
  */
 export const punctApi = {
   punctuateMeeting: (meeting_id: MeetingId, remove: boolean, job_id: JobId) =>
-    invoke<PunctOutcome>("punctuate_meeting", { meeting_id, remove, job_id }),
-  backfill: (job_id: JobId) => invoke<BackfillOutcome>("punctuation_backfill", { job_id }),
+    invokeChange<PunctOutcome>("punctuate_meeting", { meeting_id, remove, job_id }),
+  backfill: (job_id: JobId) => invokeChange<BackfillOutcome>("punctuation_backfill", { job_id }),
   status: () => invoke<PunctStatus>("punctuation_status"),
   downloadsNotice: () => invoke<DownloadsNotice | null>("recommended_downloads_notice"),
 };

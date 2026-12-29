@@ -11,6 +11,7 @@
   import { drafts } from "../lib/drafts.svelte";
   import type { MeetingId } from "../lib/generated/MeetingId";
   import { live } from "../lib/live.svelte";
+  import { inOldOrder, sameHit } from "../lib/searchHits";
   import { punctJobStage } from "../lib/punctuation";
   import { app } from "../lib/state.svelte";
   import { UNFINISHED_CHIP } from "../lib/unfinished";
@@ -40,27 +41,47 @@
   const byAdded = $derived(sortsByAdded(sort));
   const cursorMeeting = $derived(app.meetings[cursor]);
 
-  // Debounced search; stale responses are dropped.
+  /** For new words. Asked again, it goes on unseen. */
+  const waiting = $derived(searching && searchedQuery !== query.trim());
+  /** Which search is the newest; only its answer counts. */
+  let asked = 0;
+  /** The message about the last search that failed. */
+  let failure = -1;
+
+  // Debounced; for new words, and again when the hits can have changed.
   $effect(() => {
     const q = query.trim();
+    const turn = ++asked;
     if (!q) {
       hits = [];
       searchedQuery = "";
+      searching = false;
       return;
     }
+    void app.hitsRev;
     const timer = setTimeout(async () => {
       searching = true;
       try {
-        const result = await api.search(q, 100);
-        if (query.trim() === q) {
-          hits = result;
-          searchedQuery = q;
-          hitCursor = 0;
-        }
+        const found = await api.search(q, 100);
+        if (turn !== asked) return;
+        // Asked again, the user stays on his hit, and the list does not move under him.
+        const isAgain = searchedQuery === q;
+        const next = isAgain ? inOldOrder(hits, found) : found;
+        hitCursor = isAgain ? sameHit(hits, hitCursor, next) : 0;
+        hits = next;
+        searchedQuery = q;
+        app.dismiss(failure);
       } catch (e) {
-        app.error(`Search failed (${errorText(e)}); try plainer words (no quotes or symbols needed)`);
+        if (turn !== asked) return;
+        // Asked again and again, there is one message.
+        app.dismiss(failure);
+        failure = app.error(
+          searchedQuery === q
+            ? `The search results could not be updated (${errorText(e)}); press F5 to try again`
+            : `Search failed (${errorText(e)}); try plainer words (no quotes or symbols needed)`,
+        );
       } finally {
-        searching = false;
+        if (turn === asked) searching = false;
       }
     }, 120);
     return () => clearTimeout(timer);
@@ -386,7 +407,7 @@
   <div class="list-bar">
     <div class="list-meta" aria-live="polite">
       {#if showingResults}
-        {#if searching && searchedQuery !== query.trim()}
+        {#if waiting}
           Searching…
         {:else}
           {plural(hits.length, "result")}{hits.length === 100 ? "+" : ""} for "{searchedQuery}"
@@ -451,7 +472,7 @@
           </p>
         </div>
       {:else}
-        {#if !searching && searchedQuery}
+        {#if !waiting && searchedQuery}
           <p class="empty">No matches. Every word must appear in the same line.</p>
         {/if}
       {/each}

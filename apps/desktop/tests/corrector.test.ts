@@ -419,9 +419,15 @@ describe("Join", () => {
     v.show(shown({ rev: REV + 2 }));
     v.edit(3);
     expect(await soon(v.corrector.join(2))).toBe(false);
-    const texts = [refusalText("no_next_line", "join"), STILL_LOADING, editedText(0)];
+    const texts = [refusalText("no_next_line", "join", true), STILL_LOADING, editedText(0)];
     expect(v.told).toEqual(texts.map((t) => `toast: ${t}`));
     expect(v.sent).toHaveLength(0);
+  });
+
+  test("nothing on its channel, but the transcript goes on", async () => {
+    const v = view(shown({ lines: [line(1, 0), line(2, 1, { channel: "mic" }), line(3, 2)] }));
+    expect(await soon(v.corrector.join(2))).toBe(false);
+    expect(v.told).toEqual([`toast: ${refusalText("no_next_line", "join")}`]);
   });
 
   test("the meeting was left: no question about lines nobody sees", async () => {
@@ -492,7 +498,7 @@ describe("the answer", () => {
     await settle();
     v.sent[0]!.answer({ answer: "refused", why: "no_next_line" });
     await settle();
-    expect(v.told).toEqual([`toast: ${refusalText("no_next_line", "join")}`]);
+    expect(v.told).toEqual([`toast: ${refusalText("no_next_line", "join", true)}`]);
 
     v.store(shown({ rev: REV + 2, lines: lines(1, 3, 4) }));
     void v.corrector.run({ type: "join", line: 2 });

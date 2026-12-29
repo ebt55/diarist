@@ -46,6 +46,8 @@ NeMo-Speech.cpp 0.2.0.
   comes once for an output. Before, it could come again after every pause.
 - Fixed: the meeting list shows the new number of speakers right after a
   merge. Before, it did so only after a restart.
+- Fixed: a search left open follows the transcript. Before, it kept showing
+  the old text, speaker or title after a change, until you typed again.
 - Fixed: Markdown exports escape only what Markdown would change. "Q&A" stays
   "Q&A".
 - Fixed: live recording on the Vulkan package keeps its words when the
@@ -93,9 +95,10 @@ NeMo-Speech.cpp 0.2.0.
   copy when it opens an older database.
 - Known: no editing while recording, no blank lines, no changed times. A join
   of lines of two different speakers often waits under Review. Lines you split
-  before this version are not kept by a new punctuation pass. Lines you moved
-  before it may be listed under Review the next time you process the recording
-  again. A line you are typing is lost if Windows shuts down.
+  before this version are joined again when you add or remove punctuation or
+  process the recording again; split them once more and they stay. Lines you
+  moved before it may be listed under Review the next time you process the
+  recording again. A line you are typing is lost if Windows shuts down.
   docs/KNOWN-ISSUES.md has the open rows.
 
 ## [0.1.0-beta.7] - 2026-11-19

@@ -619,7 +619,230 @@ check("an answer to a meeting that was left names it, and not in the log", async
   deepStrictEqual(logged.map((m) => /^\S.* failed \(disk full\)/.test(m) && !m.includes("Exhibition")), [true]);
 });
 
+// ---- a search that stays open -------------------------------------------------------------------
+
+/** Every hit: the meeting, when, who, what. */
+const found = (s: Screen) => () =>
+  s.js<string[]>(`[...document.querySelectorAll(".hit")].map((h) => {
+    const [title, at, who, said] = [".row-title", ".row-meta .mono", ".row-meta span:last-child", ".snippet"].map((q) => h.querySelector(q).textContent.trim());
+    return title + " " + at + " " + who + ": " + said; })`);
+const results = (s: Screen) => text(s, ".list-meta");
+
+/** Searches, and leaves the results there. */
+async function search(s: Screen, words: string, count: string) {
+  await s.click("#search-input");
+  await s.key("Ctrl+A");
+  await s.type(words);
+  await s.sees(results(s), `${count} for "${words}"`);
+}
+
+check("an open search follows Edit, Undo and Restore, and a click on its hit opens that line", async (s) => {
+  await open(s, "Exhibition stands");
+  await search(s, "Quietquartz", "0 results");
+  const typed = "Tom: Fine with me. Quietquartz";
+  for (const back of ["Undo", "Restore"]) {
+    await edit(s, "Fine with me.", " Quietquartz");
+    await s.key("Enter");
+    await s.sees(found(s), [`Exhibition stands 0:47 ${typed}`]);
+    await s.click(".hit");
+    await s.sees(focus(s), "search-results");
+    await s.key("Ctrl+2");
+    deepStrictEqual(await cursor(s)(), typed);
+    if (back === "Undo") await s.key("Ctrl+Z");
+    else await choose(s, "Restore original text");
+    await s.sees(found(s), []);
+    deepStrictEqual(await results(s)(), '0 results for "Quietquartz"');
+  }
+});
+
+check("a hit follows its line: who, when and what after a move, a rename, a split and a join, and the title", async (s) => {
+  await open(s, "Exhibition stands");
+  await search(s, "cables", "1 result");
+  const all = "I can bring the long cables, the ones from the summer party.";
+  await s.sees(found(s), [`Exhibition stands 0:56 Tom: ${all}`]);
+  await at(s, "I can bring");
+  await s.key("3");
+  await s.sees(cursor(s), `Alex: ${all}`);
+  await s.sees(found(s), [`Exhibition stands 0:56 Alex: ${all}`]);
+  await s.key("R");
+  await s.sees(() => s.js(`!!document.querySelector(".rename")`), true);
+  await s.key("Ctrl+A");
+  await s.type("Robin");
+  await s.key("Enter");
+  await s.sees(found(s), [`Exhibition stands 0:56 Robin: ${all}`]);
+  await splitAt(s, "cables,");
+  await s.sees(found(s), ["Exhibition stands 0:57 Robin: cables, the ones from the summer party."]);
+  await at(s, "I can bring");
+  await s.key("Shift+J");
+  await s.sees(found(s), [`Exhibition stands 0:56 Robin: ${all}`]);
+  await s.key("F2");
+  await s.key("Ctrl+A");
+  await s.type("Trade fair");
+  await s.key("Enter");
+  await s.sees(found(s), [`Trade fair 0:56 Robin: ${all}`]);
+});
+
+check("an open search finds the lines of another transcript, and none of a deleted meeting", async (s) => {
+  await open(s, "Exhibition stands");
+  await search(s, "hall.", "0 results");
+  // One that waited is shown.
+  await s.key("Escape");
+  await s.click("#meeting-list .row-title", "Site visit");
+  await search(s, "hall.", "0 results");
+  await s.click(".banner .btn", "Show the transcript");
+  await s.sees(found(s), ["Site visit 0:01 Alex: This is the new hall."]);
+  await s.click(".hit");
+  await s.sees(cursor(s), "Alex: This is the new hall.");
+  // A job has made another one, of a meeting that is not open. What is new comes last.
+  await s.js(`mock.behind("Exhibition stands", 7, "Fine, in the big hall.")`);
+  await s.js(`mock.job("Exhibition stands")`);
+  await s.sees(found(s), ["Site visit 0:01 Alex: This is the new hall.", "Exhibition stands 0:47 Tom: Fine, in the big hall."]);
+  await s.click(".hit", "Exhibition stands");
+  await s.sees(cursor(s), "Tom: Fine, in the big hall.");
+  await s.click("[aria-label='Delete meeting']");
+  await s.click("dialog .confirm");
+  await s.sees(found(s), ["Site visit 0:01 Alex: This is the new hall."]);
+});
+
+check("an older answer to the same search does not count", async (s) => {
+  await open(s, "Exhibition stands");
+  await slow(s, "search", 2_000);
+  await s.click("#search-input");
+  await s.type("Quietquartz");
+  await s.sees(count(s, "search"), 1);
+  const asked = Date.now();
+  await slow(s, "search", 1);
+  await edit(s, "Fine with me.", " Quietquartz");
+  await s.key("Enter");
+  const now = ["Exhibition stands 0:47 Tom: Fine with me. Quietquartz"];
+  await s.sees(found(s), now, 1_000);
+  ok(Date.now() - asked < 1_900);
+  await sleep(2_200 - (Date.now() - asked));
+  deepStrictEqual([await found(s)(), await results(s)()], [now, '1 result for "Quietquartz"']);
+});
+
+check("an older answer does not end the wait for a new search", async (s) => {
+  await slow(s, "search", 500);
+  await s.click("#search-input");
+  await s.type("addr");
+  await s.sees(count(s, "search"), 1);
+  await slow(s, "search", 1_500);
+  await s.type("ess");
+  await s.sees(count(s, "search"), 2);
+  await sleep(700);
+  deepStrictEqual([await results(s)(), await found(s)()], ["Searching…", []]);
+  await s.sees(results(s), '1 result for "address"');
+});
+
+/** Notes every text of the line above the list, and whether "No matches" went away. */
+const watchResults = (s: Screen) =>
+  s.js(`void (window.was = [], window.gone = 0, new MutationObserver((all) => {
+    was.push(document.querySelector(".list-meta").textContent.trim());
+    for (const m of all) for (const n of m.removedNodes) if (n.classList?.contains("empty")) gone++;
+  }).observe(document.querySelector(".list-bar").parentElement, { childList: true, subtree: true, characterData: true }))`);
+
+check("a search that is asked again leaves the user where he is: the hit, the focus, the scroll position", async (s) => {
+  await search(s, "e", "19 results");
+  await s.key("ArrowDown");
+  await s.sees(focus(s), "search-results");
+  // Far enough down that the list can stay where it is without the hits of the first meeting.
+  for (let n = 0; n < 16; n++) await s.key("ArrowDown");
+  /** The hit he is on, and how far from the top it is seen. */
+  const place = () => s.js<[string, number]>(`(() => { const h = document.querySelector(".hit.cursor");
+    return [h.querySelector(".snippet").textContent.trim(), Math.round(h.getBoundingClientRect().top)]; })()`);
+  const was = await place();
+  const meeting = (n: number) => s.js<string>(`document.querySelectorAll(".hit .row-title")[${n}].textContent.trim()`);
+  const [first, his] = [await meeting(0), await meeting(16)];
+  ok(first !== his);
+  await watchResults(s);
+  // Hits above it go.
+  await s.js(`mock.gone(${JSON.stringify(first)})`);
+  await s.key("F5");
+  await s.sees(async () => (await found(s)()).some((h) => h.startsWith(first)), false);
+  deepStrictEqual([await place(), await focus(s)()], [was, "search-results"]);
+  // Its meeting has another transcript, so the hit is another one, at the same place.
+  await s.js(`void (document.querySelector(".hit.cursor").isOld = true)`);
+  await s.js(`mock.job(${JSON.stringify(his)})`);
+  await s.sees(() => s.js(`!!document.querySelector(".hit.cursor").isOld`), false);
+  deepStrictEqual([await place(), await focus(s)()], [was, "search-results"]);
+  ok(!(await s.js<string[]>("was")).includes("Searching…"));
+  // A new search begins at the top.
+  await s.click("#search-input");
+  await s.type(" ");
+  await sleep(300);
+  ok((await s.js<string>(`document.querySelector(".hit.cursor").dataset.i`)) !== "0");
+  await s.key("Ctrl+A");
+  await s.type("a");
+  await s.sees(results(s), /^\d+ results for "a"$/);
+  deepStrictEqual(await s.js(`document.querySelector(".hit.cursor").dataset.i`), "0");
+});
+
+check("without a hit it stays quiet while it is asked again, and without a search nothing is asked", async (s) => {
+  await s.key("F5");
+  await s.sees(said(s), "Library refreshed");
+  await sleep(300);
+  deepStrictEqual(await count(s, "search")(), 0);
+  await search(s, "zebra", "0 results");
+  await watchResults(s);
+  await slow(s, "search", 200);
+  await s.key("F5");
+  await s.sees(count(s, "search"), 2);
+  await sleep(350);
+  deepStrictEqual([await s.js("gone"), (await s.js<string[]>("was")).includes("Searching…")], [0, false]);
+  await s.sees(text(s, "#search-results .empty"), /^No matches/);
+});
+
+check("a search that fails when it is asked again does not blame the words", async (s) => {
+  await open(s, "Exhibition stands");
+  await search(s, "address", "1 result");
+  const hits = await found(s)();
+  await fail(s, "search", "disk I/O error");
+  await edit(s, "Fine with me.", " Yes");
+  await s.key("Enter");
+  await s.sees(said(s), "The search results could not be updated (disk I/O error); press F5 to try again");
+  deepStrictEqual(await found(s)(), hits);
+  // Asked again and failed again: still one message, and none once it works.
+  const before = await count(s, "search")();
+  await s.key("Ctrl+Z");
+  await s.sees(count(s, "search"), before + 1);
+  await sleep(150);
+  deepStrictEqual(await said(s)(), "The search results could not be updated (disk I/O error); press F5 to try again");
+  await fail(s, "search", null);
+  await s.key("F5");
+  await s.sees(said(s), "Library refreshed");
+  await s.click(".toast .x");
+  await fail(s, "search", "disk I/O error");
+  await s.click("#search-input");
+  await s.type("x");
+  await s.sees(said(s), /^Search failed \(disk I\/O error\); try plainer words/);
+});
+
 // ---- commands ----------------------------------------------------------------------------------
+
+check("the time of a line only moves the playhead, and the button in the edit box plays from the line", async (s) => {
+  await open(s, "Exhibition stands");
+  const title = (q: string) => s.js<string>(`document.querySelector("${q}").title`);
+  deepStrictEqual(await title("#transcript .seg:nth-child(1) .ts"), "Move the playhead to 0:00:01");
+  await edit(s, "Fine with me.", "");
+  const play = `[...document.querySelectorAll(".line-edit button")].find((b) => b.title.includes("F8"))`;
+  deepStrictEqual(await s.js(`[${play}.title, ${play}.ariaLabel]`), ["Play from this line (F8)", "Play from this line"]);
+});
+
+check("Shift+J on the last line says so, and an import reads nothing about channels", async (s) => {
+  const last = "This is the last line, so there is no next line to join. To join two lines, select the first one and press Shift+J.";
+  await s.js(`mock.job("Site visit")`);
+  await open(s, "Site visit");
+  await s.click(".toast .x");
+  await at(s, "This is the new hall.");
+  await s.key("Shift+J");
+  await s.sees(said(s), last);
+  // Only a line of the other channel comes after it.
+  await open(s, "Supplier call");
+  await s.click(".toast .x");
+  await at(s, "I will send it tomorrow.");
+  await s.key("Shift+J");
+  await s.sees(said(s), /^No later line comes from the same channel/);
+});
 
 check("Shift+J twice: the second one is judged on the new lines, and asks; so is a move after Undo", async (s) => {
   await open(s, "Exhibition stands");

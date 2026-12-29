@@ -71,6 +71,14 @@ describe("what is said about corrections", () => {
     expect(refusalText("blank", "place_here")).toContain("Select fewer words");
   });
 
+  test("nothing to join: the last line, or the last one of its channel", () => {
+    const last = refusalText("no_next_line", "join", true);
+    expect(last).toBe(
+      "This is the last line, so there is no next line to join. To join two lines, select the first one and press Shift+J.",
+    );
+    expect(refusalText("no_next_line", "join")).toContain("same channel (microphone or system audio)");
+  });
+
   test("the text of an edit is still there", () => {
     expect(refusalText("busy", "edit_text")).toContain("Your text stays");
     expect(refusalText("busy", "join")).not.toContain("Your text");

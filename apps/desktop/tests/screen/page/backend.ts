@@ -481,6 +481,7 @@ const COMMANDS: Record<string, (a: Args) => unknown> = {
       }),
     ),
   all_speakers: ({ meeting_id }) => speakerViews(find(meeting_id), true),
+  set_meeting_title: ({ id, title }) => void (find(id).title = title),
   delete_meeting: ({ id }) => void meetings.splice(meetings.indexOf(find(id)), 1),
   set_unsaved_text: ({ unsaved }) => void (mock.unsaved = unsaved),
   answer_closing: ({ answer }) => void mock.closing.push(answer),
@@ -541,6 +542,8 @@ export const mock = {
     m.lines = retyped(m, m.lines[n]!, text)!;
     m.rev++;
   },
+  /** Somebody else deletes the meeting. */
+  gone: (title: string) => void meetings.splice(meetings.indexOf(find(mock.id(title))), 1),
   /** A job finishes with another transcript. `note`: something is left all the same. */
   async job(title: string, isGuess = false, note?: string) {
     const m = find(mock.id(title));
@@ -614,6 +617,8 @@ export async function answer(cmd: string, args: Args): Promise<unknown> {
   if (cmd.startsWith("plugin:")) return cmd === "plugin:dialog|open" ? "D:/Meetings" : null;
   mock.calls.push([cmd, args]);
   const name = cmd === "transcript_page" && args.offset > 0 ? "more_pages" : cmd;
+  // What was found when it was asked, however late that comes.
+  const found = cmd === "search" ? COMMANDS.search!(args) : null;
   await new Promise((done) => setTimeout(done, mock.slow[name] ?? 1));
   if (mock.fail[name]) throw mock.fail[name];
   const run = COMMANDS[cmd];
@@ -622,5 +627,5 @@ export async function answer(cmd: string, args: Args): Promise<unknown> {
     throw `not in the invented backend: ${cmd}`;
   }
   // As over IPC: the page never gets the backend's own objects.
-  return JSON.parse(JSON.stringify((await run(args)) ?? null));
+  return JSON.parse(JSON.stringify(found ?? (await run(args)) ?? null));
 }

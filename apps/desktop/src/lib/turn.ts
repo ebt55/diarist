@@ -50,6 +50,11 @@ export function planJoin(now: Shown | null, id: SegmentId): JoinPlan {
   return { kind: isPlain ? "plain" : "ask", line, next, between };
 }
 
+/** The last line of the whole transcript. An import has one channel, so there only this one has none after it. */
+export function isLastLine(now: Shown | null, id: SegmentId): boolean {
+  return !!now?.complete && now.lines.at(-1)?.id === id;
+}
+
 /** Whether a plan is still the one the user said yes to. */
 export function isSameJoin(asked: JoinedLines, now: JoinPlan): boolean {
   if (!("next" in now)) return false;

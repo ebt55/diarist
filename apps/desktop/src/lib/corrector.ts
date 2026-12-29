@@ -23,7 +23,7 @@ import {
   type Drafts,
 } from "./lineDraft";
 import { shownAt, takeAnswer, type Line, type Shown } from "./transcript";
-import { isSameJoin, isStillSo, planJoin, type JoinedLines, type Seen } from "./turn";
+import { isLastLine, isSameJoin, isStillSo, planJoin, type JoinedLines, type Seen } from "./turn";
 
 export interface CorrectorHost {
   shown: () => Shown | null;
@@ -176,7 +176,7 @@ export class Corrector {
     return this.#enter(async () => {
       const { shown, isOnScreen, mustWait, askJoin, tell } = this.#host;
       const plan = planJoin(shown(), line);
-      if (plan.kind === "none") return tell(refusalText("no_next_line", "join"), "toast"), false;
+      if (plan.kind === "none") return tell(refusalText("no_next_line", "join", isLastLine(shown(), line)), "toast"), false;
       if (plan.kind === "loading") return tell(STILL_LOADING, "toast"), false;
       if ("next" in plan) {
         if (mustWait(plan.line, plan.next)) return false;
@@ -300,7 +300,7 @@ export class Corrector {
         break;
       }
       case "refused":
-        if (text === undefined) tell(refusalText(answer.why, type), "toast");
+        if (text === undefined) tell(refusalText(answer.why, type, "line" in change && isLastLine(shown(), change.line)), "toast");
         else this.#tellNotSaved(text, refusalText(answer.why, type), answer.why);
         break;
       case "stale": {

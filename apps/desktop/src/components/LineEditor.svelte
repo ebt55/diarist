@@ -79,8 +79,8 @@
       type="button"
       class="btn btn-icon"
       disabled={!player.ready}
-      title={player.playing ? "Pause (F8)" : "Play this line (F8)"}
-      aria-label={player.playing ? "Pause" : "Play this line"}
+      title={player.playing ? "Pause (F8)" : "Play from this line (F8)"}
+      aria-label={player.playing ? "Pause" : "Play from this line"}
       onclick={actions.play}><Icon name={player.playing ? "pause" : "play"} size={14} /></button
     >
     <span id="line-edit-note" class="note" class:strong={note !== null || differs} role="status"

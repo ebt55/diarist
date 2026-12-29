@@ -567,7 +567,7 @@
             type="button"
             class="ts mono"
             tabindex="-1"
-            title="Play from {formatClock(seg.start_ms, true)}"
+            title="Move the playhead to {formatClock(seg.start_ms, true)}"
             onclick={(e) => {
               e.stopPropagation();
               if (!placing) cursor = seg.id;

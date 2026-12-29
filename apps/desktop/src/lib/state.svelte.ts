@@ -1,7 +1,7 @@
 // App-wide state: route, meeting list, open meeting, jobs, toasts, theme.
 // Svelte 5 runes in a module; components import the `app` singleton.
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { api, errorText, langApi, onEvent, onJobEvent, punctApi } from "./api";
+import { api, errorText, langApi, onEvent, onHitsChanged, onJobEvent, punctApi } from "./api";
 import { CPU_NOTICE, isCpuPackage, selectedEngine } from "./cpuNotice";
 import { forgetMeeting } from "./forget";
 import { importSheet } from "./importSheet.svelte";
@@ -126,6 +126,8 @@ class AppState {
   readonly meetings = $derived(sortMeetings(this.#meetingRows, parseSort(this.setting("library.sort"))));
   meetingsLoaded = $state(false);
   meetingsError = $state<string | null>(null);
+  /** Another number whenever what a search finds can have changed: an open one is asked again. */
+  hitsRev = $state(0);
   openId = $state<MeetingId | null>(null);
   focus = $state.raw<FocusRequest | null>(null);
   settings = $state<Settings>({});
@@ -178,6 +180,7 @@ class AppState {
       })
       .catch(() => {});
     this.ready = Promise.all([meetings, settings]).then(() => {});
+    onHitsChanged(() => this.hitsRev++);
     void onJobEvent((e) => this.#onJob(e));
     void onEvent<PunctProgress>(PUNCT_PROGRESS_EVENT, (p) => this.#onPunctProgress(p));
     // After the first paint data: the check scans the models folder.
@@ -253,6 +256,8 @@ class AppState {
     } catch (e) {
       this.meetingsError = errorText(e);
     }
+    // A job, a recovery or another program, whose changes come without a command from here.
+    this.hitsRev++;
   }
 
   /** Patches one row locally (title, pin) without refetching 500 rows. */
@@ -350,10 +355,10 @@ class AppState {
     return CPU_NOTICE;
   }
 
-  /** Error toast with a "Show log" action that opens Diagnostics. `shown`: with names, which do not go into the log. */
-  error(message: string, shown = message): void {
+  /** Error toast with a "Show log" action that opens Diagnostics; its id. `shown`: with names, which do not go into the log. */
+  error(message: string, shown = message): number {
     void api.log("error", message);
-    this.toast("error", shown, { label: "Show log", run: () => (this.route = "diagnostics") });
+    return this.toast("error", shown, { label: "Show log", run: () => (this.route = "diagnostics") });
   }
 
   confirm(opts: Omit<ConfirmRequest, "resolve">): Promise<boolean> {
