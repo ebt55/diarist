@@ -1069,7 +1069,9 @@
   function onkeydown(e: KeyboardEvent) {
     if (!active || e.defaultPrevented || isCovered()) return;
     const onPage = e.target === document.body || (e.target as HTMLElement).closest?.(".meeting");
-    if (correctionKey(e, isTyping(e) ? "field" : onPage ? "meeting" : "elsewhere")) return;
+    // The click on a hit leaves the focus there, and Ctrl+Z would undo the typing in the search box.
+    const onHit = (e.target as HTMLElement).closest?.("#search-results");
+    if (correctionKey(e, isTyping(e) ? "field" : onPage || onHit ? "meeting" : "elsewhere")) return;
     const key = e.key;
     if (e.ctrlKey && !e.shiftKey && !e.altKey) {
       if ((key === "e" || key === "E") && !isLive) exportMenu();

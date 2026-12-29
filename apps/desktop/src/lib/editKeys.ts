@@ -27,7 +27,7 @@ export type KeyFocus =
   | "editor"
   /** Any other text field (`isTyping`). */
   | "field"
-  /** Something else in the meeting view, or nothing at all. */
+  /** Something else in the meeting view, the hits of a search, or nothing at all. */
   | "meeting"
   /** The meeting list, Settings, ... */
   | "elsewhere";

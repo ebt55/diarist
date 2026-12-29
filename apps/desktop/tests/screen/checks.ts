@@ -655,6 +655,27 @@ check("an open search follows Edit, Undo and Restore, and a click on its hit ope
   }
 });
 
+check("Ctrl+Z after a click on a hit takes the correction back, not the words of the search", async (s) => {
+  await open(s, "Exhibition stands");
+  await edit(s, "Fine with me.", " Quietquartz");
+  await s.key("Enter");
+  await search(s, "Quietquartz", "1 result");
+  await s.click(".hit");
+  await s.sees(focus(s), "search-results");
+  await s.key("Ctrl+Z");
+  await s.sees(results(s), '0 results for "Quietquartz"');
+  deepStrictEqual([await cursor(s)(), await sent(s)(), await focus(s)()], ["Tom: Fine with me.", ["edit_text", "undo"], "search-results"]);
+  // Nothing left: that is said, and the search stays as well. In its box Ctrl+Z is for what was typed there.
+  await s.key("Ctrl+Z");
+  await s.sees(said(s), /There is nothing to undo/);
+  const typed = () => s.js<string>(`document.getElementById("search-input").value`);
+  deepStrictEqual(await typed(), "Quietquartz");
+  await s.click("#search-input");
+  await s.key("Ctrl+Z");
+  await sleep(150);
+  deepStrictEqual([(await typed()) === "Quietquartz", await sent(s)()], [false, ["edit_text", "undo"]]);
+});
+
 check("a hit follows its line: who, when and what after a move, a rename, a split and a join, and the title", async (s) => {
   await open(s, "Exhibition stands");
   await search(s, "cables", "1 result");
